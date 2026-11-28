@@ -585,7 +585,6 @@ describe('FileService - access policy branches', () => {
       accessControl,
       // 本 describe 只覆盖访问策略分支，不上传文件，上传配置域注入空桩即可
       {} as any,
-      {} as any, // folderService（目录清扫已下沉 folder 域）
       {} as any, // fileTags（标签域已下沉）
       {} as any, // objectCleanup（远端对象回收已下沉）
     );

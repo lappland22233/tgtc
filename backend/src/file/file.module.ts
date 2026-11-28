@@ -23,6 +23,7 @@ import { UploadJobService } from './upload-job.service';
 import { FileQueryService } from './file-query.service';
 import { FileTagService } from './file-tag.service';
 import { FileObjectCleanupService } from './file-object-cleanup.service';
+import { FileRecycleService } from './file-recycle.service';
 import { UploadConcurrencyService } from './upload-concurrency.service';
 import { ChunkUploadService } from './chunk-upload.service';
 import { ChunkUploadController } from './chunk-upload.controller';
@@ -92,6 +93,7 @@ import { StorageModule } from '../storage/storage.module';
     FileQueryService,
     FileTagService,
     FileObjectCleanupService,
+    FileRecycleService,
     UploadConcurrencyService,
     UploadDiskBudgetService,
     ChunkUploadService,
@@ -113,6 +115,7 @@ import { StorageModule } from '../storage/storage.module';
     FileService,
     FileQueryService,
     FileObjectCleanupService,
+    FileRecycleService,
     UploadDiskBudgetService,
     FileCacheService,
     DownloadResourceCoordinatorService,

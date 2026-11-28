@@ -403,8 +403,9 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
     const admin = new AdminService(
       dataSource.getRepository(BannedIP), fileRepo, userRepo,
       dataSource.getRepository(FileAccessLog), dataSource.getRepository(AccessLog), dataSource.getRepository(AuditLog),
-      {} as any, audit, {} as any,
+      audit, {} as any,
       new FileQueryService(fileRepo),
+      {} as never, // recycle（本用例不涉及回收站）
     );
     const adminAnalytics = new AdminAnalyticsService(
       dataSource.getRepository(BannedIP), fileRepo, userRepo,

@@ -34,10 +34,10 @@ function buildAdminService() {
     repoMock(), // accessLogRepository
     repoMock(), // accessLogRepo
     repoMock(), // auditLogRepo
-    {} as any, // fileService
     auditService as any,
     {} as any, // exportService
     {} as any, // fileQuery
+    {} as any, // recycle
   );
   return { service, config, fileRepository, auditService, configCacheService };
 }

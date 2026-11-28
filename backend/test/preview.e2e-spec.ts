@@ -30,6 +30,7 @@ import { UploadJobService } from '../src/file/upload-job.service';
 import { UploadConcurrencyService } from '../src/file/upload-concurrency.service';
 import { FileQueryService } from '../src/file/file-query.service';
 import { FileTagService } from '../src/file/file-tag.service';
+import { FileRecycleService } from '../src/file/file-recycle.service';
 import { ShareController } from '../src/share/share.controller';
 import { ShareService } from '../src/share/share.service';
 import { FileController } from '../src/file/file.controller';
@@ -191,6 +192,7 @@ describe('分享 Cookie 与媒体安全头（C-01/C-02）', () => {
         PublicMediaAdmissionService,
         { provide: UploadJobService, useValue: { getJob: () => undefined } },
         UploadConcurrencyService,
+        { provide: FileRecycleService, useValue: {} },
         { provide: FileTagService, useValue: { insertFileTags: async () => undefined } },
         { provide: FileQueryService, useValue: { findAll: async () => ({ files: [], total: 0 }) } },
       ],

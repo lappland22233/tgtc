@@ -54,6 +54,7 @@ import { FileCacheService } from './file-cache.service';
 import { UploadJobService } from './upload-job.service';
 import { FileQueryService } from './file-query.service';
 import { FileTagService } from './file-tag.service';
+import { FileRecycleService } from './file-recycle.service';
 import { CreateDownloadTaskDto } from './dto/create-download-task.dto';
 import { PublicMediaAdmissionService, PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES } from '../common/services/public-media-admission.service';
 import { UploadConcurrencyService } from './upload-concurrency.service';
@@ -103,6 +104,7 @@ export class FileController {
     private readonly uploadConcurrency: UploadConcurrencyService,
     private readonly fileQuery: FileQueryService,
     private readonly fileTags: FileTagService,
+    private readonly recycle: FileRecycleService,
   ) {}
 
   @Post('upload')
@@ -865,13 +867,13 @@ export class FileController {
   @Delete(':id')
   @UseGuards(JwtOrApiKeyAuthGuard)
   async delete(@Param('id') id: string, @CurrentUser() user: User) {
-    return this.fileService.delete(id, user);
+    return this.recycle.delete(id, user);
   }
 
   @Post(':id/restore')
   @UseGuards(JwtOrApiKeyAuthGuard)
   async restoreDelete(@Param('id') id: string, @CurrentUser() user: User) {
-    await this.fileService.restoreDelete(id, user);
+    await this.recycle.restoreDelete(id, user);
     return { message: '文件已恢复' };
   }
 
@@ -879,7 +881,7 @@ export class FileController {
   @Post(':id/force-delete')
   @UseGuards(JwtOrApiKeyAuthGuard)
   async forceDelete(@Param('id') id: string, @CurrentUser() user: User) {
-    await this.fileService.forceDelete(id, user);
+    await this.recycle.forceDelete(id, user);
     return { message: '文件已永久删除' };
   }
 

@@ -269,7 +269,7 @@ HTTP 服务器参数：活动连接空闲超时默认 `180` 秒（`HTTP_IDLE_TIM
 
 维护类周期任务统一注册到 `PeriodicTaskRegistry`（`src/jobs/periodic-task.registry.ts`），由注册点提供重入保护、异常捕获、连续失败计数与统一停表；当前已注册：
 
-`upload-job-cleanup`、`download-task-sweep`、`replication-claim-sweep`、`mirror-trigger-reconcile`、`account-pool-bridge-sync`、`account-pool-alerts`、`account-pool-copy-cleanup`、`mirror-alerts`、`account-pool-health-probe`、`download-capacity-evaluate`。
+`upload-job-cleanup`、`download-task-sweep`、`replication-claim-sweep`、`mirror-trigger-reconcile`、`account-pool-bridge-sync`、`account-pool-alerts`、`account-pool-copy-cleanup`、`mirror-alerts`、`account-pool-health-probe`、`download-capacity-evaluate`、`file-recycle-sweep`（原 @Cron 每小时，迁入后周期不变但获得重入保护与停摆告警）。
 
 **这些任务刻意不搬进 Bull repeatable**：它们维护的是本进程内存状态（上传任务 Map、下载任务 Map、认领窗口、镜像对账），搬到 Bull 会让存活取决于 Redis——Redis 抖动时内存清理反而停摆，恰在最需要清理时泄漏。
 

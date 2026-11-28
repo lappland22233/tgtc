@@ -8,8 +8,8 @@ import { User } from '../common/entities/user.entity';
 import { FileAccessLog } from '../common/entities/file-access-log.entity';
 import { AccessLog } from '../common/entities/access-log.entity';
 import { AuditLog } from '../common/entities/audit-log.entity';
-import { FileService } from '../file/file.service';
 import { FileQueryService } from '../file/file-query.service';
+import { FileRecycleService } from '../file/file-recycle.service';
 import { AuditService } from '../common/services/audit.service';
 import { FILE_DELETE_GRACE_MS, FILE_DELETE_COOLDOWN_MS } from '../common/constants/durations';
 import { databaseCast, databaseCurrentTimestamp, databaseDateBucket, databaseQuery, getDatabaseType } from '../database/database-types';
@@ -40,10 +40,10 @@ export class AdminService {
     private accessLogRepo: Repository<AccessLog>,
     @InjectRepository(AuditLog)
     private auditLogRepo: Repository<AuditLog>,
-    private fileService: FileService,
     private auditService: AuditService,
     private exportService: ExportService,
     private fileQuery: FileQueryService,
+    private recycle: FileRecycleService,
   ) {}
 
   async getStats(): Promise<{
@@ -245,7 +245,7 @@ export class AdminService {
 
     // 第二步：文件已标记删除 → 永久强制删除
     if (file.isDeleted && file.deletedByAdmin) {
-      await this.fileService.forceDelete(id, user);
+      await this.recycle.forceDelete(id, user);
       return { message: '文件已永久删除' };
     }
 

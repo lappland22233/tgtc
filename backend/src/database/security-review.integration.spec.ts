@@ -46,6 +46,7 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
       ...require('../auth/auth.service'), ...require('../auth/jwt.strategy'),
       ...require('../alert/alert.gateway'), ...require('../folder/folder.service'),
       ...require('../file/file.service'), ...require('../file/file-access-control.service'),
+      ...require('../file/file-recycle.service'),
       ...require('../common/services/rate-limit.service'), ...require('../common/services/directory-namespace.service'),
     };
     const { createDatabaseOptions } = require('./database.config');
@@ -249,10 +250,13 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     const repo = db.getRepository(models.File);
     await repo.update(file.id, { isDeleted: true, deleteRequestedAt: new Date(Date.now() - 120000),
       deleteScheduledAt: new Date(Date.now() + 3600000), gdriveCacheObjectRef: 'cached' });
-    const files = Object.assign(Object.create(services.FileService.prototype), {
-      fileRepository: repo, namespaceService: new services.DirectoryNamespaceService(db), auditService: audit,
+    const files = Object.assign(Object.create(services.FileRecycleService.prototype), {
+      fileRepository: repo, folderRepository: db.getRepository(models.Folder),
+      namespaceService: new services.DirectoryNamespaceService(db), auditService: audit,
       fileCacheService: { invalidate: jest.fn() }, thumbnailService: { deleteLocalThumbnail: jest.fn() },
       objectCleanup: { cleanupGDriveCacheObject: jest.fn(), cleanupNonTelegramObject: jest.fn() },
+      folderService: { sweepDeletedFolders: jest.fn(async () => 0) },
+      logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
     });
     const transaction = repo.manager.transaction.bind(repo.manager);
     // Run the competing request just before the first request can lock the row.

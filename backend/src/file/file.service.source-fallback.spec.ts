@@ -86,13 +86,12 @@ function setup(options: {
     {} as never,                        // 15 fileUploadQueue
     {} as never,                        // 16 accessControl
     {} as never,                        // 17 uploadConfig
-    {} as never,                        // 18 folderService
-    {} as never,                        // 19 fileTags
-    {} as never,                        // 20 objectCleanup
+    {} as never,                        // 18 fileTags
+    {} as never,                        // 19 objectCleanup
     accountAwareDownload as never,      // 18 accountAwareDownload（可选）
-    null,                               // 19 accountAwareUpload（可选）
-    fileCopies as never,                // 20 fileCopies（可选）
-    null,                               // 21 mirrorTrigger（可选）
+    null,                               // 18 accountAwareUpload（可选）
+    fileCopies as never,                // 19 fileCopies（可选）
+    null,                               // 20 mirrorTrigger（可选）
   );
   return { service, getRealtimeFileStream, openStream, openSourceStream, bumpCounter, fileCopies };
 }
