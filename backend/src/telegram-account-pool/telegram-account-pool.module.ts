@@ -1,27 +1,14 @@
 import { Inject, Logger, Module, OnApplicationShutdown, OnModuleInit, Optional } from '@nestjs/common';
-import { TypeOrmModule } from '@nestjs/typeorm';
 import { AlertModule } from '../alert/alert.module';
-import { File } from '../common/entities/file.entity';
-import { TelegramAccount } from '../common/entities/telegram-account.entity';
-import { TelegramFileCopy } from '../common/entities/telegram-file-copy.entity';
-import { TelegramMirrorRule } from '../common/entities/telegram-mirror-rule.entity';
-import { TelegramReplicationAttempt } from '../common/entities/telegram-replication-attempt.entity';
-import { TelegramAccountCredentialModule } from '../telegram-accounts/telegram-account-credential.module';
-import { TelegramUserModule } from '../telegram-user/telegram-user.module';
+import { TelegramReplicationModule } from './telegram-replication.module';
+import { TelegramAccountClientService } from './telegram-account-client.service';
+import { TelegramAccountPoolService } from './telegram-account-pool.service';
+import { FileCopyService } from './file-copy.service';
+import { ReplicationAttemptService } from './replication-attempt.service';
 import { AccountAwareDownloadService } from './account-aware-download.service';
 import { AccountAwareUploadService } from './account-aware-upload.service';
 import { DownloadCapacityPolicyService } from './download-capacity-policy.service';
-import { FileCopyService } from './file-copy.service';
-import { RelayCapabilityService } from './relay-capability.service';
-import { ReplicationAttemptService } from './replication-attempt.service';
-import { TelegramAccountClientService } from './telegram-account-client.service';
 import { TelegramAccountPoolAlertService } from './telegram-account-pool-alert.service';
-import { TelegramAccountPoolService } from './telegram-account-pool.service';
-import { ACCOUNT_POOL_PORT } from './account-pool.port';
-import { ReplicaTargetResolver } from './replica-target.resolver';
-import { ReplicationClaimSweeperService } from './replication-claim-sweeper.service';
-import { UserAccountDirectoryService } from './user-account-directory.service';
-import { UserRelayService } from './user-relay.service';
 import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
 
 /** 账号池告警采集间隔（毫秒） */
@@ -57,52 +44,20 @@ const TERMINAL_ATTEMPT_TTL_DAYS = 30;
  */
 @Module({
   imports: [
-    TypeOrmModule.forFeature([
-      TelegramFileCopy,
-      TelegramAccount,
-      File,
-      TelegramMirrorRule,
-      TelegramReplicationAttempt,
-    ]),
     AlertModule,
-    TelegramUserModule,
-    TelegramAccountCredentialModule,
+    TelegramReplicationModule,
   ],
   providers: [
-    TelegramAccountPoolService,
-    // A-08：复制/中继域只依赖窄端口，不直接注入池服务（解除模块环的前置）
-    { provide: ACCOUNT_POOL_PORT, useExisting: TelegramAccountPoolService },
-    TelegramAccountClientService,
-    FileCopyService,
-    UserAccountDirectoryService,
-    UserRelayService,
-    // 扩散轮次持久化：策略 B 的状态机、指标与清理的唯一写入方
-    ReplicationAttemptService,
-    // 中继能力快照与预检：后台「现在缺哪一项、怎么处理」的唯一事实来源
-    RelayCapabilityService,
     AccountAwareDownloadService,
     AccountAwareUploadService,
     TelegramAccountPoolAlertService,
-    // 统一的副本目标解析：全部下载入口（Web / Bot 公开下载 / 镜像回源）共用
-    ReplicaTargetResolver,
-    // 全局权重预算按有效 Bot 数自动扩缩容（带闸门与审计）
     DownloadCapacityPolicyService,
-    // 认领窗口清扫：把「中继成功、等待群内 Bot 认领」的轮次结算到终态
-    // （下载路径不再触发扩散，没有清扫会留下永远停放在 waiting_claims 的轮次）
-    ReplicationClaimSweeperService,
   ],
   exports: [
-    TelegramAccountPoolService,
-    TelegramAccountClientService,
-    FileCopyService,
-    UserAccountDirectoryService,
-    UserRelayService,
-    ReplicationAttemptService,
-    RelayCapabilityService,
+    TelegramReplicationModule,
     AccountAwareDownloadService,
     AccountAwareUploadService,
     TelegramAccountPoolAlertService,
-    ReplicaTargetResolver,
     DownloadCapacityPolicyService,
   ],
 })

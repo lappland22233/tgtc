@@ -15,6 +15,7 @@ import { TelegramReplicationAttempt } from '../common/entities/telegram-replicat
 import { TelegramMainChatAnchor } from '../common/entities/telegram-main-chat-anchor.entity';
 import { TelegramBotFileGrant } from '../common/entities/telegram-bot-file-grant.entity';
 import { TelegramAccountPoolModule } from '../telegram-account-pool/telegram-account-pool.module';
+import { TelegramReplicationModule } from '../telegram-account-pool/telegram-replication.module';
 import { TelegramMirrorModule } from '../telegram-mirror/telegram-mirror.module';
 import { UserPreferredDownloadService } from './user-preferred-download.service';
 import { FileModule } from './file.module';
@@ -288,12 +289,18 @@ describe('模块图装配守卫：关键跨模块依赖必须可达', () => {
     expect(tokens.has(TelegramMainChatAnchorService)).toBe(false);
   });
 
-  it('账号池模块的仓库依赖自洽（防止同样的图缺陷）', () => {
-    const { tokens } = visibleTokens(TelegramAccountPoolModule, collectGlobalTokens());
+  it('复制模块的仓库依赖自洽（A-08 拆分后仓库随复制域迁移）', () => {
+    const { tokens } = visibleTokens(TelegramReplicationModule, collectGlobalTokens());
     expect(tokens.has(TelegramFileCopy)).toBe(true);
     expect(tokens.has(TelegramAccount)).toBe(true);
     expect(tokens.has(File)).toBe(true);
     expect(tokens.has(TelegramMirrorRule)).toBe(true);
     expect(tokens.has(TelegramReplicationAttempt)).toBe(true);
+  });
+
+  it('账号池编排模块不再自持实体仓库（职责已移交复制域）', () => {
+    const { tokens } = visibleTokens(TelegramAccountPoolModule, collectGlobalTokens());
+    expect(tokens.has(TelegramFileCopy)).toBe(false);
+    expect(tokens.has(TelegramReplicationAttempt)).toBe(false);
   });
 });

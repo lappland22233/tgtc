@@ -19,6 +19,7 @@ import { StreamResponderModule } from './common/services/stream-responder.module
 import { AccessLogModule } from './common/access-log.module';
 import { JobsModule } from './jobs/jobs.module';
 import { PeriodicTaskModule } from './jobs/periodic-task.module';
+import { AccountPoolCoreModule } from './telegram-account-pool/account-pool-core.module';
 import { shutdownBcryptPool } from './common/utils/bcrypt-pool';
 import { AlertModule } from './alert/alert.module';
 import { TelegramModule } from './telegram/telegram.module';
@@ -56,6 +57,7 @@ import { StorageModule } from './storage/storage.module';
     StreamResponderModule,
     AccessLogModule,
     PeriodicTaskModule,
+    AccountPoolCoreModule,
     JobsModule,
     AlertModule,
     SecurityModule,

@@ -25,8 +25,8 @@ describe('账号池窄端口（A-08 依赖倒置）', () => {
     expect(source).toContain('@Inject(ACCOUNT_POOL_PORT)');
   });
 
-  it('账号池模块把真实服务绑定到端口 token', () => {
-    const source = readFileSync(join(__dirname, 'telegram-account-pool.module.ts'), 'utf8');
+  it('账号池内核模块把真实服务绑定到端口 token', () => {
+    const source = readFileSync(join(__dirname, 'account-pool-core.module.ts'), 'utf8');
     expect(source).toContain(`provide: ${ACCOUNT_POOL_PORT}`);
     expect(source).toContain('useExisting: TelegramAccountPoolService');
   });
