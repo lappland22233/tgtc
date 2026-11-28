@@ -11,6 +11,7 @@ import {
   type DownloadQueueReason,
   type DownloadReservation,
 } from './download-resource-coordinator.service';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
 
 /**
  * 下载任务服务（两阶段下载的第一阶段）
@@ -118,18 +119,18 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
   private readonly tasks = new Map<string, DownloadTaskRecord>();
   /** 票据索引：ticket → taskId（原子消费时立即删除） */
   private readonly ticketIndex = new Map<string, string>();
-  private sweepTimer: NodeJS.Timeout | null = null;
+  private stopPeriodic: (() => void) | null = null;
 
   constructor(
     private readonly fileCacheService: FileCacheService,
+    private readonly periodic: PeriodicTaskRegistry,
     // 可选注入：持久化仅用于「重启后把未完成任务标记过期」与记录清理，
     // 缺失（单测/未启用数据库）时任务仍以内存态正常工作。
     @Optional()
     @InjectRepository(DownloadTask)
     private readonly taskRepository?: Repository<DownloadTask>,
   ) {
-    this.sweepTimer = setInterval(() => this.sweep(), SWEEP_INTERVAL_MS);
-    this.sweepTimer.unref?.();
+    this.stopPeriodic = this.periodic.register('download-task-sweep', SWEEP_INTERVAL_MS, () => this.sweep());
   }
 
   /**
@@ -296,10 +297,8 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
   }
 
   async onApplicationShutdown(): Promise<void> {
-    if (this.sweepTimer) {
-      clearInterval(this.sweepTimer);
-      this.sweepTimer = null;
-    }
+    this.stopPeriodic?.();
+    this.stopPeriodic = null;
     // 关闭时释放全部持有的预约（含等待中的排队项），避免预约与上游租约残留
     for (const record of this.tasks.values()) {
       if (record.status === 'queued') {

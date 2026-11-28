@@ -1,5 +1,9 @@
 import 'reflect-metadata';
 import { UploadJobService } from './upload-job.service';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
+
+/** 每个用例一个真实注册点；用例结束统一停表，避免遗留定时器挂住 jest */
+const registries: PeriodicTaskRegistry[] = [];
 import { UploadTask } from '../common/entities/upload-task.entity';
 
 /**
@@ -33,9 +37,11 @@ function makeRepo(overrides: Record<string, unknown> = {}) {
 }
 
 function makeService(repo = makeRepo()) {
-  const service = new UploadJobService(repo);
+  const periodic = new PeriodicTaskRegistry();
+  registries.push(periodic);
+  const service = new UploadJobService(repo, periodic);
   (service as any).logger = { log: jest.fn(), warn: jest.fn(), error: jest.fn() };
-  return { service, repo };
+  return { service, repo, periodic };
 }
 
 async function flush(times = 6) {
@@ -43,7 +49,10 @@ async function flush(times = 6) {
 }
 
 describe('UploadJobService（B-13）', () => {
-  afterEach(() => jest.restoreAllMocks());
+  afterEach(() => {
+    jest.restoreAllMocks();
+    registries.splice(0).forEach((r) => r.onApplicationShutdown());
+  });
 
   it('createJob 写入内存缓存并异步持久化', async () => {
     const { service, repo } = makeService();
@@ -185,11 +194,12 @@ describe('UploadJobService（B-13）', () => {
     service.onModuleDestroy();
   });
 
-  it('onModuleDestroy 清理定时器且幂等', () => {
-    const { service } = makeService();
-    (service as any).cleanupTimer = setInterval(() => {}, 1000);
+  it('onModuleInit 注册清理任务；onModuleDestroy 停表且幂等', async () => {
+    const { service, periodic } = makeService();
+    await service.onModuleInit();
+    expect(periodic.snapshot().map((t) => t.name)).toEqual(['upload-job-cleanup']);
     service.onModuleDestroy();
-    expect((service as any).cleanupTimer).toBeNull();
+    expect(periodic.snapshot()).toHaveLength(0);
     expect(() => service.onModuleDestroy()).not.toThrow();
   });
 

@@ -1,5 +1,9 @@
 import { NotFoundException } from '@nestjs/common';
 import { DownloadTaskService } from './download-task.service';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
+
+/** 每个用例一个真实注册点；用例结束统一停表，避免遗留定时器挂住 jest */
+const registries: PeriodicTaskRegistry[] = [];
 
 interface ProbeStub {
   admitted: boolean;
@@ -81,11 +85,14 @@ function makeService(options: {
       return options.retentionMs ?? 900_000;
     },
   };
+  const periodic = new PeriodicTaskRegistry();
+  registries.push(periodic);
   const service = new DownloadTaskService(
     fileCacheService as never,
+    periodic,
     options.taskRepository as never,
   );
-  return { service, fileCacheService, probe, reservations };
+  return { service, fileCacheService, probe, reservations, periodic };
 }
 
 const baseInput = {
@@ -99,6 +106,7 @@ const baseInput = {
 describe('DownloadTaskService', () => {
   afterEach(() => {
     jest.restoreAllMocks();
+    registries.splice(0).forEach((r) => r.onApplicationShutdown());
   });
 
   it('缓存命中时直接可下载，不进入排队（票据挂到目标地址）', () => {

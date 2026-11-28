@@ -21,6 +21,7 @@ import { ReplicaTargetResolver } from './replica-target.resolver';
 import { ReplicationClaimSweeperService } from './replication-claim-sweeper.service';
 import { UserAccountDirectoryService } from './user-account-directory.service';
 import { UserRelayService } from './user-relay.service';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
 
 /** 账号池告警采集间隔（毫秒） */
 const ALERT_INTERVAL_MS = 60_000;
@@ -104,8 +105,8 @@ const TERMINAL_ATTEMPT_TTL_DAYS = 30;
 })
 export class TelegramAccountPoolModule implements OnModuleInit, OnApplicationShutdown {
   private readonly logger = new Logger(TelegramAccountPoolModule.name);
-  private alertTimer: NodeJS.Timeout | null = null;
-  private cleanupTimer: NodeJS.Timeout | null = null;
+  private stopAlerts: (() => void) | null = null;
+  private stopCleanup: (() => void) | null = null;
   /** 账号就绪检查只做一次（启动或首次热开启，二者取先到者） */
   private accountsVerified = false;
 
@@ -114,6 +115,7 @@ export class TelegramAccountPoolModule implements OnModuleInit, OnApplicationShu
     private readonly client: TelegramAccountClientService,
     private readonly copies: FileCopyService,
     private readonly alerts: TelegramAccountPoolAlertService,
+    private readonly periodic: PeriodicTaskRegistry,
     // 可选（单测直接构造模块时缺省）：全局权重预算自动扩缩容评估。
     // 必须显式 `@Inject(X)`：`X | null` 联合类型发出的是 `Object`，
     // 否则 `@Optional()` 会把解析失败静默降级成 `null`（扩缩容定时器永不装配）。
@@ -165,19 +167,17 @@ export class TelegramAccountPoolModule implements OnModuleInit, OnApplicationShu
     if (!this.pool.isActive()) return;
 
     // 运行态告警：把「账号冷却 / 回退率 / 复制失败 / 回复失败」转为告警事件
-    if (!this.alertTimer) {
-      this.alertTimer = setInterval(() => void this.alerts.runOnce(), ALERT_INTERVAL_MS);
-      this.alertTimer.unref?.();
+    if (!this.stopAlerts) {
+      this.stopAlerts = this.periodic.register('account-pool-alerts', ALERT_INTERVAL_MS, () => this.alerts.runOnce());
     }
 
-    if (!this.cleanupTimer) {
+    if (!this.stopCleanup) {
       // 副本记录生命周期清理（策略见 FileCopyService.purgeStale）
       this.logger.log(
         `副本清理策略已启用：每 ${CLEANUP_INTERVAL_MS / 60_000} 分钟一次；`
         + `保留窗口 failed=${FAILED_RECORD_TTL_HOURS}h pending=${PENDING_RECORD_TTL_HOURS}h stale=${STALE_COPY_TTL_DAYS}d`,
       );
-      this.cleanupTimer = setInterval(() => void this.runCleanup(), CLEANUP_INTERVAL_MS);
-      this.cleanupTimer.unref?.();
+      this.stopCleanup = this.periodic.register('account-pool-copy-cleanup', CLEANUP_INTERVAL_MS, () => this.runCleanup());
     }
 
     // 全局权重预算自动扩缩容：与告警/清理同属「热开启必须补装」的模块级定时器，
@@ -198,10 +198,10 @@ export class TelegramAccountPoolModule implements OnModuleInit, OnApplicationShu
   }
 
   onApplicationShutdown(): void {
-    if (this.alertTimer) clearInterval(this.alertTimer);
-    if (this.cleanupTimer) clearInterval(this.cleanupTimer);
-    this.alertTimer = null;
-    this.cleanupTimer = null;
+    this.stopAlerts?.();
+    this.stopCleanup?.();
+    this.stopAlerts = null;
+    this.stopCleanup = null;
   }
 
   private async verifyAccounts(): Promise<void> {

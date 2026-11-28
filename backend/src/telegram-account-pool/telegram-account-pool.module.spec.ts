@@ -6,6 +6,7 @@ import { TelegramAccountPoolModule } from './telegram-account-pool.module';
 import { TelegramAccountPoolService } from './telegram-account-pool.service';
 import { FileCopyService } from './file-copy.service';
 import { DownloadCapacityPolicyService } from './download-capacity-policy.service';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
 
 /**
  * 模块级后台定时器的装配契约。
@@ -40,6 +41,7 @@ function makeModule(options: { active: { value: boolean } }) {
     client as never,
     copies as never,
     alerts as never,
+    new PeriodicTaskRegistry(),
     null,
     attempts as never,
   );
