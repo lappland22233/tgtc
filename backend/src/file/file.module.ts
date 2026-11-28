@@ -21,6 +21,7 @@ import { FolderModule } from '../folder/folder.module';
 import { ThumbnailCryptoService } from './thumbnail-crypto.service';
 import { UploadJobService } from './upload-job.service';
 import { FileQueryService } from './file-query.service';
+import { FileTagService } from './file-tag.service';
 import { UploadConcurrencyService } from './upload-concurrency.service';
 import { ChunkUploadService } from './chunk-upload.service';
 import { ChunkUploadController } from './chunk-upload.controller';
@@ -88,6 +89,7 @@ import { StorageModule } from '../storage/storage.module';
     ThumbnailCryptoService,
     UploadJobService,
     FileQueryService,
+    FileTagService,
     UploadConcurrencyService,
     UploadDiskBudgetService,
     ChunkUploadService,

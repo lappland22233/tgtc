@@ -18,7 +18,7 @@ import { join, relative, sep } from 'path';
  *   - src/jobs/file-upload.processor.ts（UPDATE ... RETURNING id）
  *   - src/telegram-mirror/telegram-mirror-task.service.ts（UPDATE ... RETURNING *）
  *   - src/alert/alert.service.ts（分批 UPDATE ... RETURNING id 计数）
- *   - src/file/file.service.ts removeFileTag / src/share/share-preview-session.service.ts（DELETE ... RETURNING）
+ *   - src/file/file-tag.service.ts removeFileTag / src/share/share-preview-session.service.ts（DELETE ... RETURNING）
  *
  * 判定规则：
  *   A（硬规则，零容忍）：对 `.query()` 调用结果做「元组式直读」——
@@ -115,7 +115,7 @@ const KIND_REASONS: Record<ViolationKind, string> = {
 
 const FIX_GUIDANCE =
   '修复：改用 databaseQuery()（src/database/database-types.ts）执行并将语句补上 RETURNING（如 RETURNING "id"），' +
-  '按返回行数组长度判定；范式见 jobs/file-upload.processor.ts、alert/alert.service.ts 与 file/file.service.ts 的 removeFileTag。';
+  '按返回行数组长度判定；范式见 jobs/file-upload.processor.ts、alert/alert.service.ts 与 file/file-tag.service.ts 的 removeFileTag。';
 
 const EXEMPTION_NOTE = [
   '豁免范围（本 spec 内显式声明）：',
@@ -745,7 +745,7 @@ describe('运行时代码 .query() 行数/affected 直读静态守卫（v1.6.0 �
     expect(runtimeStats.literalCalls).toBeGreaterThanOrEqual(20);
     expect(runtimeStats.selectCalls).toBeGreaterThanOrEqual(18);
     expect(runtimeStats.insertCalls).toBeGreaterThanOrEqual(2);
-    // 当前唯一样本：file.service.ts setFileTags 的整表替换 DELETE（结果不读）。
+    // 当前唯一样本：file-tag.service.ts setFileTags 的整表替换 DELETE（结果不读）。
     // 若该处日后也迁走，请同步下调此下限并在 PR 中说明，而不是删除守卫。
     expect(runtimeStats.deleteUpdateCalls).toBeGreaterThanOrEqual(1);
 

@@ -53,6 +53,7 @@ import { DownloadTaskService } from './download-task.service';
 import { FileCacheService } from './file-cache.service';
 import { UploadJobService } from './upload-job.service';
 import { FileQueryService } from './file-query.service';
+import { FileTagService } from './file-tag.service';
 import { CreateDownloadTaskDto } from './dto/create-download-task.dto';
 import { PublicMediaAdmissionService, PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES } from '../common/services/public-media-admission.service';
 import { UploadConcurrencyService } from './upload-concurrency.service';
@@ -101,6 +102,7 @@ export class FileController {
     private readonly uploadJobService: UploadJobService,
     private readonly uploadConcurrency: UploadConcurrencyService,
     private readonly fileQuery: FileQueryService,
+    private readonly fileTags: FileTagService,
   ) {}
 
   @Post('upload')
@@ -906,7 +908,7 @@ export class FileController {
     if (tagIds.length > 0) {
       await this.tagService.assertOwner(user.id, tagIds);
     }
-    await this.fileService.setFileTags(id, user, tagIds);
+    await this.fileTags.setFileTags(id, user, tagIds);
     return { message: '标签已更新' };
   }
 
@@ -918,7 +920,7 @@ export class FileController {
     @Param('tagId') tagId: string,
     @CurrentUser() user: User,
   ) {
-    await this.fileService.removeFileTag(id, user, tagId);
+    await this.fileTags.removeFileTag(id, user, tagId);
     return { message: '标签已移除' };
   }
 

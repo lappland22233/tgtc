@@ -2,7 +2,7 @@ import { fileUploadJobId, FILE_UPLOAD_JOB_OPTIONS } from '../jobs/file-upload-jo
 import { pendingUploadDirectory, pendingUploadName } from './pending-upload';
 import { Injectable, NotFoundException, ForbiddenException, BadRequestException, ConflictException, GoneException, HttpException, HttpStatus, OnModuleInit, Logger, Optional, Inject } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, In, EntityManager } from 'typeorm';
+import { Repository, In } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { OnEvent } from '@nestjs/event-emitter';
@@ -29,17 +29,14 @@ import { User } from '../common/entities/user.entity';
 import { hasAdminPrivileges } from '../common/auth-context';
 // M6 拆分：BannedIP / RateLimitService / bcrypt 随访问控制域迁移至 FileAccessControlService
 import {
-  databaseForUpdate,
   databasePessimisticWriteLock,
-  databaseQuery,
-  databaseRawQuery,
-  getDatabaseType,
   isDatabaseUniqueViolation,
 } from '../database/database-types';
 import { ShareAudit } from '../common/entities/share-audit.entity';
 
 import { AuditService } from '../common/services/audit.service';
 import { FolderService } from '../folder/folder.service';
+import { FileTagService } from './file-tag.service';
 import { DirectoryNamespaceService } from '../common/services/directory-namespace.service';
 import { UploadJobService } from './upload-job.service';
 import { FileCacheService } from './file-cache.service';
@@ -185,6 +182,8 @@ export class FileService implements OnModuleInit {
     private readonly uploadConfig: FileUploadConfigService,
     // A-31：目录清扫归属 folder 域（见 folder.service.sweepDeletedFolders）
     private readonly folderService: FolderService,
+    // A-04：标签关联域（见 file-tag.service.ts）
+    private readonly fileTags: FileTagService,
     // 阶段 4（P2）可选依赖：账号池回源与副本表。均为 @Optional：
     // 模块未装配或账号池未启用时，回源行为与改造前逐字节一致。
     @Optional() @Inject(AccountAwareDownloadService)
@@ -1501,7 +1500,7 @@ export class FileService implements OnModuleInit {
         savedFile = await this.fileRepository.manager.transaction(async (manager) => {
           const created = await manager.getRepository(File).save(newFile);
           if (tagIds?.length) {
-            await this.insertFileTags(manager, created.id, tagIds);
+            await this.fileTags.insertFileTags(manager, created.id, tagIds);
           }
           await this.namespaceService.acquire(manager, {
             ownerId: user.id,
@@ -1726,7 +1725,7 @@ export class FileService implements OnModuleInit {
       // 文件/文件夹重名的实体。记录写入与名称占用纳入同一事务。
       const created = await manager.getRepository(File).save(newFile);
       if (tagIds && tagIds.length > 0) {
-        await this.insertFileTags(manager, created.id, tagIds);
+        await this.fileTags.insertFileTags(manager, created.id, tagIds);
       }
       await this.namespaceService.acquire(manager, {
         ownerId: user.id,
@@ -3730,7 +3729,7 @@ export class FileService implements OnModuleInit {
       // 一旦失败会在文件已落库后抛出普通「上传失败」，形成「前端失败但文件真实存在」
       // 的幽灵失败（用户重复上传产生重复文件）。
       if (tagIds && tagIds.length > 0) {
-        await this.insertFileTags(manager, created.id, tagIds);
+        await this.fileTags.insertFileTags(manager, created.id, tagIds);
       }
       await this.namespaceService.acquire(manager, {
         ownerId: user.id,
@@ -3773,111 +3772,6 @@ export class FileService implements OnModuleInit {
     } else if (savedFile.mimeType?.startsWith('image/')) {
       await this.generateAndSaveThumbnail(savedFile);
     }
-  }
-
-  /**
-   * 设置文件标签（全量替换模式，事务内执行）
-   */
-  async setFileTags(fileId: string, user: User, tagIds: string[]): Promise<void> {
-    const file = await this.fileRepository.findOne({ where: { id: fileId } });
-    if (!file) {
-      throw new NotFoundException('文件不存在');
-    }
-
-    // 权限校验：文件所有者或管理员（API Key 一律按普通用户处理）
-    if (file.uploaderId !== user.id && !hasAdminPrivileges(user)) {
-      throw new ForbiddenException('无权操作此文件');
-    }
-
-    const uniqueTagIds = [...new Set(tagIds)].sort();
-
-    // 固定锁顺序：files → 排序后的 tags → file_tags，避免与父表级联删除形成环形等待。
-    await this.fileRepository.manager.transaction(async (manager) => {
-      const dbType = getDatabaseType();
-      const lockedFiles = await databaseQuery<Array<{ id: string }>>(manager, `SELECT id FROM files WHERE id = $1${databaseForUpdate(manager.dataSource.options.type)}`, [fileId], dbType);
-      if (lockedFiles.length === 0) {
-        throw new NotFoundException('文件不存在');
-      }
-      if (uniqueTagIds.length > 0) {
-        const tagPlaceholders = uniqueTagIds.map((_, index) => `$${index + 1}`).join(', ');
-        await databaseQuery(manager, `SELECT id FROM tags WHERE id IN (${tagPlaceholders}) ORDER BY id${databaseForUpdate(manager.dataSource.options.type, 'key-share')}`, uniqueTagIds, dbType);
-      }
-      await databaseRawQuery(manager, 'DELETE FROM file_tags WHERE "fileId" = $1', [fileId]);
-      if (uniqueTagIds.length > 0) {
-        await this.insertFileTags(manager, fileId, uniqueTagIds);
-      }
-    });
-
-    this.auditService.log({
-      action: 'tag_set_file',
-      userId: user.id,
-      resourceType: 'file',
-      resourceId: fileId,
-      metadata: { tagIds },
-    });
-  }
-
-  /**
-   * 移除文件单个标签
-   */
-  async removeFileTag(fileId: string, user: User, tagId: string): Promise<void> {
-    const file = await this.fileRepository.findOne({ where: { id: fileId } });
-    if (!file) {
-      throw new NotFoundException('文件不存在');
-    }
-
-    if (file.uploaderId !== user.id && !hasAdminPrivileges(user)) {
-      throw new ForbiddenException('无权操作此文件');
-    }
-
-    // PERF-B-101：必须经 databaseQuery + RETURNING 判定删除是否命中：
-    // PG 的 DELETE 返回 [rows, count] 元组，affected 归一化后被丢弃；SQLite 下 result[1] 恒为
-    // undefined（旧写法判定恒假 → 「关联不存在」永不抛出，假成功）。两方言统一按返回行数判定。
-    const deletedRows = await databaseQuery<Array<{ tagId: string }>>(
-      this.fileRepository.manager,
-      'DELETE FROM file_tags WHERE "fileId" = $1 AND "tagId" = $2 RETURNING "tagId"',
-      [fileId, tagId],
-      getDatabaseType(),
-    );
-
-    if (deletedRows.length === 0) {
-      throw new NotFoundException('标签关联不存在');
-    }
-
-    this.auditService.log({
-      action: 'tag_set_file',
-      userId: user.id,
-      resourceType: 'file',
-      resourceId: fileId,
-      metadata: { removedTagId: tagId },
-    });
-  }
-
-  /**
-   * 参数化插入 file_tags 关联，防止 SQL 注入
-   * tagIds 必须先通过 UUID 格式校验后才调用此方法
-   */
-  private async insertFileTags(
-    manager: EntityManager,
-    fileId: string,
-    tagIds: string[],
-  ): Promise<void> {
-    if (!tagIds || tagIds.length === 0) return;
-    // UUID 格式防御性校验
-    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    for (const tagId of tagIds) {
-      if (!uuidRegex.test(tagId)) {
-        throw new BadRequestException(`无效的 tagId 格式: ${tagId}`);
-      }
-    }
-    // 参数化批量 INSERT，避免 SQL 注入
-    const placeholders = tagIds.map((_, i) => `($${i * 2 + 1}, $${i * 2 + 2})`).join(', ');
-    const params: any[] = [];
-    tagIds.forEach((tagId) => { params.push(fileId, tagId); });
-    await databaseRawQuery(manager,
-      `INSERT INTO file_tags ("fileId", "tagId") VALUES ${placeholders}`,
-      params,
-    );
   }
 
   /**

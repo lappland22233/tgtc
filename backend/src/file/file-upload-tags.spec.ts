@@ -7,6 +7,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { getQueueToken } from '@nestjs/bull';
 import { FileService } from './file.service';
+import { FileTagService } from './file-tag.service';
 import { FileAccessControlService } from './file-access-control.service';
 import { FileUploadConfigService } from './file-upload-config.service';
 import { FolderService } from '../folder/folder.service';
@@ -59,6 +60,7 @@ function makeMulterFile(): Express.Multer.File {
 
 describe('FileService 上传标签事务（M2/N1）', () => {
   let service: FileService;
+  let tagService: FileTagService;
   let fileRepo: any;
   let auditServiceMock: { log: jest.Mock; logAwait: jest.Mock };
   let transactionQuery: jest.Mock;
@@ -92,6 +94,7 @@ describe('FileService 上传标签事务（M2/N1）', () => {
     const moduleRef: TestingModule = await Test.createTestingModule({
       providers: [
         FileService,
+        FileTagService,
         // M6 拆分：上传配置 / 类型校验域（用真实实现，保证大小/类型校验行为不变）
         FileUploadConfigService,
         { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
@@ -121,6 +124,7 @@ describe('FileService 上传标签事务（M2/N1）', () => {
     }).compile();
 
     service = moduleRef.get(FileService);
+    tagService = moduleRef.get(FileTagService);
   });
 
   const invoke = (tagIds?: string[]) =>
@@ -187,7 +191,7 @@ describe('FileService 上传标签事务（M2/N1）', () => {
       process.env.DB_TYPE = 'postgres';
       fileRepo.manager.query.mockResolvedValue([[{ tagId: validTagId }], 1]);
 
-      await expect(service.removeFileTag(createdFileId, owner, validTagId)).resolves.toBeUndefined();
+      await expect(tagService.removeFileTag(createdFileId, owner, validTagId)).resolves.toBeUndefined();
 
       expect(fileRepo.manager.query).toHaveBeenCalledWith(
         expect.stringContaining('RETURNING "tagId"'),
@@ -202,7 +206,7 @@ describe('FileService 上传标签事务（M2/N1）', () => {
       process.env.DB_TYPE = 'postgres';
       fileRepo.manager.query.mockResolvedValue([[], 0]);
 
-      await expect(service.removeFileTag(createdFileId, owner, validTagId)).rejects.toThrow('标签关联不存在');
+      await expect(tagService.removeFileTag(createdFileId, owner, validTagId)).rejects.toThrow('标签关联不存在');
       expect(auditServiceMock.log).not.toHaveBeenCalled();
     });
 
@@ -210,7 +214,7 @@ describe('FileService 上传标签事务（M2/N1）', () => {
       process.env.DB_TYPE = 'sqlite';
       fileRepo.manager.query.mockResolvedValue([{ tagId: validTagId }]);
 
-      await expect(service.removeFileTag(createdFileId, owner, validTagId)).resolves.toBeUndefined();
+      await expect(tagService.removeFileTag(createdFileId, owner, validTagId)).resolves.toBeUndefined();
 
       expect(fileRepo.manager.query).toHaveBeenCalledWith(
         expect.stringMatching(/DELETE FROM file_tags[\s\S]*RETURNING "tagId"/),
@@ -223,7 +227,7 @@ describe('FileService 上传标签事务（M2/N1）', () => {
       process.env.DB_TYPE = 'sqlite';
       fileRepo.manager.query.mockResolvedValue([]);
 
-      await expect(service.removeFileTag(createdFileId, owner, validTagId)).rejects.toThrow('标签关联不存在');
+      await expect(tagService.removeFileTag(createdFileId, owner, validTagId)).rejects.toThrow('标签关联不存在');
       expect(auditServiceMock.log).not.toHaveBeenCalled();
     });
   });
