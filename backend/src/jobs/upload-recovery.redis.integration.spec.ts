@@ -58,7 +58,8 @@ describeRedis('真实 Redis 上传恢复与并发准入', () => {
     const { FileUploadProcessor } = jest.requireActual<typeof import('./file-upload.processor')>('./file-upload.processor');
     const { TasksService } = jest.requireActual<typeof import('../tasks/tasks.service')>('../tasks/tasks.service');
     processor = new FileUploadProcessor(
-      files, { uploadFile: uploadToTelegram } as never, {} as never, undefined,
+      files, { uploadFile: uploadToTelegram } as never, {} as never,
+      { cleanupNonTelegramObject: async () => undefined } as never, undefined,
       {
         isActive: () => true,
         upload: async () => { throw new AccountUploadUnavailableError(true, 60_000); },

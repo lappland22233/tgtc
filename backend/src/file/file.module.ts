@@ -22,6 +22,7 @@ import { ThumbnailCryptoService } from './thumbnail-crypto.service';
 import { UploadJobService } from './upload-job.service';
 import { FileQueryService } from './file-query.service';
 import { FileTagService } from './file-tag.service';
+import { FileObjectCleanupService } from './file-object-cleanup.service';
 import { UploadConcurrencyService } from './upload-concurrency.service';
 import { ChunkUploadService } from './chunk-upload.service';
 import { ChunkUploadController } from './chunk-upload.controller';
@@ -90,6 +91,7 @@ import { StorageModule } from '../storage/storage.module';
     UploadJobService,
     FileQueryService,
     FileTagService,
+    FileObjectCleanupService,
     UploadConcurrencyService,
     UploadDiskBudgetService,
     ChunkUploadService,
@@ -110,6 +112,7 @@ import { StorageModule } from '../storage/storage.module';
   exports: [
     FileService,
     FileQueryService,
+    FileObjectCleanupService,
     UploadDiskBudgetService,
     FileCacheService,
     DownloadResourceCoordinatorService,

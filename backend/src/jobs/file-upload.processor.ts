@@ -8,6 +8,7 @@ import { QUEUE_NAMES } from './bull-queue.module';
 import { File } from '../common/entities/file.entity';
 import { TelegramService } from '../telegram/telegram.service';
 import { FileService } from '../file/file.service';
+import { FileObjectCleanupService } from '../file/file-object-cleanup.service';
 import { UploadDiskBudgetService } from '../file/upload-disk-budget.service';
 import { AccountAwareUploadService, AccountUploadUnavailableError } from '../telegram-account-pool/account-aware-upload.service';
 // 可插拔存储后端（S3 / WebDAV / GDrive）：可选依赖，未装配时非 TG 文件无法上传（诊断性失败）
@@ -64,6 +65,8 @@ export class FileUploadProcessor {
     private fileRepository: Repository<File>,
     private telegramService: TelegramService,
     private fileService: FileService,
+    // A-04：远端对象回收已下沉独立服务
+    private readonly objectCleanup: FileObjectCleanupService,
     @Optional() private readonly uploadDiskBudget?: UploadDiskBudgetService,
     /**
      * 账号池上传选号（可选依赖）：未启用账号池时逐字节等价于原单账号链路。
@@ -467,7 +470,7 @@ export class FileUploadProcessor {
           && (oldStorageRef.storageObjectRef !== result.storageObjectRef
             || oldStorageRef.storageAccountId !== result.storageAccountId)
         ) {
-          void this.fileService.cleanupNonTelegramObject(oldStorageRef);
+          void this.objectCleanup.cleanupNonTelegramObject(oldStorageRef);
         }
         // TG 覆盖：旧引用若是非 TG 后端（S3/WebDAV/GDrive），同样要清掉那个远端对象，
         // 否则切换后端后旧对象永久残留（用户已改用 Telegram，不会再有路径去清理它）。
@@ -477,7 +480,7 @@ export class FileUploadProcessor {
           && oldStorageRef.storageBackend !== 'telegram'
           && oldStorageRef.storageObjectRef
         ) {
-          void this.fileService.cleanupNonTelegramObject(oldStorageRef);
+          void this.objectCleanup.cleanupNonTelegramObject(oldStorageRef);
         }
       } catch (error) {
         this.logger.warn(`文件远端上传或提交失败 (fileId=${fileId}, 第 ${attempt} 次): ${(error as Error).message}`);

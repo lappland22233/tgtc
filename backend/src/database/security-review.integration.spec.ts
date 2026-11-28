@@ -252,7 +252,7 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     const files = Object.assign(Object.create(services.FileService.prototype), {
       fileRepository: repo, namespaceService: new services.DirectoryNamespaceService(db), auditService: audit,
       fileCacheService: { invalidate: jest.fn() }, thumbnailService: { deleteLocalThumbnail: jest.fn() },
-      cleanupGDriveCacheObject: jest.fn(), cleanupNonTelegramObject: jest.fn(),
+      objectCleanup: { cleanupGDriveCacheObject: jest.fn(), cleanupNonTelegramObject: jest.fn() },
     });
     const transaction = repo.manager.transaction.bind(repo.manager);
     // Run the competing request just before the first request can lock the row.
@@ -265,10 +265,10 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     await expect(files[loser](file.id, owner)).rejects.toThrow();
     if (first === 'restore') {
       expect(await repo.findOneBy({ id: file.id })).toMatchObject({ isDeleted: false, gdriveCacheObjectRef: 'cached' });
-      expect(files.cleanupGDriveCacheObject).not.toHaveBeenCalled();
+      expect(files.objectCleanup.cleanupGDriveCacheObject).not.toHaveBeenCalled();
     } else {
       expect(await repo.findOneBy({ id: file.id })).toBeNull();
-      expect(files.cleanupGDriveCacheObject).toHaveBeenCalledWith(expect.objectContaining({ id: file.id, gdriveCacheObjectRef: 'cached' }));
+      expect(files.objectCleanup.cleanupGDriveCacheObject).toHaveBeenCalledWith(expect.objectContaining({ id: file.id, gdriveCacheObjectRef: 'cached' }));
     }
   });
 

@@ -64,6 +64,7 @@ function setup(options: { noCacheMode?: boolean; cacheError?: Error } = {}) {
     {} as never,               // 17 uploadConfig
     {} as never,               // 18 folderService（目录清扫已下沉 folder 域）
     {} as never,               // 19 fileTags（标签域已下沉）
+    {} as never,               // 20 objectCleanup（远端对象回收已下沉）
     null,                      // 18 accountAwareDownload（可选）
     null,                      // 19 accountAwareUpload（可选）
     null,                      // 20 fileCopies（可选）

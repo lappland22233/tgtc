@@ -92,11 +92,13 @@ function makeProcessor(
   fileService: ReturnType<typeof makeFileService>,
   storageRouter: ReturnType<typeof makeStorageRouter> | undefined,
   telegram?: any,
+  objectCleanup: { cleanupNonTelegramObject: jest.Mock } = { cleanupNonTelegramObject: jest.fn().mockResolvedValue(undefined) },
 ) {
   return new FileUploadProcessor(
     repo as any,
     telegram ?? ({ uploadFile: jest.fn() } as any),
     fileService as any,
+    objectCleanup as any,
     undefined,
     undefined,
     storageRouter as any,
@@ -180,11 +182,12 @@ describe('FileUploadProcessor 非 TG 存储后端分支', () => {
         storageObjectRef: 'new-ref',
       }));
     const fileService = makeFileService();
-    const processor = makeProcessor(repo, fileService, makeStorageRouter({ objectRef: 'new-ref', accountId: 'acc-1', size: 2048 }));
+    const objectCleanup = { cleanupNonTelegramObject: jest.fn().mockResolvedValue(undefined) };
+    const processor = makeProcessor(repo, fileService, makeStorageRouter({ objectRef: 'new-ref', accountId: 'acc-1', size: 2048 }), undefined, objectCleanup);
 
     await processor.uploadToTelegram(makeJob(0));
 
-    expect(fileService.cleanupNonTelegramObject).toHaveBeenCalledWith(expect.objectContaining({
+    expect(objectCleanup.cleanupNonTelegramObject).toHaveBeenCalledWith(expect.objectContaining({
       storageBackend: 's3',
       storageAccountId: 'acc-old',
       storageObjectRef: 'old-ref',

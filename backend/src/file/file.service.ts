@@ -37,6 +37,7 @@ import { ShareAudit } from '../common/entities/share-audit.entity';
 import { AuditService } from '../common/services/audit.service';
 import { FolderService } from '../folder/folder.service';
 import { FileTagService } from './file-tag.service';
+import { FileObjectCleanupService } from './file-object-cleanup.service';
 import { DirectoryNamespaceService } from '../common/services/directory-namespace.service';
 import { UploadJobService } from './upload-job.service';
 import { FileCacheService } from './file-cache.service';
@@ -184,6 +185,8 @@ export class FileService implements OnModuleInit {
     private readonly folderService: FolderService,
     // A-04：标签关联域（见 file-tag.service.ts）
     private readonly fileTags: FileTagService,
+    // A-04：远端对象回收域（见 file-object-cleanup.service.ts）
+    private readonly objectCleanup: FileObjectCleanupService,
     // 阶段 4（P2）可选依赖：账号池回源与副本表。均为 @Optional：
     // 模块未装配或账号池未启用时，回源行为与改造前逐字节一致。
     @Optional() @Inject(AccountAwareDownloadService)
@@ -514,39 +517,6 @@ export class FileService implements OnModuleInit {
   }
 
   /**
-   * 非 TG 远端对象的共享安全清理（覆盖提交后 / 永久删除后调用）。
-   *
-   * 红线：仅当无其他 File 行引用同一 (storageAccountId, storageObjectRef) 时才删除
-   * （引用复制可能共享远端对象）；best-effort，失败只告警绝不影响主流程结论。
-   * TG 对象维持不删现状（telegramFileId 可能被多条记录共享）。
-   * 公开给 FileUploadProcessor：异步覆盖提交后清理旧对象复用同一共享检查口径。
-   */
-  async cleanupNonTelegramObject(ref: {
-    storageBackend?: string | null;
-    storageAccountId?: string | null;
-    storageObjectRef?: string | null;
-  }): Promise<void> {
-    if (!this.storageRouter || !isRemoteStorageBackend(ref.storageBackend)) return;
-    const accountId = (ref.storageAccountId || '').trim();
-    const objectRef = (ref.storageObjectRef || '').trim();
-    if (!accountId || !objectRef) return;
-    try {
-      const shared = await this.fileRepository.count({
-        where: { storageAccountId: accountId, storageObjectRef: objectRef },
-      });
-      if (shared > 0) {
-        this.logger.debug(`远端对象仍被 ${shared} 条记录引用，跳过删除（backend=${ref.storageBackend}）`);
-        return;
-      }
-      await this.storageRouter.deleteRemoteObject(ref.storageBackend, accountId, objectRef);
-    } catch (error) {
-      this.logger.warn(
-        `远端对象清理失败（不影响主流程，对象残留）：${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  }
-
-  /**
    * Google 双写（网页上传成功后的镜像，以及失败重试）。
    *
    * - 传 `localPath`：上传任务内的快路径，直接读本地临时文件，避免再从 Telegram 拉一遍；
@@ -799,33 +769,6 @@ export class FileService implements OnModuleInit {
     const opened = await this.openSourceStream(file, size, { noCache: true, upstreamLeaseHeld: true });
     for await (const chunk of opened.stream) {
       yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Buffer);
-    }
-  }
-
-  /**
-   * Google 缓存副本清理：删除文件时若含有 GDrive 缓存副本，通过 StorageRouter 删除远端对象以释放 Google 盘容量。
-   */
-  async cleanupGDriveCacheObject(ref: {
-    gdriveCacheAccountId?: string | null;
-    gdriveCacheObjectRef?: string | null;
-  }): Promise<void> {
-    if (!this.storageRouter) return;
-    const accountId = (ref.gdriveCacheAccountId || '').trim();
-    const objectRef = (ref.gdriveCacheObjectRef || '').trim();
-    if (!accountId || !objectRef) return;
-    try {
-      const shared = await this.fileRepository.count({
-        where: { gdriveCacheAccountId: accountId, gdriveCacheObjectRef: objectRef },
-      });
-      if (shared > 0) {
-        this.logger.debug(`Google 缓存对象仍被 ${shared} 条记录引用，跳过删除`);
-        return;
-      }
-      await this.storageRouter.deleteRemoteObject('gdrive', accountId, objectRef);
-    } catch (error) {
-      this.logger.warn(
-        `Google 缓存对象清理失败（不影响主流程，对象残留）：${error instanceof Error ? error.message : String(error)}`,
-      );
     }
   }
 
@@ -1207,7 +1150,7 @@ export class FileService implements OnModuleInit {
       && (capturedStorageRef.storageObjectRef !== (params.storageObjectRef ?? null)
         || capturedStorageRef.storageAccountId !== (params.storageAccountId ?? null))
     ) {
-      void this.cleanupNonTelegramObject(capturedStorageRef);
+      void this.objectCleanup.cleanupNonTelegramObject(capturedStorageRef);
     }
 
     const capturedGDriveRef = oldGDriveCacheRef as {
@@ -1215,7 +1158,7 @@ export class FileService implements OnModuleInit {
       gdriveCacheObjectRef: string | null;
     } | null;
     if (capturedGDriveRef?.gdriveCacheObjectRef) {
-      void this.cleanupGDriveCacheObject(capturedGDriveRef);
+      void this.objectCleanup.cleanupGDriveCacheObject(capturedGDriveRef);
     }
 
     this.auditService.log({
@@ -1457,7 +1400,7 @@ export class FileService implements OnModuleInit {
             gdriveCacheObjectRef: string | null;
           } | null;
           if (capturedGDriveRef?.gdriveCacheObjectRef) {
-            void this.cleanupGDriveCacheObject(capturedGDriveRef);
+            void this.objectCleanup.cleanupGDriveCacheObject(capturedGDriveRef);
           }
           // 审计覆盖意图（status=processing，真实引用由 processor 落库后另有流程记录）
           this.auditService.log({
@@ -2135,8 +2078,8 @@ export class FileService implements OnModuleInit {
     await this.fileCacheService.invalidate(id);
 
     // 非 TG 后端：DB 删除成功后经共享引用检查 best-effort 清理远端对象（TG 维持不删现状）
-    void this.cleanupNonTelegramObject(file);
-    void this.cleanupGDriveCacheObject(file);
+    void this.objectCleanup.cleanupNonTelegramObject(file);
+    void this.objectCleanup.cleanupGDriveCacheObject(file);
 
     // 审计日志：按实际操作者区分管理员强删与用户自助强删
     await this.auditService.logAwait({
@@ -2230,8 +2173,8 @@ export class FileService implements OnModuleInit {
           await this.thumbnailService.deleteLocalThumbnail(file);
           await this.fileCacheService.invalidate(fileId);
           // 非 TG 后端：经共享引用检查 best-effort 清理远端对象（失败只告警，不影响删除结论）
-          void this.cleanupNonTelegramObject(file);
-          void this.cleanupGDriveCacheObject(file);
+          void this.objectCleanup.cleanupNonTelegramObject(file);
+          void this.objectCleanup.cleanupGDriveCacheObject(file);
           deletedCount++;
           await this.auditService.logAwait({
             action: 'file_delete',
