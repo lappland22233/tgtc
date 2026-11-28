@@ -7,7 +7,7 @@ import * as fs from 'fs';
 import { createReadStream } from 'fs';
 import type { StorageUploadReceipt } from '../storage/storage.types';
 import { isRemoteStorageBackend } from '../storage/storage.types';
-import { GDRIVE_CACHE_LEASE_MS, gdriveCacheBackoffMs } from '../common/utils/gdrive-cache-backoff';
+import { GDRIVE_CACHE_LEASE_MS, gdriveCacheBackoffMs, startGDriveCacheLeaseRenewal } from '../common/utils/gdrive-cache-backoff';
 import { File } from '../common/entities/file.entity';
 import { StorageRouterService } from '../storage/storage-router.service';
 import { FileSourceRouterService } from './file-source-router.service';
@@ -101,8 +101,8 @@ export class GDriveCacheMirrorService {
       if (!(await this.claimGDriveCacheMirror(file))) return;
 
       // 上传可能远超租约时长：定期续期，避免被重试扫描重复领取
-      leaseTimer = this.startGDriveCacheLeaseRenewal(file.id);
       const targetFile = file; // 供闭包捕获（file 在下方可能被重新赋值）
+      leaseTimer = startGDriveCacheLeaseRenewal(() => this.renewGDriveCacheLease(targetFile.id));
       const localPath = options.localPath && fs.existsSync(options.localPath) ? options.localPath : undefined;
       receipt = await storageRouter.upload({
         backendType: 'gdrive',
@@ -163,13 +163,6 @@ export class GDriveCacheMirrorService {
   private readonly gdriveCacheRepending = new Map<string, { localPath?: string; knownSize?: number }>();
 
   /** 上传期间持续续期，避免长传输被重试扫描重复领取 */
-  private startGDriveCacheLeaseRenewal(fileId: string): NodeJS.Timeout {
-    const timer = setInterval(() => {
-      void this.renewGDriveCacheLease(fileId).catch(() => undefined);
-    }, Math.max(30_000, Math.floor(GDRIVE_CACHE_LEASE_MS / 2)));
-    timer.unref?.();
-    return timer;
-  }
 
   /** 仅当仍处于 pending 时把租约推到下一个完整窗口（不复活已 ready/failed 的行） */
   private async renewGDriveCacheLease(fileId: string): Promise<void> {

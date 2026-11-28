@@ -19,7 +19,7 @@ import { AccountAwareDownloadService } from '../telegram-account-pool/account-aw
 import type { AccountAwareDownloadFailure } from '../telegram-account-pool/account-aware-stream.types';
 import { StorageRouterService } from '../storage/storage-router.service';
 import { GDRIVE_MULTIPART_MAX_BYTES, StorageUploadSourceError } from '../storage/storage.types';
-import { GDRIVE_CACHE_LEASE_MS } from '../common/utils/gdrive-cache-backoff';
+import { startGDriveCacheLeaseRenewal } from '../common/utils/gdrive-cache-backoff';
 import type { StorageUploadParams, StorageUploadReceipt } from '../storage/storage.types';
 import { TelegramBotFileGrant } from '../common/entities/telegram-bot-file-grant.entity';
 import { TelegramBotInboundTask } from '../common/entities/telegram-bot-inbound-task.entity';
@@ -1974,13 +1974,6 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
   }
 
   /** 上传期间续期，避免长传输被重试扫描重复领取（行级 lease 只有 10 分钟） */
-  private startGrantLeaseRenewal(grantId: string): NodeJS.Timeout {
-    const timer = setInterval(() => {
-      void this.grantService.renewGDriveCacheLease(grantId).catch(() => undefined);
-    }, Math.max(30_000, Math.floor(GDRIVE_CACHE_LEASE_MS / 2)));
-    timer.unref?.();
-    return timer;
-  }
 
   private async runGrantGDriveCacheMirror(
     grant: TelegramBotFileGrant,
@@ -1993,7 +1986,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
     if (!storageRouter) return;
     if (!(await storageRouter.isGDriveCacheModeEnabled().catch(() => false))) return;
     if (!(await this.grantService.markGDriveCachePending(grant.id).catch(() => false))) return;
-    onLeaseTimer(this.startGrantLeaseRenewal(grant.id));
+    onLeaseTimer(startGDriveCacheLeaseRenewal(() => this.grantService.renewGDriveCacheLease(grant.id)));
 
     const mirrorSignal = signal ?? new AbortController().signal;
     const reported = Number(grant.fileSize);
