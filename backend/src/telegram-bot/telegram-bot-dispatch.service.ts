@@ -175,6 +175,30 @@ function telegramBackoffMs(error: unknown): number | null {
  * - 由同一账号回复用户（跨账号代发会造成身份错用）；
  * - 把该账号的 `file_id` 归属写入 Grant（回退安全锚点）与副本表。
  */
+/**
+ * A-07：入站副本登记的窄输入。
+ *
+ * 此前队列 worker 为了复用登记方法，伪造了一个 TelegramMessage 形状的对象
+ * （chat.type 填 private、message_id 强转 Number），把「Telegram 更新」当成通用载荷。
+ * 改为显式契约后，worker 直接传任务字段，真实消息侧只做一次字段映射。
+ */
+export interface InboundCopyRegistration {
+  chatId: string;
+  messageId: string;
+  fileId: string;
+  fileUniqueId?: string;
+  fileSize?: number | null;
+}
+
+export function inboundRegistrationOf(message: TelegramMessage): InboundCopyRegistration {
+  return {
+    chatId: String(message.chat?.id ?? ''),
+    messageId: String(message.message_id ?? ''),
+    fileId: message.document?.file_id ?? '',
+    fileUniqueId: message.document?.file_unique_id,
+    fileSize: message.document?.file_size,
+  };
+}
 export interface BotUpdateContext {
   accountId?: string;
   receiverBotId?: string;
@@ -360,7 +384,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         // 池化模式的跨账号可见性补登记：若该消息来自用户账号中继（群/频道），
         // 每个 bot 会各自收到一次 → 在此登记「本账号的副本」（策略 B 的完成条件）。
         if (message.document?.file_id) {
-          await this.registerInboundCopyAndForward(message, accountId);
+          await this.registerInboundCopyAndForward(inboundRegistrationOf(message), accountId);
         }
         return;
       }
@@ -754,16 +778,16 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
    * `shouldSuppressArchiveForward`）。
    */
   private async registerInboundCopyAndForward(
-    message: TelegramMessage,
+    input: InboundCopyRegistration,
     accountId?: string,
   ): Promise<void> {
     const pool = this.pool;
     const copies = this.copies;
     if (!accountId || !pool?.isActive() || !copies) return;
-    const doc = message.document;
-    if (!doc?.file_id) return;
-    const chatId = String(message.chat?.id ?? '');
-    const messageId = String(message.message_id ?? '');
+    if (!input.fileId) return;
+    const chatId = input.chatId;
+    const messageId = input.messageId;
+    const doc = { file_id: input.fileId, file_unique_id: input.fileUniqueId, file_size: input.fileSize };
 
     // 逻辑主键必须是跨账号稳定的 `file_unique_id`；缺失时**绝不退化为 `file_id`**
     // （`file_id` 按账号隔离，用它当逻辑主键会把不同账号的文件错误聚合成同一逻辑文件）。
@@ -1179,7 +1203,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         return;
       }
 
-      await this.registerInboundCopyAndForward(message, accountId);
+      await this.registerInboundCopyAndForward(inboundRegistrationOf(message), accountId);
       await this.auditDocumentReceived(identity, message, fileSize);
       const whitelisted = quota.whitelisted;
       let quotaConsumed = false;
@@ -1754,9 +1778,11 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
       uploadReceipt = null;
       if (accountId && this.pool?.getConfig(accountId)?.token.split(':')[0] === task.receiverBotId) {
         await this.registerInboundCopyAndForward({
-          chat: { id: Number(task.chatId), type: 'private' },
-          message_id: Number(task.messageId),
-          document: { file_id: task.telegramFileId, file_unique_id: task.fileUniqueId ?? undefined, file_size: size },
+          chatId: task.chatId,
+          messageId: task.messageId,
+          fileId: task.telegramFileId,
+          fileUniqueId: task.fileUniqueId ?? undefined,
+          fileSize: size,
         }, accountId).catch(() => { this.logger.warn(`Bot 收件任务 ${task.id} 的副本登记或归档失败`); });
       }
     } catch (error) {
