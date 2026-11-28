@@ -7,7 +7,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { Not, Repository, TreeRepository } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
-import * as bcrypt from 'bcryptjs';
+import { hashPassword, comparePassword } from '../common/utils/bcrypt-pool';
 import { randomBytes } from 'crypto';
 import { Readable } from 'stream';
 import { ShareLink, ShareTargetType, ShareLinkStatus } from '../common/entities/share-link.entity';
@@ -99,7 +99,7 @@ export class ShareService {
 
     // 3. bcrypt 加密密码（统一使用全局 BCRYPT_ROUNDS，避免轮数硬编码不一致）
     const password = dto.password
-      ? await bcrypt.hash(dto.password, BCRYPT_ROUNDS)
+      ? await hashPassword(dto.password, BCRYPT_ROUNDS)
       : null;
 
     // 4. 创建 ShareLink
@@ -207,7 +207,7 @@ export class ShareService {
       throw new BadRequestException('此分享无需密码');
     }
 
-    const valid = await bcrypt.compare(password, link.password);
+    const valid = await comparePassword(password, link.password);
     if (!valid) {
       if (ip) await this.passwordService.recordFailedAttempt(ip);
       // G5-08：token 维度失败累计锁定升级（IP 封禁可被分布式换 IP 绕过）
@@ -615,7 +615,7 @@ export class ShareService {
     // `currentAccessCount`，save() 会把这个增量抹掉，从而突破 maxAccessCount。
     const patch: Partial<ShareLink> = {};
     if (dto.password !== undefined) {
-      patch.password = dto.password ? await bcrypt.hash(dto.password, BCRYPT_ROUNDS) : null;
+      patch.password = dto.password ? await hashPassword(dto.password, BCRYPT_ROUNDS) : null;
     }
     if (dto.maxAccessCount !== undefined) patch.maxAccessCount = dto.maxAccessCount;
     if (dto.expiresIn !== undefined) {

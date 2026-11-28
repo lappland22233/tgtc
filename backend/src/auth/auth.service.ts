@@ -3,6 +3,7 @@ import { JwtService } from '@nestjs/jwt';
 import { InjectRepository, InjectDataSource } from '@nestjs/typeorm';
 import { Repository, DataSource } from 'typeorm';
 import * as bcrypt from 'bcryptjs';
+import { hashPassword, comparePassword } from '../common/utils/bcrypt-pool';
 import * as crypto from 'crypto';
 import { User, UserRole } from '../common/entities/user.entity';
 import { VerificationCode } from '../common/entities/verification-code.entity';
@@ -24,10 +25,9 @@ import { databaseQuery, getDatabaseType } from '../database/database-types';
  * 使"用户不存在"与"用户存在"路径耗时一致，消除时序侧信道（防邮箱枚举）。
  * 模块加载时用固定密码按 BCRYPT_ROUNDS 生成一次，保证哈希结构有效且轮数与真实校验一致。
  *
- * G9-16(P2)：bcryptjs 为纯 JS 实现。此处 hashSync 是唯一真正同步阻塞事件循环的调用
- * （仅在进程启动时执行一次，成本可接受）；其余均为 async API（内部 setImmediate 让出，
- * 但 CPU 仍占用主线程）。TODO: 登录/注册高峰如需彻底避免主线程 CPU 阻塞，评估将
- * bcrypt 哈希/比对迁移至 worker_threads，或切换原生 bcrypt（需 node-gyp，未确认不擅自改）。
+ * C-12：此处 hashSync 只在进程启动时执行一次，成本可接受；
+ * 运行期的哈希/比对已全部走 worker_threads 池（common/utils/bcrypt-pool），
+ * 不再占用主线程 CPU。dummy compare 与真实校验走同一个池，耗时对齐口径不变。
  */
 const DUMMY_PASSWORD_HASH = bcrypt.hashSync('timing-equalization-dummy', BCRYPT_ROUNDS);
 
@@ -115,7 +115,7 @@ export class AuthService {
       await this.validateVerificationCode(email, registerDto.code, 'register');
     }
 
-    const hashedPassword = await bcrypt.hash(registerDto.password, BCRYPT_ROUNDS);
+    const hashedPassword = await hashPassword(registerDto.password, BCRYPT_ROUNDS);
 
     // 使用事务 + 行锁确保超管角色的唯一性
     const queryRunner = this.dataSource.createQueryRunner();
@@ -224,7 +224,7 @@ export class AuthService {
     if (bannedIP) {
       // G1-03：封禁 IP 分支在 bcrypt 前执行 dummy compare 对齐耗时，
       // 并返回与"用户不存在/密码错误"一致的文案，消除枚举 oracle。
-      await bcrypt.compare(loginDto.password, DUMMY_PASSWORD_HASH);
+      await comparePassword(loginDto.password, DUMMY_PASSWORD_HASH);
       this.auditService.log({
         action: 'login_failed',
         userId: null,
@@ -250,7 +250,7 @@ export class AuthService {
     if (!user) {
       // 用户不存在时执行一次 dummy bcrypt.compare，使本路径耗时与"用户存在"路径一致，
       // 消除时序侧信道（不存在 ~1ms vs 存在执行 bcrypt ~250ms），防止邮箱枚举
-      await bcrypt.compare(loginDto.password, DUMMY_PASSWORD_HASH);
+      await comparePassword(loginDto.password, DUMMY_PASSWORD_HASH);
 
       const loginMaxFailures = await this.getLoginMaxFailures();
       const loginLockDuration = await this.getLoginLockDuration();
@@ -275,7 +275,7 @@ export class AuthService {
     // G1-03：封禁 / 未验证邮箱在 bcrypt 前快速返回差异化文案会构成枚举 oracle。
     // 统一先执行 dummy bcrypt.compare 对齐耗时，再返回与"密码错误"一致的文案。
     if (user.isBanned) {
-      await bcrypt.compare(loginDto.password, DUMMY_PASSWORD_HASH);
+      await comparePassword(loginDto.password, DUMMY_PASSWORD_HASH);
       this.auditService.log({
         action: 'login_failed',
         userId: user.id,
@@ -289,7 +289,7 @@ export class AuthService {
     // 邮箱验证开启时，未验证用户不允许登录
     const emailVerificationEnabled = await this.getConfigValue('EMAIL_VERIFICATION_ENABLED', 'false');
     if (!user.emailVerified && emailVerificationEnabled === 'true') {
-      await bcrypt.compare(loginDto.password, DUMMY_PASSWORD_HASH);
+      await comparePassword(loginDto.password, DUMMY_PASSWORD_HASH);
       this.auditService.log({
         action: 'login_failed',
         userId: user.id,
@@ -300,7 +300,7 @@ export class AuthService {
       throw new UnauthorizedException('邮箱或密码错误');
     }
 
-    const isPasswordValid = await bcrypt.compare(loginDto.password, user.password);
+    const isPasswordValid = await comparePassword(loginDto.password, user.password);
 
     if (!isPasswordValid) {
       const loginMaxFailures2 = await this.getLoginMaxFailures();
@@ -480,7 +480,7 @@ export class AuthService {
     const email = dto.email.toLowerCase().trim();
     await this.validateVerificationCode(email, dto.code, 'reset_password');
 
-    const hashedPassword = await bcrypt.hash(dto.newPassword, BCRYPT_ROUNDS);
+    const hashedPassword = await hashPassword(dto.newPassword, BCRYPT_ROUNDS);
     await this.userRepository.update(
       { email },
       { password: hashedPassword, passwordUpdatedAt: new Date() },

@@ -5,7 +5,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import * as bcrypt from 'bcryptjs';
+import { hashPassword, comparePassword } from '../common/utils/bcrypt-pool';
 import { File, FileAccessType } from '../common/entities/file.entity';
 import { ShareLink, ShareTargetType, ShareLinkStatus } from '../common/entities/share-link.entity';
 import { User } from '../common/entities/user.entity';
@@ -205,7 +205,7 @@ export class FileAccessControlService {
 
     assertFileWritable(file, user);
 
-    const hashedPassword = password ? await bcrypt.hash(password, BCRYPT_ROUNDS) : null;
+    const hashedPassword = password ? await hashPassword(password, BCRYPT_ROUNDS) : null;
     await this.fileRepository.update(id, { password: hashedPassword });
     await this.mirrorConstraints(id, { password: hashedPassword });
 
@@ -254,7 +254,7 @@ export class FileAccessControlService {
       return true;
     }
 
-    return bcrypt.compare(password, file.password);
+    return comparePassword(password, file.password);
   }
 
   /**
