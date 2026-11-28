@@ -7,7 +7,7 @@ import { PassThrough, Readable } from 'stream';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { TelegramService } from '../telegram/telegram.service';
-import { TelegramRateLimitError, TelegramRequestRejectedError, isNonDegradableBadRequest, isPermanentRejection } from '../telegram/telegram.errors';
+import { TelegramRateLimitError } from '../telegram/telegram.errors';
 import { AuditService } from '../common/services/audit.service';
 import { AuditStatus } from '../common/entities/audit-log.entity';
 import type { TelegramCallbackQuery, TelegramMessage, TelegramUpdate, TelegramUser } from '../telegram/telegram.types';
@@ -38,6 +38,7 @@ import { TelegramBotAdminService } from './telegram-bot-admin.service';
 import { TelegramBotCommandMenuService } from './telegram-bot-command-menu.service';
 import { TelegramBotIdentity, BOT_CONFIG_DEFAULTS, BOT_CONFIG_LIMITS, TelegramBotRuntimeConfig } from './telegram-bot.types';
 import type { RenderedMessage } from './telegram-bot.message-renderer';
+import { BotMessageDeliveryService } from './bot-message-delivery.service';
 import {
   renderQueueNotice, renderHelp, renderQuota, renderQuotaDenied, renderLinkReady, renderWhitelistInput,
   renderNotice, renderAdminPanel, renderAdminLinks, renderRevokeConfirm, renderSettingChanged,
@@ -47,7 +48,6 @@ import { COMMAND_INDEX, commandsForUser } from './telegram-bot.commands';
 import type { TelegramTextSendOptions } from '../telegram/telegram.types';
 
 /** Telegram 单条消息文本上限（预留截断余量） */
-const MAX_MESSAGE_LENGTH = 3800;
 /** 管理面板每页条数（直链/白名单）：5 行表格 + 按钮在消息长度内保持可读 */
 const ADMIN_PAGE_SIZE = 5;
 /** 直链有效期预设档位（面板按钮；精确值用 /ttl 命令） */
@@ -301,6 +301,8 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
 
   constructor(
     private readonly telegramService: TelegramService,
+    // A-05：出站投递与降级链已下沉独立服务
+    private readonly delivery: BotMessageDeliveryService,
     private readonly botConfigService: TelegramBotConfigService,
     private readonly quotaService: TelegramBotQuotaService,
     private readonly grantService: TelegramBotGrantService,
@@ -393,7 +395,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         return;
       }
       if (this.isNonDocumentMedia(message)) {
-        await this.reply(
+        await this.delivery.reply(
           chatId,
           '请以「文件」方式发送：在 Telegram 中选择附件 → 文件，而不是图片/视频。',
           message.message_id,
@@ -406,7 +408,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         await this.handleInFlightChatNotice(conversationKey, chatId, message.message_id, accountId);
         return;
       }
-      await this.reply(chatId, this.buildHelpText(identity), message.message_id, accountId);
+      await this.delivery.reply(chatId, this.buildHelpText(identity), message.message_id, accountId);
     } catch (error) {
       if (error instanceof InboundPersistenceError) throw error;
       const message = error instanceof Error ? error.message : String(error);
@@ -677,7 +679,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
     };
 
     try {
-      const edited = await this.deliverRendered(rendered, (payload, options) =>
+      const edited = await this.delivery.deliverRendered(rendered, (payload, options) =>
         edit(payload, options).then(ok => (ok ? messageId : null)));
       if (edited) return edited;
     } catch (error) {
@@ -685,7 +687,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
       if (/message is not modified/i.test(message)) return messageId;
       if (!/message to edit not found|message can.t be edited/i.test(message)) throw error;
     }
-    return this.reply(chatId, rendered, undefined, accountId);
+    return this.delivery.reply(chatId, rendered, undefined, accountId);
   }
 
   /** 回应内联按钮回调；池化模式下必须用收到回调的那个 Bot 回应 */
@@ -761,20 +763,20 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
     // 权限门禁在解析参数**之前**：越权用户拿不到用法提示，无法据此推断命令存在
     if (spec.scope === 'admin' && !this.adminService.isAdmin(identity.telegramUserId)) {
       this.adminService.auditCommandDenied(identity, command, message.chat.type);
-      await this.reply(chatId, '该命令仅限管理员使用。', message.message_id, accountId);
+      await this.delivery.reply(chatId, '该命令仅限管理员使用。', message.message_id, accountId);
       return;
     }
 
     switch (spec.handler) {
       case 'help':
-        await this.reply(chatId, this.buildHelpText(identity), message.message_id, accountId);
+        await this.delivery.reply(chatId, this.buildHelpText(identity), message.message_id, accountId);
         // 管理员执行 /start|/help 时顺带同步其私人命令菜单（去抖 + best-effort）
         if (this.adminService.isAdmin(identity.telegramUserId)) {
           void this.commandMenu?.syncAdmin(identity.telegramUserId);
         }
         return;
       case 'id':
-        await this.reply(
+        await this.delivery.reply(
           chatId,
           renderNotice(`你的 Telegram 用户 ID：${identity.telegramUserId}`, { emphasize: [identity.telegramUserId] }),
           message.message_id,
@@ -820,7 +822,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
     accountId?: string,
   ): Promise<void> {
     const admin = this.adminService.isAdmin(identity.telegramUserId);
-    await this.reply(
+    await this.delivery.reply(
       chatId,
       admin
         ? renderNotice('未知命令。发送 /help 查看全部命令，或 /admin 打开管理面板。', { emphasize: ['/admin'] })
@@ -839,7 +841,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
     const config = await this.botConfigService.getConfig();
     const usageDate = this.quotaService.getBusinessDate(config.quotaTimezone);
     const quota = await this.quotaService.resolveQuota(identity.telegramUserId, config.dailyLimit, usageDate);
-    await this.reply(
+    await this.delivery.reply(
       chatId,
       renderQuota({
         whitelisted: quota.whitelisted,
@@ -872,7 +874,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
       resourceId: identity.telegramUserId,
       metadata: { telegramUserId: identity.telegramUserId, via: 'command' },
     });
-    await this.reply(chatId, await this.buildAdminPanel(), replyToMessageId, accountId);
+    await this.delivery.reply(chatId, await this.buildAdminPanel(), replyToMessageId, accountId);
   }
 
   /** 面板数据每次都重新读库：面板本身无状态，多个管理员并发操作不会互相看到旧值 */
@@ -907,7 +909,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
     const raw = (args[0] || '').trim();
     const ttl = Number(raw);
     if (!raw || !Number.isSafeInteger(ttl) || ttl < BOT_CONFIG_LIMITS.minTtlHours || ttl > BOT_CONFIG_LIMITS.maxTtlHours) {
-      await this.reply(chatId, `用法：/ttl <${BOT_CONFIG_LIMITS.minTtlHours}-${BOT_CONFIG_LIMITS.maxTtlHours}>`, replyToMessageId, accountId);
+      await this.delivery.reply(chatId, `用法：/ttl <${BOT_CONFIG_LIMITS.minTtlHours}-${BOT_CONFIG_LIMITS.maxTtlHours}>`, replyToMessageId, accountId);
       return;
     }
     await this.applyConfigChange({
@@ -931,7 +933,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
     const raw = (args[0] || '').trim().toLowerCase();
     const limit = raw === 'default' ? BOT_CONFIG_DEFAULTS.dailyLimit : Number(raw);
     if (!raw || (!Number.isSafeInteger(limit)) || limit < BOT_CONFIG_LIMITS.minDailyLimit || limit > BOT_CONFIG_LIMITS.maxDailyLimit) {
-      await this.reply(chatId, '用法：/limit <数量|default>', replyToMessageId, accountId);
+      await this.delivery.reply(chatId, '用法：/limit <数量|default>', replyToMessageId, accountId);
       return;
     }
     await this.applyConfigChange({
@@ -968,7 +970,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         return;
       }
       const detail = error instanceof Error ? error.message : String(error);
-      await this.reply(chatId, renderNotice(`设置失败：${detail}`), replyToMessageId, accountId);
+      await this.delivery.reply(chatId, renderNotice(`设置失败：${detail}`), replyToMessageId, accountId);
       return;
     }
     this.auditService.log({
@@ -986,7 +988,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
       },
     });
     if (chatId === undefined) return;
-    await this.reply(
+    await this.delivery.reply(
       chatId,
       renderSettingChanged({ label, before: describe(before), after: describe(next), hint: '配置已热更新，立即生效；已签发的直链沿用签发时的有效期。' }),
       replyToMessageId,
@@ -1004,7 +1006,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
     const target = (args[0] || '').trim();
     const raw = (args[1] || '').trim().toLowerCase();
     if (!/^\d{1,20}$/.test(target) || !raw) {
-      await this.reply(chatId, '用法：/quota_set <TG用户ID> <数量|default>', replyToMessageId, accountId);
+      await this.delivery.reply(chatId, '用法：/quota_set <TG用户ID> <数量|default>', replyToMessageId, accountId);
       return;
     }
 
@@ -1023,7 +1025,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
           fallbackLimit: config.dailyLimit,
         },
       });
-      await this.reply(
+      await this.delivery.reply(
         chatId,
         cleared
           ? renderOverrideCleared(target, config.dailyLimit)
@@ -1036,7 +1038,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
 
     const limit = Number(raw);
     if (!Number.isSafeInteger(limit) || limit < BOT_CONFIG_LIMITS.minDailyLimit || limit > BOT_CONFIG_LIMITS.maxDailyLimit) {
-      await this.reply(chatId, '用法：/quota_set <TG用户ID> <数量|default>', replyToMessageId, accountId);
+      await this.delivery.reply(chatId, '用法：/quota_set <TG用户ID> <数量|default>', replyToMessageId, accountId);
       return;
     }
 
@@ -1055,7 +1057,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
       },
     });
     const whitelisted = await this.quotaService.isWhitelisted(target);
-    await this.reply(
+    await this.delivery.reply(
       chatId,
       renderSettingChanged({
         label: '单独额度',
@@ -1083,7 +1085,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
 
     if (sub === 'list' || sub === '') {
       const list = await this.adminService.listWhitelist();
-      await this.reply(
+      await this.delivery.reply(
         chatId,
         renderWhitelistInput({
           ids: list.slice(0, ADMIN_PAGE_SIZE).map(item => item.telegramUserId),
@@ -1098,17 +1100,17 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
     }
 
     if (sub !== 'add' && sub !== 'remove') {
-      await this.reply(chatId, '用法：/wl add <TG用户ID> | /wl remove <TG用户ID> | /wl list', replyToMessageId, accountId);
+      await this.delivery.reply(chatId, '用法：/wl add <TG用户ID> | /wl remove <TG用户ID> | /wl list', replyToMessageId, accountId);
       return;
     }
     if (!/^\d{1,20}$/.test(target)) {
-      await this.reply(chatId, `/wl ${sub} <TG用户ID>`, replyToMessageId, accountId);
+      await this.delivery.reply(chatId, `/wl ${sub} <TG用户ID>`, replyToMessageId, accountId);
       return;
     }
 
     if (sub === 'add') {
       const { created } = await this.adminService.addWhitelist(identity, target);
-      await this.reply(
+      await this.delivery.reply(
         chatId,
         created ? `已加入白名单：${target}` : `${target} 已在白名单中。`,
         replyToMessageId,
@@ -1117,7 +1119,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
       return;
     }
     const removed = await this.adminService.removeWhitelist(identity, target);
-    await this.reply(
+    await this.delivery.reply(
       chatId,
       removed ? `已移出白名单：${target}` : `${target} 不在白名单中。`,
       replyToMessageId,
@@ -1158,7 +1160,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
       const results = await this.adminService.queryLinks(identity, targetUserId);
       const start = (page - 1) * ADMIN_PAGE_SIZE;
       const slice = results.slice(start, start + ADMIN_PAGE_SIZE);
-      await this.reply(
+      await this.delivery.reply(
         chatId,
         renderAdminLinks({
           scopeLabel: targetUserId,
@@ -1184,7 +1186,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
     }
 
     const view = await this.adminService.listActiveLinksPage(page, ADMIN_PAGE_SIZE);
-    await this.reply(
+    await this.delivery.reply(
       chatId,
       renderAdminLinks({
         scopeLabel: '全部用户',
@@ -1208,12 +1210,12 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
   ): Promise<void> {
     const input = (args[0] || '').trim();
     if (!input) {
-      await this.reply(chatId, '用法：/revoke <直链URL或Token>', replyToMessageId, accountId);
+      await this.delivery.reply(chatId, '用法：/revoke <直链URL或Token>', replyToMessageId, accountId);
       return;
     }
     const result = await this.adminService.revokeByToken(identity, input);
     if (!result.ok) {
-      await this.reply(
+      await this.delivery.reply(
         chatId,
         result.reason === 'invalid_input' ? '无法解析直链，请粘贴完整直链 URL 或 Token。' : '未找到对应的直链（可能已过期或已撤销）。',
         replyToMessageId,
@@ -1221,7 +1223,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
       );
       return;
     }
-    await this.reply(chatId, renderNotice('直链已撤销，立即失效。', { emphasize: ['已撤销'] }), replyToMessageId, accountId);
+    await this.delivery.reply(chatId, renderNotice('直链已撤销，立即失效。', { emphasize: ['已撤销'] }), replyToMessageId, accountId);
   }
 
   // ---------------- 文件处理 ----------------
@@ -1540,7 +1542,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
     const msgKey = `${conversationKey}:${messageId}`;
     if (this.activeTransfers.has(msgKey)) return;
     if (this.isShuttingDown) {
-      await this.reply(chatId, '服务正在维护重启中，请稍后重新发送文件。', message.message_id, accountId);
+      await this.delivery.reply(chatId, '服务正在维护重启中，请稍后重新发送文件。', message.message_id, accountId);
       return;
     }
 
@@ -1560,7 +1562,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
 
       if (await this.inboundQueue.isBanned(identity.telegramUserId)
         .catch((error: unknown) => { throw new InboundPersistenceError(error); })) {
-        await this.reply(chatId, BANNED_TEXT, message.message_id, accountId);
+        await this.delivery.reply(chatId, BANNED_TEXT, message.message_id, accountId);
         return;
       }
       const existing = await this.grantService.findByMessage(
@@ -1570,14 +1572,14 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         const token = this.grantService.replayToken(existing);
         const origin = await this.botConfigService.resolveSiteOriginAsync();
         if (this.grantService.isActive(existing) && token && origin) {
-          await this.reply(
+          await this.delivery.reply(
             chatId,
             `该文件的下载链接：\n${this.grantService.buildUrl(origin, token)}\n（有效期至 ${new Date(existing.expiresAt).toISOString()}）`,
             message.message_id,
             accountId,
           );
         } else {
-          await this.reply(
+          await this.delivery.reply(
             chatId,
             '该文件的链接已失效（过期或已撤销），请重新发送文件以获取新链接。',
             message.message_id,
@@ -1601,7 +1603,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         throw error;
       });
       if (!origin) {
-        await this.reply(
+        await this.delivery.reply(
           chatId,
           '服务暂不可用：管理员尚未配置站点域名（直链域名）。请联系管理员在后台「Telegram Bot 设置」中配置。',
           message.message_id,
@@ -1615,7 +1617,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
       const quota = await this.quotaService.resolveQuota(identity.telegramUserId, config.dailyLimit, usageDate);
 
       if (this.isShuttingDown) {
-        await this.reply(chatId, '服务正在维护重启中，请稍后重新发送文件。', message.message_id, accountId);
+        await this.delivery.reply(chatId, '服务正在维护重启中，请稍后重新发送文件。', message.message_id, accountId);
         return;
       }
       // Google 缓存模式：签发时即写 pending（同一事务），避免"回复后、触发前崩溃 → 永不重试"
@@ -1664,7 +1666,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         if (result.status === 'queued') {
           this.pollQueue();
         } else if (result.status === 'banned') {
-          await this.reply(chatId, BANNED_TEXT, message.message_id, accountId);
+          await this.delivery.reply(chatId, BANNED_TEXT, message.message_id, accountId);
         } else if (result.status === 'quota_denied') {
           await this.replyQuotaDenied(identity, usageDate, result.used, quota, chatId, message.message_id, accountId);
         }
@@ -1694,7 +1696,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         );
         if (!issued) {
           if (quotaConsumed) await this.quotaService.refund(identity.telegramUserId, usageDate);
-          await this.reply(chatId, BANNED_TEXT, message.message_id, accountId);
+          await this.delivery.reply(chatId, BANNED_TEXT, message.message_id, accountId);
           return;
         }
         const { grant, token } = issued;
@@ -1726,7 +1728,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
           },
         });
 
-        await this.reply(
+        await this.delivery.reply(
           chatId,
           {
             ...renderLinkReady({
@@ -1753,7 +1755,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         }
         const detail = error instanceof Error ? error.message : String(error);
         this.logger.error(`直链签发失败: ${detail}`);
-        await this.reply(chatId, '内部错误：生成下载链接失败，请稍后重试。', message.message_id, accountId);
+        await this.delivery.reply(chatId, '内部错误：生成下载链接失败，请稍后重试。', message.message_id, accountId);
       }
     } finally {
       if (background) {
@@ -1785,7 +1787,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         quotaSource: quota.source,
       },
     });
-    await this.reply(
+    await this.delivery.reply(
       chatId,
       renderQuotaDenied({ limit: quota.limit ?? 0, source: quota.source === 'user' ? 'user' : 'global' }),
       messageId,
@@ -2059,7 +2061,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
     const existingId = task.waitingMsgId;
     if (existingId) {
       try {
-        const edited = await this.deliverRendered(rendered, (payload, options) => edit(payload, options).then(ok => (ok ? existingId : null)));
+        const edited = await this.delivery.deliverRendered(rendered, (payload, options) => edit(payload, options).then(ok => (ok ? existingId : null)));
         if (edited) return edited;
       } catch (error) {
         const message = (error as Error)?.message ?? '';
@@ -2067,7 +2069,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         if (!/message to edit not found|message can.t be edited/i.test(message)) throw error;
       }
     }
-    return this.deliverRendered(rendered, send);
+    return this.delivery.deliverRendered(rendered, send);
   }
 
   private incrementChatActiveTransfer(conversationKey: string): void {
@@ -2102,7 +2104,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
       return;
     }
     this.chatNoticeCooldowns.set(conversationKey, now);
-    await this.reply(
+    await this.delivery.reply(
       chatId,
       '⏳ 您的文件正在创建直链中，请耐心等待完成通知，无需重复发送消息。',
       replyToMessageId,
@@ -2693,216 +2695,5 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
   private messageEffectId(): string | undefined {
     const raw = (this.configService?.get<string>('TELEGRAM_BOT_MESSAGE_EFFECT_ID') || '').trim();
     return /^\d{1,19}$/.test(raw) ? raw : undefined;
-  }
-
-  /**
-   * 富文本降级链：rich → HTML → 纯文本。
-   *
-   * 只在**解析类错误**（400：can't parse entities / 不支持该字段 / 块过多）时降级。
-   * 429 与网络错误交给底层重试，不在本层改换格式重发——那会在消息已投递的情况下造成重复。
-   */
-  /**
-   * 富文本降级链。
-   *
-   * 关键点：降级不只是「换正文格式」，还要能**剥掉引发拒收的可选项**。
-   * 例如 `reply_markup` 超长会把消息顶成 400，此时保留按钮重发纯文本仍会 400，
-   * 消息照样丢失。因此每次收到 400，按它归因出的维度推进降级级别。
-   *
-   * 级别（逐层剥）：
-   *   0 富文本 + 全部可选项  1 富文本（去 effect）  2 HTML（去按钮/effect）  3 纯文本（去按钮/effect）
-   * 只对**可归因**的 400 降级；无法归因（拉黑、无写权限）或 429/网络错误直接上抛。
-   */
-  private async deliverRendered(
-    rendered: RenderedMessage,
-    send: (text: string, options: TelegramTextSendOptions) => Promise<number | null>,
-  ): Promise<number | null> {
-    const plainText = this.truncateText(rendered.text);
-    const htmlText = rendered.rich_fallback_html ? this.truncateText(rendered.rich_fallback_html) : plainText;
-    const hasHtml = Boolean(rendered.parseMode && rendered.rich_fallback_html);
-    const hasMarkup = Boolean(rendered.replyMarkup);
-    const hasEffect = Boolean(rendered.messageEffectId);
-
-    /**
-     * 每一档保留哪些可选项。设计原则：**每档必须与上一档有实质差异**，否则就是无意义请求。
-     *
-     *   0 富文本 + 按钮 + 特效（保真档）
-     *   1 富文本 + 按钮（去特效）
-     *   2 HTML + 按钮（去特效）
-     *   3 纯文本（去按钮、去特效）
-     */
-    const shapeFor = (level: number) => ({
-      rich: level <= 1 && Boolean(rendered.rich),
-      html: level === 2 && hasHtml,
-      markup: level <= 2 && hasMarkup,
-      effect: level === 0 && hasEffect,
-    });
-    const toOptions = (level: number): TelegramTextSendOptions => {
-      const shape = shapeFor(level);
-      return {
-        richMessage: shape.rich ? rendered.rich : undefined,
-        parseMode: shape.html ? rendered.parseMode : undefined,
-        replyMarkup: shape.markup ? rendered.replyMarkup : undefined,
-        messageEffectId: shape.effect ? rendered.messageEffectId : undefined,
-      };
-    };
-    const signature = (level: number) => {
-      const s = shapeFor(level);
-      return `${s.rich ? 'rich' : s.html ? 'html' : 'plain'}|${s.markup ? 'm' : '-'}|${s.effect ? 'e' : '-'}`;
-    };
-
-    // 只保留真正有差异的级别序列；末档必须是纯文本兜底（已存在同载荷则复用）
-    const levels: number[] = [];
-    let lastSignature = '';
-    for (const level of [0, 1, 2, 3]) {
-      if (level === 2 && !hasHtml) continue;
-      const sig = signature(level);
-      if (sig !== lastSignature) {
-        levels.push(level);
-        lastSignature = sig;
-      }
-    }
-    if (levels.length === 0 || signature(levels[levels.length - 1]) !== signature(3)) {
-      levels.push(3);
-    }
-
-    let cursor = 0;
-    let lastError: unknown = null;
-
-    while (cursor < levels.length) {
-      const level = levels[cursor];
-      try {
-        return await send(toOptions(level).parseMode ? htmlText : plainText, toOptions(level));
-      } catch (error) {
-        lastError = error;
-        const next = this.nextDegradeLevel(error, cursor, levels, shapeFor);
-        if (next === null) throw error;
-        this.logger.warn(
-          `消息被拒，降级到 level ${levels[next]} 重发: ${error instanceof Error ? error.message : String(error)}`,
-        );
-        cursor = next;
-      }
-    }
-    if (lastError) throw lastError;
-    return null;
-  }
-
-  /**
-   * 计算下一档下标；返回 null 表示不该降级。
-   *
-   * 三道门禁缺一不可：
-   * 1. **必须是 400**。网络超时、ECONNRESET、500/502/503/504 意味着消息**可能已投递**，
-   *    重发会造成用户收到重复消息——这比丢消息更糟，而且无声无息。
-   * 2. **必须不是永久性/语义性拒收**（拉黑、无写权限、message is not modified、
-   *    message to edit not found），这些换格式必然同样失败，且后者要靠异常上抛让
-   *    edit 路径回退到"改发新消息"。
-   * 3. 若错误能归因到具体可选项（如 reply_markup），**直接跳到剥掉该维度的档位**，
-   *    而不是逐档试——否则会带着同一个致败按钮重发两次。
-   */
-  private nextDegradeLevel(
-    error: unknown,
-    current: number,
-    levels: number[],
-    shapeFor: (level: number) => { rich: boolean; html: boolean; markup: boolean; effect: boolean },
-  ): number | null {
-    if (error instanceof TelegramRateLimitError) return null;
-    const message = error instanceof Error ? error.message : String(error ?? '');
-    if (/429|Too Many Requests|FLOOD_WAIT/i.test(message)) return null;
-
-    // 门禁 1：只有 400 才允许重发
-    if (!this.isBadRequestRejection(error)) return null;
-
-    // 门禁 2：语义性/永久性拒收不降级
-    if (isPermanentRejection(message) || isNonDegradableBadRequest(message)) return null;
-
-    // 门禁 3：按归因维度筛档位
-    const blame = error instanceof TelegramRequestRejectedError ? error.degradableFields : [];
-    const drops = (level: number) => {
-      const s = shapeFor(level);
-      return blame.every(field => (
-        field === 'rich' ? !s.rich
-          : field === 'parse_mode' ? !s.html
-            : field === 'reply_markup' ? !s.markup
-              : !s.effect
-      ));
-    };
-    for (let index = current + 1; index < levels.length; index++) {
-      if (blame.length === 0 || drops(levels[index])) return index;
-    }
-    return null;
-  }
-
-  /**
-   * 是否为 HTTP 400 拒收（消息确定未投递，重发安全）。
-   *
-   * 单账号链路抛类型化异常；池化链路抛 TelegramAccountError 并保留 status。
-   * 其余（超时、连接重置、5xx）一律不算——那些场景消息可能已经送达。
-   */
-  private isBadRequestRejection(error: unknown): boolean {
-    if (error instanceof TelegramRequestRejectedError) return true;
-    const status = (error as { status?: unknown } | null)?.status;
-    return status === 400;
-  }
-
-  /**
-   * 是否为「格式/载荷不被接受」类错误（可安全降级重发）。
-   *
-   * 主路径靠**类型化异常**判定：HTTP 400 意味着请求未被受理、消息未投递，换格式重发安全。
-   * 文案匹配只作兜底（覆盖池化端只带 description 的场景）。
-   * 429/限流被显式排除——那种情况消息可能已投递，重发会产生重复。
-   */
-  /** 截断在源文本上完成；富文本分支按同一长度约束，避免切坏结构 */
-  private truncateText(text: string): string {
-    return text.length > MAX_MESSAGE_LENGTH ? `${text.slice(0, MAX_MESSAGE_LENGTH)}…` : text;
-  }
-
-  private async reply(
-    chatId: string,
-    message: string | RenderedMessage,
-    replyToMessageId?: number,
-    accountId?: string,
-  ): Promise<number | null> {
-    const rendered: RenderedMessage = typeof message === 'string' ? { text: message } : message;
-    const pool = this.pool;
-    const client = this.accountClient;
-
-    // 池化启用 + 已给出 accountId：**必须由该账号发送**。
-    // 即使配置解析失败（账号被移除/配置漂移）或客户端未装配，也不得回落默认账号——
-    // 否则用户会从另一个 Bot 收到本账号的回复（跨账号身份错用），故一律 fail-closed。
-    if (accountId && pool?.isActive()) {
-      const account = client ? pool.getConfig(accountId) : null;
-      if (!account || !client) {
-        pool.bumpCounter('replyFailures');
-        this.logger.error(
-          `账号 ${accountId} 未解析到可用配置，已放弃回复（不跨账号代发，chat=${chatId}）`,
-        );
-        return null;
-      }
-      try {
-        return await this.deliverRendered(rendered, (text, options) =>
-          client.sendMessage(accountId, account.token, chatId, text, { ...options, replyToMessageId })
-            .then(sent => sent?.messageId ?? null),
-        );
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        pool.bumpCounter('replyFailures');
-        this.logger.error(
-          `账号 ${accountId} 回复失败（不跨账号代发，chat=${chatId}）: ${message}`,
-        );
-        return null;
-      }
-    }
-
-    // 未启用池化：保持原单账号链路
-    try {
-      return await this.deliverRendered(rendered, (text, options) =>
-        this.telegramService.sendMessage(chatId, text, { ...options, replyToMessageId })
-          .then(sent => sent?.message_id ?? null),
-      );
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      pool?.bumpCounter('replyFailures');
-      this.logger.warn(`Bot 回复失败（忽略）: ${message}`);
-      return null;
-    }
   }
 }

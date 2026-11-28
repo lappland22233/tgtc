@@ -20,6 +20,7 @@ import { TelegramBotGrantService } from './telegram-bot-grant.service';
 import { TelegramBotAdminService } from './telegram-bot-admin.service';
 import { TelegramBotCommandMenuService } from './telegram-bot-command-menu.service';
 import { TelegramBotDispatchService } from './telegram-bot-dispatch.service';
+import { BotMessageDeliveryService } from './bot-message-delivery.service';
 import { TelegramBotPollingService } from './telegram-bot-polling.service';
 import { TelegramBotPublicController } from './telegram-bot-public.controller';
 import { TelegramBotAdminController } from './telegram-bot-admin.controller';
@@ -63,6 +64,7 @@ import { GDriveCacheRetryService } from './gdrive-cache-retry.service';
     TelegramBotInboundQueueService,
     TelegramBotOperationsService,
     TelegramBotDispatchService,
+    BotMessageDeliveryService,
     TelegramBotPollingService,
     BotTransferTrackerService,
     GDriveCacheRetryService,

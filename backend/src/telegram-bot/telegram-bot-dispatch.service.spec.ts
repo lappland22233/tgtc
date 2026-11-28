@@ -10,6 +10,7 @@ import type { EntityManager } from 'typeorm';
 import { TelegramAccountError } from '../telegram-account-pool/telegram-account-client.service';
 import { TelegramRateLimitError } from '../telegram/telegram.errors';
 import { StorageUploadSourceError } from '../storage/storage.types';
+import { BotMessageDeliveryService } from './bot-message-delivery.service';
 
 type Counters = {
   selections: number;
@@ -375,6 +376,7 @@ function makeService(options: {
 
   const service = new TelegramBotDispatchService(
     telegramService as never,
+    new BotMessageDeliveryService(telegramService as never, pool as never, (options.accountClient ?? null) as never),
     botConfigService as never,
     quotaService as never,
     grantService as never,
@@ -2439,7 +2441,7 @@ describe('Bot 磁盘预算与停机补偿', () => {
         .mockRejectedValueOnce(new TelegramRequestRejectedError("Bad Request: Can't parse rich message JSON object"))
         .mockResolvedValue({ message_id: 77, chat: { id: 7001 } });
 
-      await (ctx.service as any).reply('7001', {
+      await (ctx.service as any).delivery.reply('7001', {
         text: '文件已收到：a.zip',
         rich: { blocks: [{ type: 'paragraph', text: 'a.zip' }] },
       });
@@ -2459,7 +2461,7 @@ describe('Bot 磁盘预算与停机补偿', () => {
         .mockRejectedValueOnce(new TelegramRequestRejectedError('Bad Request: Message text is empty', ['rich', 'parse_mode']))
         .mockResolvedValue({ message_id: 78, chat: { id: 7001 } });
 
-      await (ctx.service as any).reply('7001', { text: '兜底文本', rich: { blocks: [{ type: 'paragraph', text: 'x' }] } });
+      await (ctx.service as any).delivery.reply('7001', { text: '兜底文本', rich: { blocks: [{ type: 'paragraph', text: 'x' }] } });
 
       expect(send).toHaveBeenCalledTimes(2);
       expect(send.mock.calls[1][1]).toBe('兜底文本');
@@ -2471,7 +2473,7 @@ describe('Bot 磁盘预算与停机补偿', () => {
       send.mockReset();
       send.mockRejectedValue(new TelegramRequestRejectedError('Forbidden: bot was blocked by the user'));
 
-      await (ctx.service as any).reply('7001', {
+      await (ctx.service as any).delivery.reply('7001', {
         text: 'x',
         rich: { blocks: [{ type: 'paragraph', text: 'x' }] },
         replyMarkup: { inline_keyboard: [[{ text: '打开', url: 'https://x/y' }]] },
@@ -2498,7 +2500,7 @@ describe('Bot 磁盘预算与停机补偿', () => {
         send.mockReset();
         send.mockRejectedValue(new Error(msg));
 
-        await (ctx.service as any).reply('7001', { text: 'x', rich: richMessage });
+        await (ctx.service as any).delivery.reply('7001', { text: 'x', rich: richMessage });
 
         expect(send).toHaveBeenCalledTimes(1);
       });
@@ -2511,7 +2513,7 @@ describe('Bot 磁盘预算与停机补偿', () => {
           .mockRejectedValueOnce(Object.assign(new Error('Bad Request: can\'t parse entities'), { status: 400 }))
           .mockResolvedValue({ message_id: 1, chat: { id: 7001 } });
 
-        await (ctx.service as any).reply('7001', { text: 'x', rich: richMessage });
+        await (ctx.service as any).delivery.reply('7001', { text: 'x', rich: richMessage });
 
         expect(send).toHaveBeenCalledTimes(2);
       });
@@ -2526,7 +2528,7 @@ describe('Bot 磁盘预算与停机补偿', () => {
         send.mockReset();
         send.mockRejectedValue(new TelegramRequestRejectedError(msg));
 
-        await (ctx.service as any).reply('7001', { text: 'x', rich: richMessage });
+        await (ctx.service as any).delivery.reply('7001', { text: 'x', rich: richMessage });
 
         expect(send).toHaveBeenCalledTimes(1);
       });
@@ -2545,7 +2547,7 @@ describe('Bot 磁盘预算与停机补偿', () => {
         return { message_id: 55, chat: { id: 7001 } };
       });
 
-      await (ctx.service as any).reply('7001', {
+      await (ctx.service as any).delivery.reply('7001', {
         text: 'a.zip',
         rich: { blocks: [{ type: 'paragraph', text: 'a.zip' }] },
         rich_fallback_html: 'a.zip',
@@ -2580,7 +2582,7 @@ describe('Bot 磁盘预算与停机补偿', () => {
       });
       expect(rendered.parseMode).toBe('HTML');
 
-      await (ctx.service as any).reply('7001', rendered);
+      await (ctx.service as any).delivery.reply('7001', rendered);
 
       // rich 被拒 → 应走 HTML 档（带 parseMode 且保留按钮），而不是直接掉到纯文本
       expect(seen[1].parseMode).toBe('HTML');
@@ -2593,7 +2595,7 @@ describe('Bot 磁盘预算与停机补偿', () => {
       send.mockReset();
       send.mockRejectedValue(new TelegramRequestRejectedError('Bad Request: something odd'));
 
-      await (ctx.service as any).reply('7001', { text: '纯文本' });
+      await (ctx.service as any).delivery.reply('7001', { text: '纯文本' });
 
       // 只有一档载荷，重发完全相同的内容没有意义
       expect(send).toHaveBeenCalledTimes(1);
@@ -2611,7 +2613,7 @@ describe('Bot 磁盘预算与停机补偿', () => {
         return { message_id: 99, chat: { id: 7001 } };
       });
 
-      const sentId = await (ctx.service as any).reply('7001', {
+      const sentId = await (ctx.service as any).delivery.reply('7001', {
         text: '文件已收到：a.zip',
         rich: { blocks: [{ type: 'paragraph', text: 'a.zip' }] },
         replyMarkup: { inline_keyboard: [[{ text: '打开链接', url: 'https://files.example.com/x' }]] },
@@ -2630,7 +2632,7 @@ describe('Bot 磁盘预算与停机补偿', () => {
       send.mockReset();
       send.mockRejectedValue(new Error('429 Too Many Requests: retry after 3'));
 
-      await (ctx.service as any).reply('7001', {
+      await (ctx.service as any).delivery.reply('7001', {
         text: 'x',
         rich: { blocks: [{ type: 'paragraph', text: 'x' }] },
       });
@@ -2644,7 +2646,7 @@ describe('Bot 磁盘预算与停机补偿', () => {
       send.mockReset();
       send.mockResolvedValue({ message_id: 1, chat: { id: 7001 } });
 
-      await (ctx.service as any).reply('7001', { text: 'a'.repeat(5000) });
+      await (ctx.service as any).delivery.reply('7001', { text: 'a'.repeat(5000) });
 
       const sentText = send.mock.calls[0][1] as string;
       expect(sentText.length).toBeLessThanOrEqual(3801);
