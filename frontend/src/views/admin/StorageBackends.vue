@@ -553,6 +553,14 @@ import { DialogPlugin } from 'tdesign-vue-next/es/dialog';
 import MessagePlugin from '@/utils/message';
 import { getErrorMessage } from '@/utils/error';
 import {
+  extractOAuthCode,
+  classifyOAuthCallback,
+  defaultGDriveRedirectUri,
+  GDRIVE_OAUTH_RESULT_TYPE,
+  GDRIVE_OAUTH_STORAGE_KEY,
+  type OAuthCallbackData,
+} from '@/utils/gdrive-oauth';
+import {
   clearGDriveOAuthClient,
   completeGDriveAuth,
   createStorageBackend,
@@ -981,24 +989,7 @@ const gdrive = ref({
 });
 
 function getDefaultRedirectUri(): string {
-  return `${window.location.origin}/admin/storage-backends/gdrive-callback`;
-}
-
-function extractOAuthCode(input: string): string {
-  const trimmed = input.trim();
-  if (trimmed.includes('code=')) {
-    try {
-      const url = trimmed.startsWith('http://') || trimmed.startsWith('https://')
-        ? new URL(trimmed)
-        : new URL(`http://localhost/?${trimmed}`);
-      const code = url.searchParams.get('code');
-      if (code) return code.trim();
-    } catch {
-      const match = trimmed.match(/[?&]code=([^&#]+)/);
-      if (match && match[1]) return decodeURIComponent(match[1]).trim();
-    }
-  }
-  return trimmed;
+  return defaultGDriveRedirectUri(window.location.origin);
 }
 
 async function copyRedirectUri() {
@@ -1121,7 +1112,7 @@ function setupOAuthListeners() {
   try {
     bcChannel = new BroadcastChannel('tgtc_gdrive_oauth_channel');
     bcChannel.onmessage = (event) => {
-      if (event.data?.type === 'TGTC_GDRIVE_OAUTH_RESULT') {
+      if (event.data?.type === GDRIVE_OAUTH_RESULT_TYPE) {
         handleOAuthCallbackResult(event.data);
       }
     };
@@ -1197,37 +1188,35 @@ function cleanupOAuthListeners() {
 
 function onMessageReceived(event: MessageEvent) {
   if (event.origin !== window.location.origin) return;
-  if (event.data?.type === 'TGTC_GDRIVE_OAUTH_RESULT') {
+  if (event.data?.type === GDRIVE_OAUTH_RESULT_TYPE) {
     handleOAuthCallbackResult(event.data);
   }
 }
 
 function onStorageEvent(event: StorageEvent) {
-  if (event.key !== 'tgtc_gdrive_oauth_event' || !event.newValue) return;
+  if (event.key !== GDRIVE_OAUTH_STORAGE_KEY || !event.newValue) return;
   try {
     const data = JSON.parse(event.newValue);
-    if (data?.type === 'TGTC_GDRIVE_OAUTH_RESULT') {
+    if (data?.type === GDRIVE_OAUTH_RESULT_TYPE) {
       handleOAuthCallbackResult(data);
     }
   } catch {}
 }
 
-function handleOAuthCallbackResult(data: { status: string; code?: string; state?: string; error?: string }) {
-  if (authStatus.value === 'exchanging' || authStatus.value === 'success') return;
-  if (!currentNonce.value || currentNonce.value !== data.state) return;
+function handleOAuthCallbackResult(data: OAuthCallbackData) {
+  const decision = classifyOAuthCallback(data, currentNonce.value, authStatus.value);
+  if (decision.kind === 'ignore') return;
   stopPopupWatcher();
 
-  if (data.status === 'error') {
+  if (decision.kind === 'error') {
     cancelOAuth();
-    MessagePlugin.error('Google 授权失败: ' + (data.error || '用户取消授权'));
+    MessagePlugin.error('Google 授权失败: ' + decision.message);
     return;
   }
 
-  if (data.status === 'success' && data.code) {
-    const cleanCode = extractOAuthCode(data.code);
-    gdrive.value.code = cleanCode;
-    void completeAuth(cleanCode);
-  }
+  const cleanCode = extractOAuthCode(decision.code);
+  gdrive.value.code = cleanCode;
+  void completeAuth(cleanCode);
 }
 
 async function prepareAuthUrl(openPopup: boolean) {
