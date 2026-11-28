@@ -1,6 +1,6 @@
 import { fileUploadJobId, FILE_UPLOAD_JOB_OPTIONS } from '../jobs/file-upload-job';
 import { pendingUploadDirectory, pendingUploadName } from './pending-upload';
-import { Injectable, NotFoundException, ForbiddenException, BadRequestException, ConflictException, GoneException, HttpException, HttpStatus, OnModuleInit, Logger, Optional, Inject } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException, BadRequestException, ConflictException, GoneException, HttpException, OnModuleInit, Logger, Optional, Inject } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
@@ -35,6 +35,8 @@ import { ShareAudit } from '../common/entities/share-audit.entity';
 import { AuditService } from '../common/services/audit.service';
 import { FileTagService } from './file-tag.service';
 import { FileObjectCleanupService } from './file-object-cleanup.service';
+import { FileSourceRouterService } from './file-source-router.service';
+import { defaultBotAccountId, copyAccountIdOf } from './telegram-account-id';
 import { DirectoryNamespaceService } from '../common/services/directory-namespace.service';
 import { UploadJobService } from './upload-job.service';
 import { FileCacheService } from './file-cache.service';
@@ -43,25 +45,19 @@ import { FileAccessControlService } from './file-access-control.service';
 import { FileUploadConfigService } from './file-upload-config.service';
 import { assertFileReadable, assertFileWritable } from '../common/utils/file-permissions';
 // 阶段 4：普通 Web 上传文件的回源接入账号池（可选依赖，未装配/未启用时保持原单账号链路）
-import { AccountAwareDownloadService } from '../telegram-account-pool/account-aware-download.service';
 import { AccountAwareUploadService, AccountUploadUnavailableError } from '../telegram-account-pool/account-aware-upload.service';
 import { FileCopyService } from '../telegram-account-pool/file-copy.service';
 // 镜像触发（可选依赖：不装配时不产生任何行为变化）
 import { TelegramMirrorTriggerService } from '../telegram-mirror/telegram-mirror-trigger.service';
 // 下载期懒触发补扩散（可选依赖：老文件副本不足时补建镜像任务，零字节、不阻塞下载）
-import { TelegramMirrorLazyTriggerService } from '../telegram-mirror/telegram-mirror-lazy-trigger.service';
 // 5a fail-closed：跨账号回退拒绝复用下载调度层的结构化异常与错误码（与全局过滤器/流式响应透传口径一致）
-import { DownloadResourceException, DOWNLOAD_ERROR_CODES, DOWNLOAD_RESOURCE_DEFAULTS } from './download-resource-coordinator.service';
 // 账号标识脱敏（日志只允许输出末 4 位，绝不打印完整标识与 file_id）
-import { maskIdentifier } from '../telegram-accounts/telegram-account-view';
 // 可插拔存储后端（S3 / WebDAV / GDrive 账号池）：可选依赖，未装配时逐字节等价于原 TG 链路
 import { StorageRouterService } from '../storage/storage-router.service';
-import { UserPreferredDownloadService } from './user-preferred-download.service';
 import type { StorageUploadReceipt } from '../storage/storage.types';
 import { GDRIVE_CACHE_LEASE_MS, gdriveCacheBackoffMs } from '../common/utils/gdrive-cache-backoff';
 import {
   isRemoteStorageBackend,
-  StorageDownloadUnavailableError,
 } from '../storage/storage.types';
 import type { StorageBackendType } from '../storage/storage.types';
 
@@ -181,10 +177,8 @@ export class FileService implements OnModuleInit {
     private readonly fileTags: FileTagService,
     // A-04：远端对象回收域（见 file-object-cleanup.service.ts）
     private readonly objectCleanup: FileObjectCleanupService,
-    // 阶段 4（P2）可选依赖：账号池回源与副本表。均为 @Optional：
-    // 模块未装配或账号池未启用时，回源行为与改造前逐字节一致。
-    @Optional() @Inject(AccountAwareDownloadService)
-    private readonly accountAwareDownload: AccountAwareDownloadService | null = null,
+    // A-04：回源路由域（见 file-source-router.service.ts）
+    private readonly sourceRouter: FileSourceRouterService,
     // 上传选号（新文件写入的多账号入口；未装配/未启用时逐字节等价于原单账号链路）
     @Optional() @Inject(AccountAwareUploadService)
     private readonly accountAwareUpload: AccountAwareUploadService | null = null,
@@ -193,275 +187,10 @@ export class FileService implements OnModuleInit {
     // 镜像触发（可选依赖；关闭时零开销）
     @Optional() @Inject(TelegramMirrorTriggerService)
     private readonly mirrorTrigger: TelegramMirrorTriggerService | null = null,
-    // 下载期懒触发补扩散（可选依赖；镜像未启用 / 副本已达标时零行为）
-    @Optional() @Inject(TelegramMirrorLazyTriggerService)
-    private readonly lazyMirrorTrigger: TelegramMirrorLazyTriggerService | null = null,
     // 可插拔存储路由（可选依赖；未装配时所有上传/回源逐字节等价于原 TG 链路）
     @Optional() @Inject(StorageRouterService)
     private readonly storageRouter: StorageRouterService | null = null,
-    // 临时能力：下载优先 Premium 用户账号（MTProto）回源；开关关闭时不介入
-    @Optional() @Inject(UserPreferredDownloadService)
-    private readonly userPreferredDownload: UserPreferredDownloadService | null = null,
   ) {
-  }
-
-  /**
-   * 统一的存储回源分发器（可插拔存储改造）。
-   *
-   * **租约契约**：当本方法作为 `fetchFn` 交给 `FileCacheService` / `CacheSessionCoordinator`
-   * 调用时，调用方**已经持有**同权重的上行租约（build / spool / direct 三条路径都在
-   * 取到 `lease` 之后才调用 fetchFn）。因此这些调用点必须传 `upstreamLeaseHeld: true`，
-   * 否则 user 账号路径会再申请一次同权重租约：一次 4GiB 传输占 16 权重（而非 8），
-   * 且多余的申请在预算耗尽后会空等到超时，把唯一 user 账号冷却掉。
-   *
-   * 非 TG 文件（s3/webdav/gdrive）经存储路由取流：对象引用与账号强绑定，
-   * 账号不可用时 fail-closed 返回可诊断 503（绝不跨账号猜测）；
-   * TG 文件原样走 openTelegramSourceStream（池化副本 + 回退矩阵逐字节不变）。
-   * 缓存/Range/预览/分享层对本分发器透明，语义零改动。
-   */
-  private async openSourceStream(
-    file: File,
-    expectedSize: number,
-    options?: { noCache?: boolean; upstreamLeaseHeld?: boolean },
-  ): Promise<{ stream: Readable; info: { file_id: string; file_path: string; file_size: number } }> {
-    if (!isRemoteStorageBackend(file.storageBackend)) {
-      return this.openTelegramSourceStream(file, expectedSize, options);
-    }
-    const accountId = (file.storageAccountId || '').trim();
-    const objectRef = (file.storageObjectRef || '').trim();
-    if (!this.storageRouter || !accountId || !objectRef) {
-      this.logger.error(`非 TG 文件存储引用缺失或路由未装配（file=${file.id}，backend=${file.storageBackend}）`);
-      throw new DownloadResourceException({
-        status: HttpStatus.SERVICE_UNAVAILABLE,
-        errorCode: DOWNLOAD_ERROR_CODES.SERVER_BUSY,
-        message: '文件暂不可用：存储引用缺失，请联系管理员',
-        scope: 'upstream',
-        queueReason: 'upstream',
-        retryAfterMs: DOWNLOAD_RESOURCE_DEFAULTS.RETRY_AFTER_MS,
-      });
-    }
-    try {
-      const opened = await this.storageRouter.openDownloadStream({
-        backendType: file.storageBackend,
-        accountId,
-        objectRef,
-        expectedSize,
-      });
-      return {
-        stream: opened.stream,
-        // file_path 留空：非 TG 后端无「路径恢复」概念，maybeWriteBackRecoveredPath 自然跳过
-        info: { file_id: objectRef, file_path: '', file_size: opened.size || expectedSize },
-      };
-    } catch (error) {
-      if (error instanceof StorageDownloadUnavailableError) {
-        this.logger.warn(
-          `存储后端回源不可用（file=${file.id}，backend=${file.storageBackend}，原因=${error.reason}）`,
-        );
-        throw new DownloadResourceException({
-          status: HttpStatus.SERVICE_UNAVAILABLE,
-          errorCode: DOWNLOAD_ERROR_CODES.SERVER_BUSY,
-          message: error.message,
-          scope: 'upstream',
-          queueReason: 'upstream',
-          retryAfterMs: DOWNLOAD_RESOURCE_DEFAULTS.RETRY_AFTER_MS,
-        });
-      }
-      throw error;
-    }
-  }
-
-  /**
-   * 统一的 Telegram 回源入口（阶段 4：Web 上传文件接入账号池）。
-   *
-   * 行为约定：
-   * - 账号池可用且该文件已有副本记录 → 按负载选号回源（失败自动换号，账号级冷却）；
-   * - 池化失败但来源账号可确认（非默认 Bot 的池内账号）→ 先用该账号自己的 `file_id` 兜底；
-   * - 来源账号兜底也失败且来源是**非默认 Bot** → fail-closed：拒绝跨账号回退，返回可诊断
-   *   503（`file_id` 按账号隔离，用默认 Bot 去取是跨账号误用）；
-   * - 其他任何情况（未装配 / 未启用 / 无副本 / 来源为空或即默认 Bot）→ **原单账号链路**，
-   *   不改变返回结构与 Range/缓存语义。
-   *
-   * 老文件补扩散（受控懒触发）：进入账号池分支时向懒触发服务「问一声」——副本不足则
-   * 补建镜像任务（零字节，执行仍由镜像任务队列承担）。该调用 fire-and-forget、
-   * **不参与本次取流决策**，也不改变 Range/缓存/准入语义。
-   *
-   * 安全：这里只做「取流」选择，绝不把 A 账号的 `file_id` 交给 B 账号——
-   * 每个候选副本都带有它自己的 `file_id`（副本表事实）。
-   */
-  /**
-   * 尝试用 user 账号回源站内文件；返回 null 表示未命中（调用方继续 Bot 链路）。
-   *
-   * 锚点归属依次尝试 `file:<id>` 与 `fileUnique:<内容标识>`：镜像任务按这两种归属建锚点，
-   * 老文件可能只有其中之一。
-   */
-  private async tryUserPreferredStream(
-    file: File,
-    expectedSize: number,
-    _noCache: boolean,
-    upstreamLeaseHeld = false,
-  ): Promise<{ stream: Readable; info: { file_id: string; file_path: string; file_size: number } } | null> {
-    const preferred = this.userPreferredDownload;
-    if (!preferred) return null;
-    const owners: Array<{ ownerType: 'file' | 'fileUnique'; ownerId: string }> = [
-      { ownerType: 'file', ownerId: file.id },
-    ];
-    const uniqueId = (file.telegramFileUniqueId || '').trim();
-    if (uniqueId) owners.push({ ownerType: 'fileUnique', ownerId: uniqueId });
-
-    for (const owner of owners) {
-      const opened = await preferred.tryOpen({
-        ownerType: owner.ownerType,
-        ownerId: owner.ownerId,
-        expectedSize,
-        upstreamLeaseHeld,
-        // `file` 归属要核对版本：覆盖上传后该锚点仍指向旧内容，直接用会返回过期字节
-        expectedSourceMessageId: owner.ownerType === 'file' ? file.telegramMessageId : null,
-      });
-      if (opened) {
-        return {
-          stream: opened.stream,
-          // user 流没有 Bot API 的 file_path 概念，不回写路径
-          info: { file_id: opened.info.file_id, file_path: '', file_size: opened.info.file_size || expectedSize },
-        };
-      }
-    }
-    return null;
-  }
-
-  private async openTelegramSourceStream(
-    file: File,
-    expectedSize: number,
-    options?: { noCache?: boolean; upstreamLeaseHeld?: boolean },
-  ): Promise<{ stream: Readable; info: { file_id: string; file_path: string; file_size: number } }> {
-    const noCache = options?.noCache === true;
-    const poolDownload = this.accountAwareDownload;
-    const defaultAccountId = this.defaultBotAccountId();
-
-    // 临时能力：优先用 Premium 用户账号（MTProto）回源。开关关闭时该方法直接返回 null，
-    // 后续链路与改造前逐字节一致（fail-open：任何失败都继续走 Bot）。
-    if (this.userPreferredDownload?.isEnabled()) {
-      const userIdOpened = await this.tryUserPreferredStream(
-        file,
-        expectedSize,
-        noCache,
-        options?.upstreamLeaseHeld === true,
-      )
-        .catch((error: unknown) => {
-          this.logger.debug(
-            `user 优先回源异常，回退 Bot（file=${file.id}）：`
-            + `${error instanceof Error ? error.message : String(error)}`,
-          );
-          return null;
-        });
-      if (userIdOpened) return userIdOpened;
-    }
-
-    if (poolDownload?.isActive() && this.fileCopies) {
-      // 下载冷路径上的老文件补扩散：是否建单由懒触发服务按「冷却窗口 + 副本缺口 + 源锚点」
-      // 自行判定。这里再兜一层 try/catch：补扩散的任何失败都不得改变下载行为（fail-open）。
-      try {
-        this.lazyMirrorTrigger?.maybeTrigger('file', file.id);
-      } catch (error) {
-        this.logger.warn(
-          `老文件补扩散懒触发失败（file=${file.id}，不影响下载）：`
-          + `${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-      try {
-        // 按不可变的 Telegram 内容标识选号；file.id 在覆盖上传时不变，旧副本不能按它分流。
-        const uniqueId = (file.telegramFileUniqueId || '').trim();
-        const copies = uniqueId ? await this.fileCopies.listReady('fileUnique', uniqueId) : [];
-        if (copies.length > 0) {
-          const opened = await poolDownload.openStream({
-            ownerType: 'fileUnique',
-            ownerId: uniqueId,
-            expectedSize,
-            noCache,
-            fileName: file.originalName || file.filename,
-            defaultAccountId,
-            openDefault: (fileId: string) => this.telegramService.getRealtimeFileStream(fileId, expectedSize, { noCache }),
-          });
-          if (opened) {
-            return {
-              stream: opened.stream,
-              // 池化副本的 file_path 属于该账号的 Bot API 实例，不回写主副本路径
-              info: { file_id: opened.info.file_id, file_path: '', file_size: opened.info.file_size },
-            };
-          }
-          this.logger.warn(`账号池回源未取得流，回退单账号链路（file=${file.id}）`);
-        }
-      } catch (error) {
-        this.logger.warn(
-          `账号池回源异常，回退单账号链路（file=${file.id}）：${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
-    // 单账号兜底必须**归属正确**：池化上传产生的 `file_id` 只属于当时的上传账号，
-    // 用默认 Bot 去取会得到 502/无效 file_id。记录来源账号且它不是默认 Bot 时，
-    // 先用该账号自己的 `file_id` 回源（这正是「不把 A 的 file_id 交给 B」的落点）。
-    const sourceAccountId = (file.telegramSourceAccountId || '').trim();
-    const fallbackAccountId = sourceAccountId || defaultAccountId;
-    const requiresSourceAccount = Boolean(sourceAccountId && sourceAccountId !== defaultAccountId);
-    const usePoolFallback = Boolean(poolDownload?.isActive() && fallbackAccountId &&
-      (requiresSourceAccount || poolDownload.hasAccount?.(fallbackAccountId)));
-    if (usePoolFallback && poolDownload && fallbackAccountId) {
-      try {
-        const opened = await poolDownload.openSourceStream({
-          accountId: fallbackAccountId,
-          fileId: file.telegramFileId || file.filename,
-          expectedSize,
-          noCache,
-          ...(fallbackAccountId === defaultAccountId ? {
-            openStandard: () => this.telegramService.getRealtimeFileStream(
-              file.telegramFileId || file.filename, expectedSize, { noCache },
-            ),
-          } : {}),
-        });
-        if (opened) {
-          return {
-            stream: opened.stream,
-            info: { file_id: opened.info.file_id, file_path: '', file_size: opened.info.file_size },
-          };
-        }
-        this.logger.warn(
-          `来源账号 ${maskIdentifier(fallbackAccountId)} 回源未取得流（file=${file.id}）：账号可能已禁用或不在池内`,
-        );
-      } catch (error) {
-        this.logger.warn(
-          `来源账号 ${sourceAccountId} 回源异常（file=${file.id}）：${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
-
-    // 5a fail-closed（安全对齐 Bot 直链路径的回退矩阵）：池化取流与源账号兜底都已失败。
-    // 为什么不能无条件落入默认链路：`file_id` 按账号隔离——来源账号是**非默认 Bot 的
-    // 池内账号**时，它的 `file_id` 只对该账号有效，用默认 Bot 去取会得到上游错误/无效引用
-    // （归属可确认 ≠ 身份一致）。这里宁可返回可诊断 503，也绝不跨账号误用；与
-    // telegram-bot-public.controller 的 acquireUpstreamStream 同一安全矩阵与计数口径。
-    if (usePoolFallback || requiresSourceAccount) {
-      // 脱敏输出：只保留账号 id 末 4 位，不打印 file_id（与账号池日志规范一致）
-      this.logger.error(
-        `来源账号 ${maskIdentifier(fallbackAccountId || '')} 回源不可用，按安全策略拒绝跨账号回退默认 Bot（file=${file.id}）`,
-      );
-      // 与直链路径同口径计数（unresolved）：供告警识别「归属不可确认」的影响面
-      poolDownload?.bumpCounter('unresolved');
-      throw new DownloadResourceException({
-        status: HttpStatus.SERVICE_UNAVAILABLE,
-        errorCode: DOWNLOAD_ERROR_CODES.SERVER_BUSY,
-        message: '文件暂不可用：来源账号当前不可用（限流或满载），请稍后重试',
-        scope: 'upstream',
-        queueReason: 'upstream',
-        retryAfterMs: DOWNLOAD_RESOURCE_DEFAULTS.RETRY_AFTER_MS,
-      });
-    }
-
-    // 其余情况（来源账号为空 = 历史单账号数据；来源账号即默认 Bot = 身份一致）回退安全，
-    // 保持既有默认链路不变。
-    return this.telegramService.getRealtimeFileStream(
-      file.telegramFileId || file.filename,
-      expectedSize,
-      { noCache },
-    );
   }
 
   /**
@@ -760,7 +489,7 @@ export class FileService implements OnModuleInit {
   private async *readPooledMirrorSource(file: File, size: number): AsyncGenerator<Buffer> {
     // 重试 cron 已按真实体量持有上行租约：这里必须标记，否则 user 优先会再申请一次，
     // 两个同权重（>1GiB 时为 8）申请在默认预算下互相等待到超时。
-    const opened = await this.openSourceStream(file, size, { noCache: true, upstreamLeaseHeld: true });
+    const opened = await this.sourceRouter.openSourceStream(file, size, { noCache: true, upstreamLeaseHeld: true });
     for await (const chunk of opened.stream) {
       yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Buffer);
     }
@@ -835,7 +564,7 @@ export class FileService implements OnModuleInit {
       params.legacyKnownLength,
       params.noCache === true ? { noCache: true } : undefined,
     );
-    return { ...uploaded, accountId: this.defaultBotAccountId() };
+    return { ...uploaded, accountId: defaultBotAccountId(this.configService) };
   }
 
   /**
@@ -862,7 +591,7 @@ export class FileService implements OnModuleInit {
      */
     sourceAccountId?: string | null,
   ): Promise<void> {
-    const accountId = (sourceAccountId ?? '').trim() || this.defaultBotAccountId();
+    const accountId = (sourceAccountId ?? '').trim() || defaultBotAccountId(this.configService);
     try {
       const sourceUpdate = await this.fileRepository.update({ id: file.id, uploadVersion: file.uploadVersion }, {
         telegramChatId: uploaded.chat_id ?? null,
@@ -878,7 +607,7 @@ export class FileService implements OnModuleInit {
           ownerId: file.id,
           // 副本行账号取值统一走 copyAccountIdOf：与覆盖失效的 exceptAccountId 同一口径，
           // 避免「删了刚写的主副本行 / 漏删旧行」两类不一致
-          accountId: this.copyAccountIdOf(sourceAccountId),
+          accountId: copyAccountIdOf(sourceAccountId, this.configService),
           telegramFileId: uploaded.file_id,
           chatId: uploaded.chat_id,
           messageId: uploaded.message_id,
@@ -891,27 +620,6 @@ export class FileService implements OnModuleInit {
         `主副本定位信息记录失败（file=${file.id}，不影响上传结果）：${error instanceof Error ? error.message : String(error)}`,
       );
     }
-  }
-
-  /**
-   * 副本行的账号取值口径（唯一实现，主副本登记与覆盖失效共用）。
-   *
-   * 为什么抽出来：覆盖上传失效旧副本时要排除「本次上传账号」——若这里的口径与
-   * `registerPrimaryTelegramSource` 写副本行时不一致，就会误删刚写入的主副本行或
-   * 漏删其它账号的旧行，两边必须严格同源。`'default'` 兜底与既有 upsertReady 调用一致。
-   */
-  private copyAccountIdOf(sourceAccountId?: string | null): string {
-    return (sourceAccountId ?? '').trim() || this.defaultBotAccountId() || 'default';
-  }
-
-  /** Web 上传单账号链路的产生账号（默认 Bot 的 token 前缀） */
-  private defaultBotAccountId(): string | null {
-    // 防御式读取：部分单测以 `Object.create(FileService.prototype)` 构造，不装配 ConfigService；
-    // 该路径是「单账号兜底」的归属判定，缺配置时返回 null（归属未知）而不是抛错。
-    const raw = this.configService ? this.configService.get<string>('TELEGRAM_BOT_TOKEN') : undefined;
-    const token = (raw || '').trim();
-    const prefix = token.split(':')[0];
-    return prefix && token.includes(':') ? prefix : null;
   }
 
   /**
@@ -938,7 +646,7 @@ export class FileService implements OnModuleInit {
           ownerType: 'file',
           ownerId: file.id,
           sourceVersion: Number(file.uploadVersion) || 1,
-          sourceAccountId: (sourceAccountId ?? '').trim() || this.defaultBotAccountId(),
+          sourceAccountId: (sourceAccountId ?? '').trim() || defaultBotAccountId(this.configService),
           sourceChatId: uploaded.chat_id ?? null,
           sourceMessageId: uploaded.message_id ?? null,
         },
@@ -2096,7 +1804,7 @@ export class FileService implements OnModuleInit {
       // 否则动态跟随全局配置（默认构建缓存路径不带头，容量准备期间翻转进入无缓存早退分支则带头）。
       const forceNoCache = noCache && !this.fileCacheService.isNoCacheMode();
       const fetch = async () => {
-        const result = await this.openSourceStream(file, expectedSize, {
+        const result = await this.sourceRouter.openSourceStream(file, expectedSize, {
           noCache: this.fileCacheService.isNoCacheMode() || forceNoCache,
           // 协调器已持有同权重租约：禁止 user 路径重复申请（见 openSourceStream 的租约契约）
           upstreamLeaseHeld: true,
@@ -2288,7 +1996,7 @@ export class FileService implements OnModuleInit {
     }
 
     const forceNoCache = noCache && !this.fileCacheService.isNoCacheMode();
-    const fetchFn = async () => this.openSourceStream(file, expectedSize, {
+    const fetchFn = async () => this.sourceRouter.openSourceStream(file, expectedSize, {
       noCache: this.fileCacheService.isNoCacheMode() || forceNoCache,
       // 协调器已持有同权重租约：禁止 user 路径重复申请（见 openSourceStream 的租约契约）
       upstreamLeaseHeld: true,
@@ -2802,7 +2510,7 @@ export class FileService implements OnModuleInit {
     const { start, end } = this.parseRangeOr416(rangeHeader, total);
 
     const expectedSize = Number(file.size);
-    const fetchFn = () => this.openSourceStream(file, expectedSize, {
+    const fetchFn = () => this.sourceRouter.openSourceStream(file, expectedSize, {
       noCache: this.fileCacheService.isNoCacheMode(),
       // 协调器已持有同权重租约：禁止 user 路径重复申请（见 openSourceStream 的租约契约）
       upstreamLeaseHeld: true,
@@ -3189,7 +2897,7 @@ export class FileService implements OnModuleInit {
         // 失败只告警：副本清理绝不能阻断上传主流程（残留旧行由 purgeStale 兜底收敛）。
         // 跨后端覆盖（TG→非 TG）时旧 TG 副本同样必须作废，故无条件执行。
         try {
-          await this.fileCopies?.invalidateByOwner('file', overwritten.id, this.copyAccountIdOf(telegramFile.accountId));
+          await this.fileCopies?.invalidateByOwner('file', overwritten.id, copyAccountIdOf(telegramFile.accountId, this.configService));
         } catch (error) {
           this.logger.warn(
             `覆盖上传旧副本失效失败（file=${overwritten.id}，不影响上传结果）：${error instanceof Error ? error.message : String(error)}`,
@@ -3501,7 +3209,7 @@ export class FileService implements OnModuleInit {
     // 冷资源（无正式缓存）不支持真实分片：返回 null 交由控制器回退全量预览，
     // 由 getPreviewStream → getOrCacheStream 复用同一缓存构建会话，保证单连接加载；
     // 前端在冷资源阶段钳制 seek，拖动进度条不再触发新的动态分段回源。
-    const fetchFn = () => this.openSourceStream(file, total, {
+    const fetchFn = () => this.sourceRouter.openSourceStream(file, total, {
       noCache: this.fileCacheService.isNoCacheMode(),
       // 协调器已持有同权重租约：禁止 user 路径重复申请（见 openSourceStream 的租约契约）
       upstreamLeaseHeld: true,
@@ -3579,7 +3287,7 @@ export class FileService implements OnModuleInit {
     // 严格单 Range 解析：支持 closed/open-ended/suffix；非法/越界统一 416
     const { start, end } = this.parseRangeOr416(rangeHeader, total);
 
-    const fetchFn = () => this.openSourceStream(file, total, {
+    const fetchFn = () => this.sourceRouter.openSourceStream(file, total, {
       noCache: this.fileCacheService.isNoCacheMode(),
       // 协调器已持有同权重租约：禁止 user 路径重复申请（见 openSourceStream 的租约契约）
       upstreamLeaseHeld: true,

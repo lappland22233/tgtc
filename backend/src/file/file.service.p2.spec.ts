@@ -13,6 +13,7 @@ const fs = require('fs') as typeof import('fs');
 
 import { FileService } from './file.service';
 import { FileQueryService } from './file-query.service';
+import { FileSourceRouterService } from './file-source-router.service';
 import { FileAccessType } from '../common/entities/file.entity';
 import { UserRole } from '../common/entities/user.entity';
 
@@ -246,12 +247,16 @@ describe('Web 下载入口：不携带扩散参数，仅受控懒触发建单', 
       selectionReason: 'weighted',
     }));
     const lazyMirrorTrigger = { maybeTrigger: jest.fn() };
-    const service = createService({
-      accountAwareDownload: { isActive: () => true, openStream },
-      fileCopies: { listReady: jest.fn(async () => [{ accountId: 'bot-a', telegramFileId: 'x' }]) },
-      lazyMirrorTrigger,
-      ...overrides,
-    });
+    const o = overrides as Record<string, any>;
+    const service = new FileSourceRouterService(
+      (o.telegramService ?? {}) as never,
+      {} as never,
+      null,
+      (o.accountAwareDownload ?? { isActive: () => true, openStream }) as never,
+      (o.fileCopies ?? { listReady: jest.fn(async () => [{ accountId: 'bot-a', telegramFileId: 'x' }]) }) as never,
+      ('lazyMirrorTrigger' in o ? o.lazyMirrorTrigger : lazyMirrorTrigger) as never,
+      null,
+    );
     return { service, openStream, lazyMirrorTrigger };
   }
 

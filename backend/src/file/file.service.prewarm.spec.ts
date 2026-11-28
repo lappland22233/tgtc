@@ -64,10 +64,10 @@ function setup(options: { noCacheMode?: boolean; cacheError?: Error } = {}) {
     {} as never,               // 17 uploadConfig
     {} as never,               // 18 fileTags（标签域已下沉）
     {} as never,               // 19 objectCleanup（远端对象回收已下沉）
-    null,                      // 18 accountAwareDownload（可选）
-    null,                      // 18 accountAwareUpload（可选）
-    null,                      // 19 fileCopies（可选）
-    null,                      // 20 mirrorTrigger（可选）
+    {} as never,               // 20 sourceRouter（回源路由已下沉）
+    null,                      // 21 accountAwareUpload（可选）
+    null,                      // 22 fileCopies（可选）
+    null,                      // 23 mirrorTrigger（可选）
   );
   return { service, fileRepository, fileCacheService };
 }

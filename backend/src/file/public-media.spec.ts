@@ -5,12 +5,19 @@ import { PassThrough } from 'stream';
 jest.mock('file-type', () => ({ fileTypeFromBuffer: jest.fn() }), { virtual: true });
 
 import { FileService } from './file.service';
+import { FileSourceRouterService } from './file-source-router.service';
 import { FileAccessType } from '../common/entities/file.entity';
 import { TelegramFileNotFoundError } from '../telegram/telegram.errors';
 import { isSafePublicInlineContentType } from '../common/utils/preview-content-type';
 
-function createService(file: Record<string, unknown>) {
+/** 原型构造的最小 FileService：回源路由已下沉，统一挂一个可覆盖的桩 */
+function bareFileService(): FileService {
   const service = Object.create(FileService.prototype) as FileService;
+  (service as any).sourceRouter = { openSourceStream: jest.fn(async () => null) };
+  return service;
+}
+function createService(file: Record<string, unknown>) {
+  const service = bareFileService();
   Object.assign(service, {
     fileRepository: { findOne: jest.fn().mockResolvedValue(file) },
     fileCacheService: {
@@ -123,7 +130,7 @@ describe('FileService public media validation', () => {
 
 describe('FileService getDownloadStream error guard', () => {
   function createStreamService() {
-    const service = Object.create(FileService.prototype) as FileService;
+    const service = bareFileService();
     Object.assign(service, {
       fileCacheService: {
         getCachedPath: jest.fn().mockReturnValue(null),
@@ -279,7 +286,7 @@ describe('FileService public media cold-range policy', () => {
 
 describe('FileService R4 恢复成功路径回写', () => {
   function createRecoveryService(overrides: Record<string, unknown> = {}) {
-    const service = Object.create(FileService.prototype) as FileService;
+    const service = bareFileService();
     Object.assign(service, {
       fileCacheService: {
         getCachedPath: jest.fn().mockReturnValue(null),
@@ -297,6 +304,11 @@ describe('FileService R4 恢复成功路径回写', () => {
       logger: { warn: jest.fn(), log: jest.fn() },
       ...overrides,
     });
+    // 回源路由已下沉：用真实实现接同一批 telegramService mock
+    (service as any).sourceRouter = new FileSourceRouterService(
+      (service as any).telegramService, (service as any).configService ?? null,
+      null, null, null, null, null,
+    );
     return service;
   }
 
@@ -380,7 +392,7 @@ describe('FileService R4 恢复成功路径回写', () => {
 
 describe('FileService R5 已 error 文件全入口 410', () => {
   it('getPublicMediaStream 对已 error 文件抛 GoneException', async () => {
-    const service = Object.create(FileService.prototype) as FileService;
+    const service = bareFileService();
     Object.assign(service, {
       fileRepository: { findOne: jest.fn().mockResolvedValue({ ...publicImage, status: 'error' }) },
       fileCacheService: { getCachedPath: jest.fn().mockReturnValue(null) },
@@ -390,7 +402,7 @@ describe('FileService R5 已 error 文件全入口 410', () => {
   });
 
   it('getPreviewStream 对已 error 文件抛 GoneException', async () => {
-    const service = Object.create(FileService.prototype) as FileService;
+    const service = bareFileService();
     Object.assign(service, {
       fileRepository: { findOne: jest.fn().mockResolvedValue({ ...publicImage, status: 'error' }) },
       fileCacheService: { getCachedPath: jest.fn().mockReturnValue(null) },
@@ -401,7 +413,7 @@ describe('FileService R5 已 error 文件全入口 410', () => {
   });
 
   it('getStreamForShareDownload 对已 error 文件抛 GoneException', async () => {
-    const service = Object.create(FileService.prototype) as FileService;
+    const service = bareFileService();
     Object.assign(service, {
       fileRepository: { findOne: jest.fn().mockResolvedValue({ ...publicImage, status: 'error' }) },
       fileCacheService: { getCachedPath: jest.fn().mockReturnValue(null) },
@@ -411,7 +423,7 @@ describe('FileService R5 已 error 文件全入口 410', () => {
   });
 
   it('getPreviewStreamWithRange 对已 error 文件抛 GoneException', async () => {
-    const service = Object.create(FileService.prototype) as FileService;
+    const service = bareFileService();
     Object.assign(service, {
       fileRepository: { findOne: jest.fn().mockResolvedValue({ ...publicImage, status: 'error' }) },
       fileCacheService: { getCachedPath: jest.fn().mockReturnValue('/tmp/cache/' + publicImage.id) },
@@ -424,7 +436,7 @@ describe('FileService R5 已 error 文件全入口 410', () => {
   });
 
   it('getSharePreviewStreamWithRange 对已 error 文件抛 GoneException', async () => {
-    const service = Object.create(FileService.prototype) as FileService;
+    const service = bareFileService();
     Object.assign(service, {
       fileRepository: { findOne: jest.fn().mockResolvedValue({ ...publicImage, status: 'error' }) },
       fileCacheService: { getCachedPath: jest.fn().mockReturnValue('/tmp/cache/' + publicImage.id) },
@@ -436,7 +448,7 @@ describe('FileService R5 已 error 文件全入口 410', () => {
   });
 
   it('getExistingMediaThumbnailStream 对已 error 文件抛 GoneException', async () => {
-    const service = Object.create(FileService.prototype) as FileService;
+    const service = bareFileService();
     Object.assign(service, {
       fileRepository: { findOne: jest.fn().mockResolvedValue({ ...publicImage, status: 'error' }) },
       fileCacheService: { getCachedPath: jest.fn().mockReturnValue(null) },

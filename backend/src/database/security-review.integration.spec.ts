@@ -46,7 +46,7 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
       ...require('../auth/auth.service'), ...require('../auth/jwt.strategy'),
       ...require('../alert/alert.gateway'), ...require('../folder/folder.service'),
       ...require('../file/file.service'), ...require('../file/file-access-control.service'),
-      ...require('../file/file-recycle.service'),
+      ...require('../file/file-recycle.service'), ...require('../file/file-source-router.service'),
       ...require('../common/services/rate-limit.service'), ...require('../common/services/directory-namespace.service'),
     };
     const { createDatabaseOptions } = require('./database.config');
@@ -465,7 +465,7 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     expect(replicas).toHaveLength(1);
     expect(replicas[0].accountId).toBe('bot-b');
     // 即使副本查询为空，来源 Bot 回退仍不能将 bot-b 的 file_id 交给默认 Bot。
-    const downloader = Object.create(services.FileService.prototype);
+    const downloader = Object.create(services.FileSourceRouterService.prototype);
     const legacy = jest.fn();
     const source = jest.fn(async () => ({ stream: Readable.from('data'), info: {} }));
     Object.assign(downloader, { accountAwareDownload: { isActive: () => true, openSourceStream: source },

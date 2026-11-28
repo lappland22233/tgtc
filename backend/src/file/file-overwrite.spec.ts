@@ -17,6 +17,7 @@ import { FileUploadConfigService } from './file-upload-config.service';
 import { FolderService } from '../folder/folder.service';
 import { FileTagService } from './file-tag.service';
 import { FileObjectCleanupService } from './file-object-cleanup.service';
+import { FileSourceRouterService } from './file-source-router.service';
 import { ChunkUploadService } from './chunk-upload.service';
 import { InitChunkUploadDto } from './chunk-upload.dto';
 import { File } from '../common/entities/file.entity';
@@ -121,6 +122,7 @@ describe('FileService - assertOverwriteTarget', () => {
         FileUploadConfigService,
         { provide: FileTagService, useValue: { insertFileTags: jest.fn(async () => undefined) } },
         { provide: FileUploadConfigService, useValue: { getMaxFileSize: jest.fn(async () => 100 * 1024 * 1024), getFileSampleFromPath: jest.fn() } },
+        { provide: FileSourceRouterService, useValue: { openSourceStream: jest.fn(async () => null) } },
         { provide: FileObjectCleanupService, useValue: { cleanupNonTelegramObject: jest.fn(async () => undefined), cleanupGDriveCacheObject: jest.fn(async () => undefined) } },
         { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；
@@ -230,6 +232,7 @@ describe('FileService - createProcessingFile 覆盖分支', () => {
         FileUploadConfigService,
         { provide: FileTagService, useValue: { insertFileTags: jest.fn(async () => undefined) } },
         { provide: FileUploadConfigService, useValue: { getMaxFileSize: jest.fn(async () => 100 * 1024 * 1024), getFileSampleFromPath: jest.fn() } },
+        { provide: FileSourceRouterService, useValue: { openSourceStream: jest.fn(async () => null) } },
         { provide: FileObjectCleanupService, useValue: { cleanupNonTelegramObject: jest.fn(async () => undefined), cleanupGDriveCacheObject: jest.fn(async () => undefined) } },
         { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；
@@ -415,6 +418,7 @@ describe('FileService - applyOverwrite', () => {
         FileUploadConfigService,
         { provide: FileTagService, useValue: { insertFileTags: jest.fn(async () => undefined) } },
         { provide: FileUploadConfigService, useValue: { getMaxFileSize: jest.fn(async () => 100 * 1024 * 1024), getFileSampleFromPath: jest.fn() } },
+        { provide: FileSourceRouterService, useValue: { openSourceStream: jest.fn(async () => null) } },
         { provide: FileObjectCleanupService, useValue: { cleanupNonTelegramObject: jest.fn(async () => undefined), cleanupGDriveCacheObject: jest.fn(async () => undefined) } },
         { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；
@@ -591,6 +595,7 @@ describe('FileService - access policy branches', () => {
       {} as any,
       {} as any, // fileTags（标签域已下沉）
       {} as any, // objectCleanup（远端对象回收已下沉）
+      {} as any, // sourceRouter（回源路由已下沉）
     );
   });
 
@@ -812,6 +817,7 @@ describe('FileService - G2-05 覆盖上传 uploadVersion 原子化（事务+悲�
         FileUploadConfigService,
         { provide: FileTagService, useValue: { insertFileTags: jest.fn(async () => undefined) } },
         { provide: FileUploadConfigService, useValue: { getMaxFileSize: jest.fn(async () => 100 * 1024 * 1024), getFileSampleFromPath: jest.fn() } },
+        { provide: FileSourceRouterService, useValue: { openSourceStream: jest.fn(async () => null) } },
         { provide: FileObjectCleanupService, useValue: { cleanupNonTelegramObject: jest.fn(async () => undefined), cleanupGDriveCacheObject: jest.fn(async () => undefined) } },
         { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；
@@ -939,6 +945,7 @@ describe('FileService - 缓存预热不写状态（原 G2-06 条件更新已移�
         FileUploadConfigService,
         { provide: FileTagService, useValue: { insertFileTags: jest.fn(async () => undefined) } },
         { provide: FileUploadConfigService, useValue: { getMaxFileSize: jest.fn(async () => 100 * 1024 * 1024), getFileSampleFromPath: jest.fn() } },
+        { provide: FileSourceRouterService, useValue: { openSourceStream: jest.fn(async () => null) } },
         { provide: FileObjectCleanupService, useValue: { cleanupNonTelegramObject: jest.fn(async () => undefined), cleanupGDriveCacheObject: jest.fn(async () => undefined) } },
         { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；

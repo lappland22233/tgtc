@@ -9,6 +9,7 @@ import { getQueueToken } from '@nestjs/bull';
 import { FileService } from './file.service';
 import { FileTagService } from './file-tag.service';
 import { FileObjectCleanupService } from './file-object-cleanup.service';
+import { FileSourceRouterService } from './file-source-router.service';
 import { FileAccessControlService } from './file-access-control.service';
 import { FileUploadConfigService } from './file-upload-config.service';
 import { FolderService } from '../folder/folder.service';
@@ -96,6 +97,7 @@ describe('FileService 上传标签事务（M2/N1）', () => {
       providers: [
         FileService,
         FileTagService,
+        { provide: FileSourceRouterService, useValue: { openSourceStream: jest.fn(async () => null) } },
         { provide: FileObjectCleanupService, useValue: { cleanupNonTelegramObject: jest.fn(async () => undefined), cleanupGDriveCacheObject: jest.fn(async () => undefined) } },
         // M6 拆分：上传配置 / 类型校验域（用真实实现，保证大小/类型校验行为不变）
         FileUploadConfigService,
