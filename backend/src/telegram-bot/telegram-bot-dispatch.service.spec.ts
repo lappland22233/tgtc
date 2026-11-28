@@ -11,6 +11,7 @@ import { TelegramAccountError } from '../telegram-account-pool/telegram-account-
 import { TelegramRateLimitError } from '../telegram/telegram.errors';
 import { StorageUploadSourceError } from '../storage/storage.types';
 import { BotMessageDeliveryService } from './bot-message-delivery.service';
+import { BotCommandHandlerService } from './bot-command-handler.service';
 
 type Counters = {
   selections: number;
@@ -374,9 +375,14 @@ function makeService(options: {
     tokenForQueuedNotice: jest.fn((grant: IssuedGrant['grant']) => queuedGrants.get(grant.id)?.token ?? null),
   });
 
+  const delivery = new BotMessageDeliveryService(telegramService as never, pool as never, (options.accountClient ?? null) as never);
   const service = new TelegramBotDispatchService(
     telegramService as never,
-    new BotMessageDeliveryService(telegramService as never, pool as never, (options.accountClient ?? null) as never),
+    delivery,
+    new BotCommandHandlerService(
+      botConfigService as never, quotaService as never, adminService as never, auditService as never,
+      delivery, null,
+    ),
     botConfigService as never,
     quotaService as never,
     grantService as never,

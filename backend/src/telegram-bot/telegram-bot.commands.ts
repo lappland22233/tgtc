@@ -131,3 +131,10 @@ export function commandsFor(scope: BotCommandScopeKind | 'all'): BotCommandSpec[
 export function commandsForUser(isAdmin: boolean): BotCommandSpec[] {
   return isAdmin ? commandsFor('admin') : commandsFor('user');
 }
+
+/** 管理面板每页条数（直链/白名单）：5 行表格 + 按钮在消息长度内保持可读 */
+export const ADMIN_PAGE_SIZE = 5;
+/** 直链有效期预设档位（面板按钮；精确值用 /ttl 命令） */
+export const TTL_PRESETS = [2, 6, 12, 24, 72] as const;
+/** 通用额度预设档位 */
+export const LIMIT_PRESETS = [3, 5, 10, 20, 50] as const;
