@@ -253,3 +253,24 @@ DOTENV_CONFIG_PATH="$APP_WORKDIR/.env" MIGRATION_TARGET="$APP_WORKDIR/data/conve
 HTTP 服务器参数：活动连接空闲超时默认 `180` 秒（`HTTP_IDLE_TIMEOUT_SECONDS`，需大于缓存空闲超时且小于外层 Nginx `proxy_read_timeout`）、Keep-Alive 65 秒、请求头超时 66 秒；上传端点另行禁用请求超时。
 
 
+
+## 运维观测告警（dead-man switch）
+
+以下三条告警由**进程内** `@Cron`（每 5 分钟）驱动，刻意不挂在 Bull 上——Redis 挂掉时 Bull 全部任务静默停摆，若观测本身也依赖队列就永远看不到故障。
+
+| 规则 ID | 级别 | 触发条件 |
+| --- | --- | --- |
+| `OPS_DISK_LOW` | critical | 缓存盘或上传暂存盘可用空间低于 2 GiB，或目录不可探测 |
+| `OPS_UPLOAD_QUEUE_BACKLOG` | warning | 上传/校验队列 waiting+delayed > 200，或 failed > 50 |
+| `OPS_SCHEDULER_STALLED` | critical | Redis 探测失败，或指标聚合队列 waiting+delayed > 10（该队列每分钟应被消费一次） |
+| `OPS_PERIODIC_TASK_STALLED` | critical | 进程内周期任务距上次成功超过 3 个周期（且不少于 5 分钟），或连续失败 3 次 |
+
+### 周期任务的调度口径（单实例）
+
+维护类周期任务统一注册到 `PeriodicTaskRegistry`（`src/jobs/periodic-task.registry.ts`），由注册点提供重入保护、异常捕获、连续失败计数与统一停表；当前已注册：
+
+`upload-job-cleanup`、`download-task-sweep`、`replication-claim-sweep`、`mirror-trigger-reconcile`、`account-pool-bridge-sync`、`account-pool-alerts`、`account-pool-copy-cleanup`、`mirror-alerts`、`account-pool-health-probe`、`download-capacity-evaluate`。
+
+**这些任务刻意不搬进 Bull repeatable**：它们维护的是本进程内存状态（上传任务 Map、下载任务 Map、认领窗口、镜像对账），搬到 Bull 会让存活取决于 Redis——Redis 抖动时内存清理反而停摆，恰在最需要清理时泄漏。
+
+其余 `setInterval` 属于纯进程内节流/心跳，按设计保留原样：告警网关 WS 重认证、日志轮转、下载资源协调器队列轮询、Bot 入站队列轮询与发送心跳、调度器自身的 Redis 重试定时器（自愈机制必须独立于被观测对象）。

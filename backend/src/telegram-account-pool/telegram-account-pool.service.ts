@@ -15,6 +15,7 @@ import {
   TelegramAccountConfig,
   TelegramAccountRuntime,
 } from './telegram-account-pool.types';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
 
 /** EWMA 平滑系数（0.3 ≈ 约 3 次采样后逼近真实值） */
 const EWMA_ALPHA = 0.3;
@@ -71,7 +72,7 @@ export class TelegramAccountPoolService implements OnModuleInit, OnApplicationSh
   private readonly logger = new Logger(TelegramAccountPoolService.name);
   private readonly runtimes = new Map<string, TelegramAccountRuntime>();
   private readonly enabled: boolean;
-  private probeTimer: NodeJS.Timeout | null = null;
+  private stopProbe: (() => void) | null = null;
   /** 轮转起点：提供相同得分候选的确定性均衡，候选按 account id 规范排序 */
   private rotateCursor = 0;
   /** 进程内计数（选择/换号/回退/中继/回复失败），供诊断与告警判定 */
@@ -134,7 +135,10 @@ export class TelegramAccountPoolService implements OnModuleInit, OnApplicationSh
    */
   private runtimeEnabled: boolean | null = null;
 
-  constructor(private readonly configService: ConfigService) {
+  constructor(
+    private readonly configService: ConfigService,
+    private readonly periodic: PeriodicTaskRegistry,
+  ) {
     this.enabled = (this.configService.get<string>('TELEGRAM_ACCOUNT_POOL_ENABLED') || '')
       .trim()
       .toLowerCase() === 'true';
@@ -440,17 +444,16 @@ export class TelegramAccountPoolService implements OnModuleInit, OnApplicationSh
    */
   private ensureProbeTimer(): void {
     if (!this.isActive()) return;
-    if (this.probeTimer) return;
+    if (this.stopProbe) return;
     // 启动即探测一轮，避免"未探测 → 中性分"长时间误导选择
     void this.probeAll();
-    this.probeTimer = setInterval(() => void this.probeAll(), HEALTH_PROBE_INTERVAL_MS);
-    this.probeTimer.unref?.();
+    this.stopProbe = this.periodic.register('account-pool-health-probe', HEALTH_PROBE_INTERVAL_MS, () => this.probeAll());
     this.logger.log(`账号池健康探测已启动：每 ${HEALTH_PROBE_INTERVAL_MS / 1000}s 一次`);
   }
 
   onApplicationShutdown(): void {
-    if (this.probeTimer) clearInterval(this.probeTimer);
-    this.probeTimer = null;
+    this.stopProbe?.();
+    this.stopProbe = null;
   }
 
   // ---------------- 配置解析 ----------------

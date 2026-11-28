@@ -9,6 +9,7 @@ import {
   SMALL_FILE_UPSTREAM_BUDGET_PER_ACCOUNT,
   TelegramAccountPoolService,
 } from './telegram-account-pool.service';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
 
 /** 评估周期（毫秒）：与告警采集同量级，避免对数据库产生压力 */
 export const CAPACITY_EVAL_INTERVAL_MS = 60_000;
@@ -131,7 +132,7 @@ export interface DownloadCapacityState {
 export class DownloadCapacityPolicyService implements OnApplicationShutdown {
   private readonly logger = new Logger(DownloadCapacityPolicyService.name);
 
-  private timer: NodeJS.Timeout | null = null;
+  private stopPeriodic: (() => void) | null = null;
   /** 当前生效的权重预算（每次评估从配置缓存刷新） */
   private currentBudget = 8;
   /** 自动扩缩容开关（每次评估从配置缓存刷新，供管理端只读展示） */
@@ -163,17 +164,13 @@ export class DownloadCapacityPolicyService implements OnApplicationShutdown {
     private readonly replicaTargets: ReplicaTargetResolver,
     private readonly configCache: ConfigCacheService,
     private readonly audit: AuditService,
+    private readonly periodic: PeriodicTaskRegistry,
   ) {}
 
   /** 幂等装配周期评估（由账号池模块在启动与热开启时调用） */
   ensureTimer(): void {
-    if (this.timer) return;
-    this.timer = setInterval(() => {
-      void this.evaluate().catch((error: unknown) => {
-        this.logger.warn(`自动扩缩容评估失败（忽略，下轮重试）: ${(error as Error).message}`);
-      });
-    }, CAPACITY_EVAL_INTERVAL_MS);
-    this.timer.unref?.();
+    if (this.stopPeriodic) return;
+    this.stopPeriodic = this.periodic.register('download-capacity-evaluate', CAPACITY_EVAL_INTERVAL_MS, () => this.evaluate());
     this.logger.log(
       `全局权重预算自动扩缩容已启用：每 ${CAPACITY_EVAL_INTERVAL_MS / 1000}s 评估一次`
         + `（升档需稳定 ${CAPACITY_UP_STABLE_CYCLES} 周期、降档需持续 ${CAPACITY_DOWN_STABLE_CYCLES} 周期，单次幅度 ≤${CAPACITY_STEP_MAX}）`,
@@ -181,8 +178,8 @@ export class DownloadCapacityPolicyService implements OnApplicationShutdown {
   }
 
   onApplicationShutdown(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    this.stopPeriodic?.();
+    this.stopPeriodic = null;
   }
 
   /** 配置热更新：预算/开关变化立即重新评估（无需等待下一个周期） */

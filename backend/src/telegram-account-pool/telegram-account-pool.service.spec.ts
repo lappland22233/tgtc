@@ -1,11 +1,12 @@
 import { ConfigService } from '@nestjs/config';
 import { TelegramAccountPoolService } from './telegram-account-pool.service';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
 
 function makePool(env: Record<string, string>) {
   const configService = {
     get: jest.fn((key: string) => env[key]),
   } as unknown as ConfigService;
-  return new TelegramAccountPoolService(configService);
+  return new TelegramAccountPoolService(configService, new PeriodicTaskRegistry());
 }
 
 const TOKEN_A = '1111111:AAAA-secret-value-aaaaaaaaaaaaaaaa';
@@ -18,7 +19,7 @@ describe('TelegramAccountPoolService（选号 / 冷却 / 快照）', () => {
       TELEGRAM_ACCOUNT_POOL_ENABLED: 'true',
       TELEGRAM_ACCOUNT_POOL: JSON.stringify([{ id: 'flood', token: '1:test', chatId: '1' }]),
     } as Record<string, string>)[key] };
-    const pool = new TelegramAccountPoolService(config as any);
+    const pool = new TelegramAccountPoolService(config as any, new PeriodicTaskRegistry());
     pool.beginAttempt('flood');
     pool.finishAttempt('flood', { ok: false, failureKind: 'flood', retryAfterSeconds: 3600 });
     pool.recordProbe('flood', false, undefined, 'network');

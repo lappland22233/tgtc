@@ -13,6 +13,8 @@ import { FileCopyService } from './file-copy.service';
 import { ReplicaTargetResolver } from './replica-target.resolver';
 import { ConfigCacheService } from '../common/services/config-cache.service';
 import { AuditService } from '../common/services/audit.service';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
+import { PeriodicTaskModule } from '../jobs/periodic-task.module';
 
 /** 构造账号池账号快照条目（只填预算策略关心的字段） */
 function account(id: string, overrides: Record<string, unknown> = {}) {
@@ -106,6 +108,7 @@ function setup(options: {
     replicaTargets as never,
     configCache as never,
     audit as never,
+    new PeriodicTaskRegistry(),
   );
   return { service, pool, countersSnapshot, copies, replicaTargets, configCache, audit };
 }
@@ -125,6 +128,7 @@ describe('DownloadCapacityPolicyService Nest DI token', () => {
       countersSnapshot: () => ({ streamFailures: 0 }),
     };
     const moduleRef = await Test.createTestingModule({
+      imports: [PeriodicTaskModule],
       providers: [
         DownloadCapacityPolicyService,
         { provide: TelegramAccountPoolService, useValue: pool },
