@@ -307,7 +307,8 @@ describe('FileService R4 恢复成功路径回写', () => {
     // 回源路由已下沉：用真实实现接同一批 telegramService mock
     (service as any).sourceRouter = new FileSourceRouterService(
       (service as any).telegramService, (service as any).configService ?? null,
-      null, null, null, null, null,
+      { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue([]) } as never,
+      null, null, null, null,
     );
     return service;
   }

@@ -15,6 +15,7 @@ import { TelegramMirrorTaskService } from './telegram-mirror-task.service';
 import { TelegramMirrorMetricsService } from './telegram-mirror-metrics.service';
 import { TelegramMirrorSourceService } from './telegram-mirror-source.service';
 import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
+import { OnEvent } from '@nestjs/event-emitter';
 
 /** 对账与告警周期（毫秒） */
 const RECONCILE_INTERVAL_MS = 60_000;
@@ -85,6 +86,11 @@ export class TelegramMirrorTriggerService implements OnModuleInit, OnApplication
    * 主文件提交成功后触发镜像（**不抛出**：镜像失败绝不影响主业务链路）。
    * @returns 是否创建了新任务
    */
+  /** A-06：file 域改发事件，本域订阅——两侧不再互相持有服务实例 */
+  @OnEvent('file.committed')
+  async onFileCommittedEvent(payload: { input: MirrorTriggerInput; trigger: MirrorTrigger }): Promise<void> {
+    await this.onFileCommitted(payload.input, payload.trigger);
+  }
   async onFileCommitted(input: MirrorTriggerInput, trigger: MirrorTrigger): Promise<boolean> {
     try {
       if (!(await this.feature.isMirrorEnabled())) return false;

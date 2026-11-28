@@ -468,7 +468,9 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     const downloader = Object.create(services.FileSourceRouterService.prototype);
     const legacy = jest.fn();
     const source = jest.fn(async () => ({ stream: Readable.from('data'), info: {} }));
-    Object.assign(downloader, { accountAwareDownload: { isActive: () => true, openSourceStream: source },
+    Object.assign(downloader, { logger: { warn: jest.fn(), log: jest.fn(), debug: jest.fn() },
+      events: { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue([]) },
+      accountAwareDownload: { isActive: () => true, openSourceStream: source },
       fileCopies: { listReady: async () => [] }, configService: { get: () => 'bot-a:inert-test-value' },
       telegramService: { getRealtimeFileStream: legacy } });
     await downloader.openTelegramSourceStream(copy, 10);

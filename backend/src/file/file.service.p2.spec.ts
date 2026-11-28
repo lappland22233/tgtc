@@ -246,15 +246,15 @@ describe('Web 下载入口：不携带扩散参数，仅受控懒触发建单', 
       copy: null,
       selectionReason: 'weighted',
     }));
-    const lazyMirrorTrigger = { maybeTrigger: jest.fn() };
+    const lazyMirrorTrigger = { emit: jest.fn() };
     const o = overrides as Record<string, any>;
     const service = new FileSourceRouterService(
       (o.telegramService ?? {}) as never,
       {} as never,
+      ('lazyMirrorTrigger' in o ? o.lazyMirrorTrigger : lazyMirrorTrigger) as never,
       null,
       (o.accountAwareDownload ?? { isActive: () => true, openStream }) as never,
       (o.fileCopies ?? { listReady: jest.fn(async () => [{ accountId: 'bot-a', telegramFileId: 'x' }]) }) as never,
-      ('lazyMirrorTrigger' in o ? o.lazyMirrorTrigger : lazyMirrorTrigger) as never,
       null,
     );
     return { service, openStream, lazyMirrorTrigger };
@@ -308,7 +308,7 @@ describe('Web 下载入口：不携带扩散参数，仅受控懒触发建单', 
       1024,
     );
 
-    expect(lazyMirrorTrigger.maybeTrigger).toHaveBeenCalledWith('file', 'f-3');
+    expect(lazyMirrorTrigger.emit).toHaveBeenCalledWith('file.mirror.lazy', { ownerType: 'file', ownerId: 'f-3' });
     // 懒触发不是取流参数：openStream 仍只收到定位与缓存控制
     expect(openStream).toHaveBeenCalledTimes(1);
     expect(result.info.file_id).toBe('pooled-file-id');
@@ -318,7 +318,7 @@ describe('Web 下载入口：不携带扩散参数，仅受控懒触发建单', 
     const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     const { service, openStream } = wire({
       lazyMirrorTrigger: {
-        maybeTrigger: jest.fn(() => {
+        emit: jest.fn(() => {
           throw new Error('lazy trigger exploded');
         }),
       },

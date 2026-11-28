@@ -10,7 +10,7 @@ import { StorageDownloadUnavailableError, isRemoteStorageBackend } from '../stor
 import { StorageRouterService } from '../storage/storage-router.service';
 import { AccountAwareDownloadService } from '../telegram-account-pool/account-aware-download.service';
 import { FileCopyService } from '../telegram-account-pool/file-copy.service';
-import { TelegramMirrorLazyTriggerService } from '../telegram-mirror/telegram-mirror-lazy-trigger.service';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { UserPreferredDownloadService } from './user-preferred-download.service';
 
 /**
@@ -25,6 +25,8 @@ export class FileSourceRouterService {
   constructor(
     private readonly telegramService: TelegramService,
     private readonly configService: ConfigService,
+    // A-06：补扩散懒触发改发事件，本服务不再持有镜像服务
+    private readonly events: EventEmitter2,
     // 以下均为可选增强路径：未装配时逐字节等价于原单账号链路。
     // 联合类型必须显式 @Inject，否则运行时只发出 Object 并静默降级 null。
     @Optional() @Inject(StorageRouterService)
@@ -33,8 +35,6 @@ export class FileSourceRouterService {
     private readonly accountAwareDownload: AccountAwareDownloadService | null = null,
     @Optional() @Inject(FileCopyService)
     private readonly fileCopies: FileCopyService | null = null,
-    @Optional() @Inject(TelegramMirrorLazyTriggerService)
-    private readonly lazyMirrorTrigger: TelegramMirrorLazyTriggerService | null = null,
     @Optional() @Inject(UserPreferredDownloadService)
     private readonly userPreferredDownload: UserPreferredDownloadService | null = null,
   ) {}
@@ -194,7 +194,7 @@ export class FileSourceRouterService {
       // 下载冷路径上的老文件补扩散：是否建单由懒触发服务按「冷却窗口 + 副本缺口 + 源锚点」
       // 自行判定。这里再兜一层 try/catch：补扩散的任何失败都不得改变下载行为（fail-open）。
       try {
-        this.lazyMirrorTrigger?.maybeTrigger('file', file.id);
+        this.events.emit('file.mirror.lazy', { ownerType: 'file', ownerId: file.id });
       } catch (error) {
         this.logger.warn(
           `老文件补扩散懒触发失败（file=${file.id}，不影响下载）：`

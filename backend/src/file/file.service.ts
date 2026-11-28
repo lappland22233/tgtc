@@ -5,7 +5,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import { OnEvent } from '@nestjs/event-emitter';
+import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import { Readable } from 'stream';
 import { Request } from 'express';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -47,7 +47,6 @@ import { assertFileReadable, assertFileWritable } from '../common/utils/file-per
 import { AccountAwareUploadService, AccountUploadUnavailableError } from '../telegram-account-pool/account-aware-upload.service';
 import { FileCopyService } from '../telegram-account-pool/file-copy.service';
 // 镜像触发（可选依赖：不装配时不产生任何行为变化）
-import { TelegramMirrorTriggerService } from '../telegram-mirror/telegram-mirror-trigger.service';
 // 下载期懒触发补扩散（可选依赖：老文件副本不足时补建镜像任务，零字节、不阻塞下载）
 // 5a fail-closed：跨账号回退拒绝复用下载调度层的结构化异常与错误码（与全局过滤器/流式响应透传口径一致）
 // 账号标识脱敏（日志只允许输出末 4 位，绝不打印完整标识与 file_id）
@@ -176,14 +175,13 @@ export class FileService implements OnModuleInit {
     private readonly objectCleanup: FileObjectCleanupService,
     // A-04：回源路由域（见 file-source-router.service.ts）
     private readonly sourceRouter: FileSourceRouterService,
+    // A-06：镜像触发改发事件，本服务不再持有镜像服务实例
+    private readonly events: EventEmitter2,
     // 上传选号（新文件写入的多账号入口；未装配/未启用时逐字节等价于原单账号链路）
     @Optional() @Inject(AccountAwareUploadService)
     private readonly accountAwareUpload: AccountAwareUploadService | null = null,
     @Optional() @Inject(FileCopyService)
     private readonly fileCopies: FileCopyService | null = null,
-    // 镜像触发（可选依赖；关闭时零开销）
-    @Optional() @Inject(TelegramMirrorTriggerService)
-    private readonly mirrorTrigger: TelegramMirrorTriggerService | null = null,
     // 可插拔存储路由（可选依赖；未装配时所有上传/回源逐字节等价于原 TG 链路）
     @Optional() @Inject(StorageRouterService)
     private readonly storageRouter: StorageRouterService | null = null,
@@ -380,19 +378,19 @@ export class FileService implements OnModuleInit {
      */
     sourceAccountId?: string | null,
   ): Promise<void> {
-    if (!this.mirrorTrigger) return;
     try {
-      await this.mirrorTrigger.onFileCommitted(
-        {
-          ownerType: 'file',
+      // A-06：改发事件，mirror 域订阅——file 域不再直接持有镜像服务
+      await this.events.emitAsync('file.committed', {
+        input: {
+          ownerType: 'file' as const,
           ownerId: file.id,
           sourceVersion: Number(file.uploadVersion) || 1,
           sourceAccountId: (sourceAccountId ?? '').trim() || defaultBotAccountId(this.configService),
           sourceChatId: uploaded.chat_id ?? null,
           sourceMessageId: uploaded.message_id ?? null,
         },
-        'web_upload',
-      );
+        trigger: 'web_upload' as const,
+      });
     } catch (error) {
       this.logger.warn(
         `镜像触发失败（file=${file.id}，不影响上传结果）：${error instanceof Error ? error.message : String(error)}`,

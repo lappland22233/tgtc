@@ -71,10 +71,10 @@ function setup(options: {
   const service = new FileSourceRouterService(
     { getRealtimeFileStream } as never,
     configService as never,
+    { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue([]) } as never,
     null,                          // storageRouter（本用例只覆盖 Telegram 回源）
     accountAwareDownload as never,
     fileCopies as never,
-    null,                          // lazyMirrorTrigger
     null,                          // userPreferredDownload
   );
   return { service, getRealtimeFileStream, openStream, openSourceStream, bumpCounter, fileCopies };
