@@ -503,14 +503,14 @@ export class FileCacheService implements OnApplicationShutdown {
    * 获取缓存的读取流。命中返回 Readable，未命中返回 null。
    * 检查文件大小一致性和 TTL 过期。
    */
-  getCachedReadStream(fileId: string, expectedSize: number): Readable | null {
+  async getCachedReadStream(fileId: string, expectedSize: number): Promise<Readable | null> {
     this.validateFileId(fileId);
     this.sessionCoordinator.assertFileNotInvalidating(fileId);
     if (this.noCacheMode) return null;
     const cachePath = this.getCachePath(fileId);
 
     try {
-      const stat = statSync(cachePath);
+      const stat = await fsp.stat(cachePath);
       if (stat.size !== expectedSize || stat.size <= 0) {
         this.logger.debug(`缓存大小不匹配: ${fileId} (期望 ${expectedSize}, 实际 ${stat.size})`);
         // 删除的同时扣减内存计数，避免缓存总量漂移（plan 3.9）
@@ -578,7 +578,7 @@ export class FileCacheService implements OnApplicationShutdown {
       );
     }
 
-    const cached = this.getCachedReadStream(fileId, expectedSize);
+    const cached = await this.getCachedReadStream(fileId, expectedSize);
     if (cached) return { stream: cached, fromCache: true };
 
     return this.sessionCoordinator.withSessionLock(
@@ -615,7 +615,7 @@ export class FileCacheService implements OnApplicationShutdown {
     contentVersion: string | number | undefined,
     waitTimeoutMs: number,
     view: {
-      probeCache: () => Readable | null;
+      probeCache: () => Promise<Readable | null> | Readable | null;
       joinExisting: (session: CacheBuildSession) => Promise<Readable> | Readable;
       degrade: (reason: 'capacity' | 'oversize') => Promise<Readable>;
       noCache: () => Promise<Readable>;
@@ -623,7 +623,7 @@ export class FileCacheService implements OnApplicationShutdown {
     },
   ): Promise<Readable> {
     // 锁内复查：等待期间可能已有 leader 建好会话，或缓存已被其他请求发布
-    const cached = view.probeCache();
+    const cached = await view.probeCache();
     if (cached) return cached;
 
     const existing = this.buildSessions.get(fileId);
@@ -675,8 +675,8 @@ export class FileCacheService implements OnApplicationShutdown {
     const resolvedWait = this.resolveWaitTimeout(waitTimeoutMs);
     let fromCache = false;
     const stream = await this.leadOrJoin(fileId, expectedSize, fetchFn, contentVersion, resolvedWait, {
-      probeCache: () => {
-        const cached = this.getCachedReadStream(fileId, expectedSize);
+      probeCache: async () => {
+        const cached = await this.getCachedReadStream(fileId, expectedSize);
         if (cached) fromCache = true;
         return cached;
       },
@@ -825,7 +825,7 @@ export class FileCacheService implements OnApplicationShutdown {
       return result.stream;
     }
 
-    const cachedPath = this.getCachedPath(fileId, expectedSize);
+    const cachedPath = await this.getCachedPath(fileId, expectedSize);
     if (cachedPath) {
       this.fileAccessMap.set(fileId, Date.now());
       return this.withCachePin(fileId, createReadStream(cachedPath, { start, end }));
@@ -843,8 +843,8 @@ export class FileCacheService implements OnApplicationShutdown {
       async (): Promise<Readable | null> => this.leadOrJoin(
         fileId, expectedSize, fetchFn, contentVersion, waitTimeoutMs,
         {
-          probeCache: () => {
-            const cachedPath = this.getCachedPath(fileId, expectedSize);
+          probeCache: async () => {
+            const cachedPath = await this.getCachedPath(fileId, expectedSize);
             if (!cachedPath) return null;
             this.fileAccessMap.set(fileId, Date.now());
             return this.withCachePin(fileId, createReadStream(cachedPath, { start, end }));
@@ -1302,31 +1302,54 @@ export class FileCacheService implements OnApplicationShutdown {
    * 文件记录不符，Range 命中后会返回短于 Content-Length 的 206 正文（表现为下载/播放损坏）。
    * 全量读取路径 getCachedReadStream 一直有该校验，Range 路径此前缺失（历史 M-01）。
    */
-  getCachedPath(fileId: string, expectedSize?: number): string | null {
+  async getCachedPath(fileId: string, expectedSize?: number): Promise<string | null> {
     this.validateFileId(fileId);
     if (this.noCacheMode) return null;
     const cachePath = this.getCachePath(fileId);
     try {
-      const stat = statSync(cachePath);
-      if (stat.size <= 0) return null;
-      if (expectedSize !== undefined && stat.size !== expectedSize) {
-        this.logger.debug(`缓存大小不匹配: ${fileId} (期望 ${expectedSize}, 实际 ${stat.size})`);
-        // 删除的同时扣减内存计数，避免缓存总量漂移
-        this.diskManager.unregisterCache(fileId, stat.size);
-        void fsp.unlink(cachePath).catch(() => {});
-        return null;
-      }
-      // 检查 TTL 是否过期（过期即删除并扣减计数，避免总量漂移）
-      if (Date.now() - stat.mtimeMs > this.cacheTtlMs) {
-        this.diskManager.unregisterCache(fileId, stat.size);
-        void fsp.unlink(cachePath).catch(() => {});
-        return null;
-      }
-      this.fileAccessMap.set(fileId, Date.now());
-      return cachePath;
+      return this.resolveCachedPath(fileId, cachePath, await fsp.stat(cachePath), expectedSize);
     } catch {
       return null;
     }
+  }
+
+  /**
+   * 同步变体，仅供本身是同步契约的调用方（下载任务 evaluate 的状态机推进）。
+   * 请求热路径一律用异步 getCachedPath，避免 statSync 阻塞事件循环（C-10）。
+   */
+  getCachedPathSync(fileId: string, expectedSize?: number): string | null {
+    this.validateFileId(fileId);
+    if (this.noCacheMode) return null;
+    const cachePath = this.getCachePath(fileId);
+    try {
+      return this.resolveCachedPath(fileId, cachePath, statSync(cachePath), expectedSize);
+    } catch {
+      return null;
+    }
+  }
+
+  private resolveCachedPath(
+    fileId: string,
+    cachePath: string,
+    stat: { size: number; mtimeMs: number },
+    expectedSize?: number,
+  ): string | null {
+    if (stat.size <= 0) return null;
+    if (expectedSize !== undefined && stat.size !== expectedSize) {
+      this.logger.debug(`缓存大小不匹配: ${fileId} (期望 ${expectedSize}, 实际 ${stat.size})`);
+      // 删除的同时扣减内存计数，避免缓存总量漂移
+      this.diskManager.unregisterCache(fileId, stat.size);
+      void fsp.unlink(cachePath).catch(() => {});
+      return null;
+    }
+    // 检查 TTL 是否过期（过期即删除并扣减计数，避免总量漂移）
+    if (Date.now() - stat.mtimeMs > this.cacheTtlMs) {
+      this.diskManager.unregisterCache(fileId, stat.size);
+      void fsp.unlink(cachePath).catch(() => {});
+      return null;
+    }
+    this.fileAccessMap.set(fileId, Date.now());
+    return cachePath;
   }
 
   private getCachePath(fileId: string): string {

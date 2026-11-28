@@ -40,8 +40,8 @@ function createService(overrides: Record<string, unknown> = {}) {
   const fileCacheService = {
     getCachedPath: jest.fn().mockReturnValue(null),
     isNoCacheMode: jest.fn().mockReturnValue(false),
-    getOrCacheRangeStream: jest.fn().mockImplementation((_id: string, _total: number, start: number, end: number) =>
-      fileCacheService.getCachedPath() ? Readable.from(Buffer.alloc(end - start + 1)) : null,
+    getOrCacheRangeStream: jest.fn().mockImplementation(async (_id: string, _total: number, start: number, end: number) =>
+      (await fileCacheService.getCachedPath()) ? Readable.from(Buffer.alloc(end - start + 1)) : null,
     ),
   };
   const thumbnailDir = (overrides.thumbnailDir as string) || path.join(os.tmpdir(), 'tgtc-preview-test');
@@ -204,9 +204,9 @@ describe('FileService 缓存状态查询', () => {
   it('isFileCached 委托缓存路径检查', async () => {
     const service = createService();
     (service as any).fileCacheService.getCachedPath = jest.fn().mockReturnValue('/tmp/cache/' + fileId);
-    expect((service as any).isFileCached(fileId)).toBe(true);
+    expect(await (service as any).isFileCached(fileId)).toBe(true);
     (service as any).fileCacheService.getCachedPath = jest.fn().mockReturnValue(null);
-    expect((service as any).isFileCached(fileId)).toBe(false);
+    expect(await (service as any).isFileCached(fileId)).toBe(false);
   });
 });
 

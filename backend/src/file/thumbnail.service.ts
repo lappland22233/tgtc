@@ -247,7 +247,7 @@ export class ThumbnailService {
     const tmpCover = path.join(this.thumbnailDir, `${file.id}.${buildId}.cover.tmp.webp`);
     let sourcePath = options.sourcePath && fs.existsSync(options.sourcePath)
       ? options.sourcePath
-      : this.fileCacheService.getCachedPath(file.id);
+      : await this.fileCacheService.getCachedPath(file.id);
     try {
       if (!sourcePath && options.sourceBuffer?.length) {
         await fs.promises.writeFile(tmpSource, options.sourceBuffer);
@@ -345,7 +345,7 @@ export class ThumbnailService {
     const coverPath = path.join(this.thumbnailDir, coverFilename);
     if (fs.existsSync(coverPath)) return;
 
-    const sourcePath = this.fileCacheService.getCachedPath(file.id);
+    const sourcePath = await this.fileCacheService.getCachedPath(file.id);
     if (!sourcePath) return; // 冷资源不生成高清封面（避免整视频回源）
 
     const buildId = randomUUID();

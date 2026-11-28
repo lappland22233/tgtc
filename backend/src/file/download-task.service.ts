@@ -456,7 +456,7 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
     }
 
     // 已发布缓存命中：无需任何新增磁盘占用，可直接下载
-    if (this.fileCacheService.getCachedPath(record.fileId)) {
+    if (this.fileCacheService.getCachedPathSync(record.fileId)) {
       this.markStreamable(record, '文件已就绪，正在开始下载');
       return;
     }

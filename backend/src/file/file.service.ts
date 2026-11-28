@@ -2069,13 +2069,13 @@ export class FileService implements OnModuleInit {
     }
 
     await this.assertFileReadable(file, user);
-    const cached = this.isFileCached(id);
+    const cached = await this.isFileCached(id);
     return { status: cached ? 'cached' : 'cold', cached };
   }
 
   /** 仅查缓存路径，不做用户权限断言（分享链路复用）。 */
-  isFileCached(fileId: string): boolean {
-    return this.fileCacheService.getCachedPath(fileId) !== null;
+  async isFileCached(fileId: string): Promise<boolean> {
+    return (await this.fileCacheService.getCachedPath(fileId)) !== null;
   }
 
   /**
@@ -2847,7 +2847,7 @@ export class FileService implements OnModuleInit {
       throw new BadRequestException('文件大小无效');
     }
     this.assertFileUsable(file);
-    if (file.status === 'processing' && !this.fileCacheService.getCachedPath(file.id)) {
+    if (file.status === 'processing' && !(await this.fileCacheService.getCachedPath(file.id))) {
       throw new BadRequestException('文件正在处理中，请稍后刷新重试');
     }
 
@@ -3657,7 +3657,7 @@ export class FileService implements OnModuleInit {
       throw new ForbiddenException('限时文件不能使用永久媒体直链');
     }
     this.assertFileUsable(file);
-    if (file.status === 'processing' && !this.fileCacheService.getCachedPath(file.id)) {
+    if (file.status === 'processing' && !(await this.fileCacheService.getCachedPath(file.id))) {
       throw new BadRequestException('文件正在处理中，请稍后刷新重试');
     }
     return file;

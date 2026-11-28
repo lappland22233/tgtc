@@ -61,7 +61,7 @@ function makeService(options: {
   };
   const reservations: ReturnType<typeof makeReservation>[] = [];
   const fileCacheService = {
-    getCachedPath: jest.fn((_fileId: string) => (options.cached ? '/tmp/Cache/x' : null)),
+    getCachedPathSync: jest.fn((_fileId: string) => (options.cached ? '/tmp/Cache/x' : null)),
     probeDownloadAdmission: jest.fn((_size: number, _opts?: unknown) => ({ ...probe })),
     tryReserveDownloadNow: jest.fn((_fileId: string, _size: number, _opts?: unknown) => {
       if (options.canReserveNow === false) return null;

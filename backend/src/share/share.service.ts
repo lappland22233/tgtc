@@ -559,7 +559,7 @@ export class ShareService {
       if (!ok) throw new ForbiddenException('访问凭证已失效，请重新输入密码');
     }
     await this.folderBrowse.assertFileInShare(link, fileId);
-    const cached = this.fileService.isFileCached(fileId);
+    const cached = await this.fileService.isFileCached(fileId);
     return { status: cached ? 'cached' : 'cold', cached };
   }
 

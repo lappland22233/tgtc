@@ -123,10 +123,21 @@ describe('FileCacheService realtime build session', () => {
       }
     }
 
-    expect(service.getCachedPath(fileId, 6)).toBe(cachePath);
+    expect(await service.getCachedPath(fileId, 6)).toBe(cachePath);
     // 覆盖上传竞态 / 外部截断会让缓存长度与文件记录不符；Range 命中后
     // 会返回短于 Content-Length 的 206 正文（下载/播放损坏）。全量路径一直有该校验。
-    expect(service.getCachedPath(fileId, 999)).toBeNull();
+    expect(await service.getCachedPath(fileId, 999)).toBeNull();
+  });
+
+  it('C-10：同步变体与异步变体判定一致（大小不符 / TTL 过期 / 未命中）', async () => {
+    const cachePath = path.join(cwd, 'tmp', 'Cache', fileId);
+    await writeFile(cachePath, Buffer.from('abcdef'));
+    expect(service.getCachedPathSync(fileId, 999)).toBeNull();
+    expect(await service.getCachedPath(fileId, 999)).toBeNull();
+
+    // 大小不符会清理缓存，两个变体此后都应判未命中
+    expect(service.getCachedPathSync(fileId, 6)).toBeNull();
+    expect(await service.getCachedPath(fileId, 6)).toBeNull();
   });
 
   it('M-01 回归：预热期间发生 invalidate 时不得发布旧内容（覆盖上传 v1 预热 × v2 失效）', async () => {
@@ -138,7 +149,7 @@ describe('FileCacheService realtime build session', () => {
 
     // 正向对照：证明本 harness 下预热确实会发布缓存（否则下面的断言是假阳性）
     await service.cacheFileFromPath(fileId, sourcePath, 6);
-    expect(service.getCachedPath(fileId, 6)).toBe(cachePath);
+    expect(await service.getCachedPath(fileId, 6)).toBe(cachePath);
 
     // 拷贝期间触发失效：epoch 递增是 invalidate 的第一步，必然早于预热的 rename
     const warmup = service.cacheFileFromPath(fileId, sourcePath, 6);
@@ -146,7 +157,7 @@ describe('FileCacheService realtime build session', () => {
     await warmup;
 
     // 旧内容不得落盘成为正式缓存，否则 Range 会命中 v1 字节
-    expect(service.getCachedPath(fileId, 6)).toBeNull();
+    expect(await service.getCachedPath(fileId, 6)).toBeNull();
   });
 
   it('removes a partial cache when the upstream fails', async () => {
@@ -162,7 +173,7 @@ describe('FileCacheService realtime build session', () => {
 
     await expect(contentPromise).rejects.toThrow('upstream failed');
     await new Promise(resolve => setImmediate(resolve));
-    expect(service.getCachedPath(fileId)).toBeNull();
+    expect(await service.getCachedPath(fileId)).toBeNull();
   });
 
   it('aborts a half-open upstream after the idle deadline', async () => {
@@ -181,7 +192,7 @@ describe('FileCacheService realtime build session', () => {
     await session?.completion.catch(() => {});
     await new Promise(resolve => setImmediate(resolve));
     expect(upstream.destroyed).toBe(true);
-    expect(service.getCachedPath(fileId)).toBeNull();
+    expect(await service.getCachedPath(fileId)).toBeNull();
     expect((service as any).buildSessions.size).toBe(0);
   });
 
@@ -225,7 +236,7 @@ describe('FileCacheService realtime build session', () => {
     // 等待会话收尾（finally 中归还磁盘预约与上游租约）
     await waitSessionsSettled(service);
     await new Promise(resolve => setImmediate(resolve));
-    expect(service.getCachedPath(fileId)).toBeNull();
+    expect(await service.getCachedPath(fileId)).toBeNull();
     // 中止分支必须幂等归零上游租约，否则后续下载会被永久限流
     expect((service as any).activeUpstreams).toBe(0);
   });
@@ -556,7 +567,7 @@ describe('FileCacheService no-cache mode', () => {
     await waitForDir(true);
     expect((service as any).buildSessions.size).toBe(0);
     expect((service as any).spoolSessions.size).toBe(0);
-    expect(service.getCachedPath(fileId)).toBeNull();
+    expect(await service.getCachedPath(fileId)).toBeNull();
     expect(evictSpy).not.toHaveBeenCalled();
     expect(sizeSpy).not.toHaveBeenCalled();
   });
@@ -723,7 +734,7 @@ describe('FileCacheService no-cache mode', () => {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     expect(await listCacheDir()).toEqual([]);
-    expect(service.getCachedPath(fileId)).toBeNull();
+    expect(await service.getCachedPath(fileId)).toBeNull();
   });
 
   it('spool 最后一个消费者断开后 119 秒不清理、120 秒无人时清理', async () => {
@@ -884,7 +895,7 @@ describe('FileCacheService no-cache mode', () => {
     await service.cacheFileFromPath(fileId, sourcePath, 5);
 
     expect(await listCacheDir()).toEqual([]);
-    expect(service.getCachedPath(fileId)).toBeNull();
+    expect(await service.getCachedPath(fileId)).toBeNull();
   });
 });
 
@@ -1061,7 +1072,7 @@ describe('FileCacheService 磁盘预约、降级与 pin（下载配额）', () =
     await writeFile(cachePath, Buffer.from('cached'));
     (service as any).diskManager.registerCache(fileId, 6);
 
-    const stream = service.getCachedReadStream(fileId, 6);
+    const stream = await service.getCachedReadStream(fileId, 6);
     expect(stream).not.toBeNull();
 
     // 读者持有期间不淘汰（Windows 下删除打开中的文件会失败）
