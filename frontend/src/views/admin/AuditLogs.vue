@@ -303,6 +303,7 @@ import { ref, reactive, computed, onMounted } from 'vue';
 import MessagePlugin from '@/utils/message';
 import client from '../../api/client';
 import { useMobile } from '../../composables/useMobile';
+import { formatLogTimestamp } from '@/utils/format';
 
 interface AuditLogItem {
   id: string;
@@ -393,11 +394,7 @@ function formatMetadata(meta: unknown): string {
 }
 
 function formatTime(dateStr: string): string {
-  const d = new Date(dateStr);
-  return d.toLocaleString('zh-CN', {
-    month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit',
-  });
+  return formatLogTimestamp(dateStr);
 }
 
 /** UUID 截断显示（前 8 位 + ...），用于无用户名的降级展示 */

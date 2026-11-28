@@ -401,6 +401,7 @@ function closeUsage() {
 function formatDateTime(date: string | null) {
   if (!date) return '从未使用';
   const d = new Date(date);
+  if (Number.isNaN(d.getTime())) return '—';
   return `${d.toLocaleDateString('zh-CN')} ${d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`;
 }
 

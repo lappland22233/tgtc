@@ -391,7 +391,7 @@ import { ref, reactive, computed, onMounted, onUnmounted, watch, nextTick, defin
 import MessagePlugin from '@/utils/message';
 import * as echarts from '@/utils/echarts';
 import client from '../../api/client';
-import { formatSize as formatSizeUtil } from '@/utils/format';
+import { formatSize as formatSizeUtil, formatLogTimestamp } from '@/utils/format';
 import FileTypeIcon from '@/components/FileTypeIcon.vue';
 import { useMobile } from '../../composables/useMobile';
 import { useTheme } from '../../composables/useTheme';
@@ -637,8 +637,7 @@ function formatNumber(n: number): string {
 
 // Format time
 function formatTime(dateStr: string): string {
-  const d = new Date(dateStr);
-  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  return formatLogTimestamp(dateStr);
 }
 
 // Error rate level for color coding
@@ -888,6 +887,8 @@ async function updateTrendChart(trendData: TrendItem[]) {
   const isLongRange = timeRange.value === '7d' || timeRange.value === '30d';
   const times = trendData.map((t) => {
     const d = new Date(t.time);
+    // 非法时间桶回退原值，避免图表刻度出现 Invalid Date
+    if (Number.isNaN(d.getTime())) return t.time;
     return isLongRange
       ? d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
       : d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });

@@ -49,7 +49,7 @@ import { computed, ref } from 'vue';
 import MessagePlugin from '@/utils/message';
 import { triggerBrowserDownload, LARGE_FILE_DOWNLOAD_TIP, isLargeFile } from '@/utils/download';
 import { getPreviewKind, buildSharePreviewUrl, buildShareThumbnailUrl } from '@/utils/preview';
-import { formatSizeCompact as formatSize } from '@/utils/format';
+import { formatSizeCompact as formatSize, formatDateTime as formatDateTimeShared } from '@/utils/format';
 import ThumbnailImg from '@/components/ThumbnailImg.vue';
 import { useMediaPlaybackStore } from '../../stores/mediaPlayback';
 
@@ -96,12 +96,7 @@ function openPreview() {
 const downloadUrl = computed(() => `/api/s/${encodeURIComponent(props.token)}/download/${encodeURIComponent(props.info.id)}`);
 
 function formatDateTime(dateStr: string): string {
-  try {
-    return new Date(dateStr).toLocaleString('zh-CN', {
-      year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit',
-    });
-  } catch { return dateStr; }
+  return formatDateTimeShared(dateStr, true);
 }
 
 const downloading = ref(false);

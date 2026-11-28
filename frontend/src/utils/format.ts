@@ -74,3 +74,16 @@ export function formatDateTime(value: string | null, includeYear = false): strin
     minute: '2-digit',
   });
 }
+
+/**
+ * 日志时间列（MM-DD HH:mm:ss）。AccessLogs 与 AuditLogs 此前各写一份完全相同的实现，
+ * 且都没有非法日期守卫——后端返回空串或坏时间戳时会直接渲染 "Invalid Date"。
+ */
+export function formatLogTimestamp(dateStr: string): string {
+  const d = new Date(dateStr);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('zh-CN', {
+    month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  });
+}
