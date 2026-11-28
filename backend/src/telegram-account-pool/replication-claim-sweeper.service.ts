@@ -1,9 +1,9 @@
-import { Injectable, Logger, OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
 import { ReplicationAttemptService } from './replication-attempt.service';
 import { FileCopyService } from './file-copy.service';
 import { ReplicaTargetResolver } from './replica-target.resolver';
-import { TelegramAccountPoolService } from './telegram-account-pool.service';
 import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
+import { ACCOUNT_POOL_PORT, AccountPoolPort } from './account-pool.port';
 
 /** 清扫周期：认领到达的典型延迟是秒级，30s 足够；过密只会白白查库 */
 const SWEEP_INTERVAL_MS = 30_000;
@@ -38,7 +38,7 @@ export class ReplicationClaimSweeperService implements OnModuleInit, OnApplicati
     private readonly attempts: ReplicationAttemptService,
     private readonly copies: FileCopyService,
     private readonly replicaTargets: ReplicaTargetResolver,
-    private readonly pool: TelegramAccountPoolService,
+    @Inject(ACCOUNT_POOL_PORT) private readonly pool: AccountPoolPort,
     private readonly periodic: PeriodicTaskRegistry,
   ) {}
 

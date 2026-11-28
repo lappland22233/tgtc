@@ -1,7 +1,7 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ConfigCacheService } from '../common/services/config-cache.service';
-import { TelegramAccountPoolService } from './telegram-account-pool.service';
+import { ACCOUNT_POOL_PORT, AccountPoolPort } from './account-pool.port';
 
 /**
  * 期望副本数的配置键（SystemConfig，管理端可热更新）。
@@ -58,7 +58,7 @@ export class ReplicaTargetResolver {
   private readonly logger = new Logger(ReplicaTargetResolver.name);
 
   constructor(
-    private readonly pool: TelegramAccountPoolService,
+    @Inject(ACCOUNT_POOL_PORT) private readonly pool: AccountPoolPort,
     private readonly configCache: ConfigCacheService,
     private readonly configService: ConfigService,
   ) {}

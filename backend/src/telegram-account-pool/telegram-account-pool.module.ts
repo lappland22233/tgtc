@@ -17,6 +17,7 @@ import { ReplicationAttemptService } from './replication-attempt.service';
 import { TelegramAccountClientService } from './telegram-account-client.service';
 import { TelegramAccountPoolAlertService } from './telegram-account-pool-alert.service';
 import { TelegramAccountPoolService } from './telegram-account-pool.service';
+import { ACCOUNT_POOL_PORT } from './account-pool.port';
 import { ReplicaTargetResolver } from './replica-target.resolver';
 import { ReplicationClaimSweeperService } from './replication-claim-sweeper.service';
 import { UserAccountDirectoryService } from './user-account-directory.service';
@@ -69,6 +70,8 @@ const TERMINAL_ATTEMPT_TTL_DAYS = 30;
   ],
   providers: [
     TelegramAccountPoolService,
+    // A-08：复制/中继域只依赖窄端口，不直接注入池服务（解除模块环的前置）
+    { provide: ACCOUNT_POOL_PORT, useExisting: TelegramAccountPoolService },
     TelegramAccountClientService,
     FileCopyService,
     UserAccountDirectoryService,
