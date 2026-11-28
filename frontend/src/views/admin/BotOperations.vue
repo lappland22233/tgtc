@@ -668,7 +668,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
 }
 
-.bot-operations :deep(:is(.ops-btn, .ops-tabs a, .ops-tabs button)) {
+.bot-operations :is(.ops-btn, .ops-tabs a, .ops-tabs button) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -956,7 +956,7 @@ onBeforeUnmount(() => {
   gap: 4px;
 }
 
-.bot-operations :deep(.ops-detail-bar svg) {
+.bot-operations .ops-detail-bar svg {
   width: 18px;
   height: 18px;
 }
@@ -1001,7 +1001,7 @@ onBeforeUnmount(() => {
   color: var(--text-accent);
 }
 
-.bot-operations :deep(.ops-kpi-icon svg) {
+.bot-operations .ops-kpi-icon svg {
   width: 22px;
   height: 22px;
 }
@@ -1069,7 +1069,7 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
-.bot-operations :deep(.ops-chart-head h2) {
+.bot-operations .ops-chart-head h2 {
   font-size: 16px;
 }
 
