@@ -1,6 +1,6 @@
 import { Folder } from '../common/entities/folder.entity';
 import { File } from '../common/entities/file.entity';
-import { FileService } from './file.service';
+import { FolderService } from './folder.service';
 
 /**
  * 回收站文件夹清扫的级联安全边界。
@@ -12,7 +12,7 @@ import { FileService } from './file.service';
  */
 
 interface Harness {
-  service: FileService;
+  service: FolderService;
   folderRepo: Record<string, jest.Mock>;
   fileRepo: Record<string, jest.Mock>;
   namespace: { remove: jest.Mock };
@@ -21,7 +21,7 @@ interface Harness {
 
 /**
  * 构造只覆盖 sweep 路径的最小依赖：直接调用原型方法，
- * 避免拉起 FileService 的二十余项依赖（其中多项是 Bull 队列与网络客户端）。
+ * 避免装配完整依赖图。
  */
 function makeHarness(fixture: {
   pending: Array<Partial<Folder>>;
@@ -73,19 +73,19 @@ function makeHarness(fixture: {
   const audit = { logAwait: jest.fn(async () => undefined) };
 
   // 只调用原型方法：绕过构造函数，避免装配依赖
-  const service = Object.create(FileService.prototype) as FileService;
+  const service = Object.create(FolderService.prototype) as FolderService;
   Object.assign(service as unknown as Record<string, unknown>, {
-    folderRepository: folderRepo,
-    fileRepository: fileRepo,
-    namespaceService: namespace,
-    auditService: audit,
+    folderRepo,
+    fileRepo,
+    namespace,
+    audit,
     logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
   });
 
   return { service, folderRepo, fileRepo, namespace, audit };
 }
 
-describe('FileService.sweepDeletedFolders 级联安全', () => {
+describe('FolderService.sweepDeletedFolders 级联安全', () => {
   const run = (harness: Harness) =>
     (harness.service as unknown as { sweepDeletedFolders(now: Date): Promise<number> })
       .sweepDeletedFolders(new Date());

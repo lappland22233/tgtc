@@ -86,6 +86,7 @@ function setup(options: {
     {} as never,                        // 15 fileUploadQueue
     {} as never,                        // 16 accessControl
     {} as never,                        // 17 uploadConfig
+    {} as never,                        // 18 folderService
     accountAwareDownload as never,      // 18 accountAwareDownload（可选）
     null,                               // 19 accountAwareUpload（可选）
     fileCopies as never,                // 20 fileCopies（可选）

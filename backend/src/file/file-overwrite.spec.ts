@@ -14,6 +14,7 @@ import { validate } from 'class-validator';
 import { FileService } from './file.service';
 import { FileAccessControlService } from './file-access-control.service';
 import { FileUploadConfigService } from './file-upload-config.service';
+import { FolderService } from '../folder/folder.service';
 import { ChunkUploadService } from './chunk-upload.service';
 import { InitChunkUploadDto } from './chunk-upload.dto';
 import { File } from '../common/entities/file.entity';
@@ -116,6 +117,7 @@ describe('FileService - assertOverwriteTarget', () => {
         FileService,
         // M6 拆分：上传配置 / 类型校验域（用真实实现；其依赖 ConfigService / ConfigCacheService 已在下方提供）
         FileUploadConfigService,
+        { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；
         // 这些套件只覆盖上传与覆盖逻辑，注入空桩即可（调用其方法会显式报错，避免静默通过）。
         { provide: FileAccessControlService, useValue: {} },
@@ -221,6 +223,7 @@ describe('FileService - createProcessingFile 覆盖分支', () => {
         FileService,
         // M6 拆分：上传配置 / 类型校验域（用真实实现；其依赖 ConfigService / ConfigCacheService 已在下方提供）
         FileUploadConfigService,
+        { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；
         // 这些套件只覆盖上传与覆盖逻辑，注入空桩即可（调用其方法会显式报错，避免静默通过）。
         { provide: FileAccessControlService, useValue: {} },
@@ -402,6 +405,7 @@ describe('FileService - applyOverwrite', () => {
         FileService,
         // M6 拆分：上传配置 / 类型校验域（用真实实现；其依赖 ConfigService / ConfigCacheService 已在下方提供）
         FileUploadConfigService,
+        { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；
         // 这些套件只覆盖上传与覆盖逻辑，注入空桩即可（调用其方法会显式报错，避免静默通过）。
         { provide: FileAccessControlService, useValue: {} },
@@ -573,6 +577,7 @@ describe('FileService - access policy branches', () => {
       accessControl,
       // 本 describe 只覆盖访问策略分支，不上传文件，上传配置域注入空桩即可
       {} as any,
+      {} as any, // folderService（目录清扫已下沉 folder 域）
     );
   });
 
@@ -791,6 +796,7 @@ describe('FileService - G2-05 覆盖上传 uploadVersion 原子化（事务+悲�
         FileService,
         // M6 拆分：上传配置 / 类型校验域（用真实实现；其依赖 ConfigService / ConfigCacheService 已在下方提供）
         FileUploadConfigService,
+        { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；
         // 这些套件只覆盖上传与覆盖逻辑，注入空桩即可（调用其方法会显式报错，避免静默通过）。
         { provide: FileAccessControlService, useValue: {} },
@@ -914,6 +920,7 @@ describe('FileService - 缓存预热不写状态（原 G2-06 条件更新已移�
         FileService,
         // M6 拆分：上传配置 / 类型校验域（用真实实现；其依赖 ConfigService / ConfigCacheService 已在下方提供）
         FileUploadConfigService,
+        { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；
         // 这些套件只覆盖上传与覆盖逻辑，注入空桩即可（调用其方法会显式报错，避免静默通过）。
         { provide: FileAccessControlService, useValue: {} },

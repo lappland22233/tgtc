@@ -39,6 +39,7 @@ import {
 import { ShareAudit } from '../common/entities/share-audit.entity';
 
 import { AuditService } from '../common/services/audit.service';
+import { FolderService } from '../folder/folder.service';
 import { DirectoryNamespaceService } from '../common/services/directory-namespace.service';
 import { UploadJobService } from './upload-job.service';
 import { FileCacheService } from './file-cache.service';
@@ -185,6 +186,8 @@ export class FileService implements OnModuleInit {
     private readonly accessControl: FileAccessControlService,
     // M6 拆分：上传配置与类型/大小校验域（见 file-upload-config.service.ts）
     private readonly uploadConfig: FileUploadConfigService,
+    // A-31：目录清扫归属 folder 域（见 folder.service.sweepDeletedFolders）
+    private readonly folderService: FolderService,
     // 阶段 4（P2）可选依赖：账号池回源与副本表。均为 @Optional：
     // 模块未装配或账号池未启用时，回源行为与改造前逐字节一致。
     @Optional() @Inject(AccountAwareDownloadService)
@@ -2451,110 +2454,10 @@ export class FileService implements OnModuleInit {
     // 文件清理完成后回收**文件夹**：此前只有 files 表有清扫任务，
     // 软删目录及其 directory_names 行永远留在库里，7 天后用户还能恢复出一个空壳目录。
     // 顺序：先清文件（上面已完成，子项先于父项消失），再按扫描时间出的深度倒序清目录。
-    deletedCount += await this.sweepDeletedFolders(now);
+    deletedCount += await this.folderService.sweepDeletedFolders(now);
     return deletedCount;
   }
 
-  /**
-   * 物理清理到期的软删文件夹与统一命名空间名称行。
-   *
-   * **只删「空」目录**。`folders.parentId` 是 `ON DELETE CASCADE`、`files.folderId`
-   * 是 `ON DELETE SET NULL`，因此数据库层删一个父目录会连带删掉它下面**所有**子目录
-   * （含未到期、甚至未删除的），并把其中未到期的文件静默移到根目录。
-   * 这意味着清扫必须自己保证「该目录下没有任何其他行」：
-   * - 任何子目录（无论是否到期）存在 → 跳过，交给子目录各自到期后先删；
-   * - 任何文件（无论是否到期）仍挂在该目录 → 跳过，否则会把它变成根目录孤儿。
-   *
-   * 判定与删除在同一事务内完成（行锁 + 事务内复查），避免检查后被并发新建/移入。
-   */
-  private async sweepDeletedFolders(now: Date): Promise<number> {
-    const repo = this.folderRepository;
-    const batchSize = 100;
-    const pageSize = batchSize * 10;
-    // B-21：此前单轮只取 1000 条且无游标续扫，批量删除 >1000 个目录后
-    // 物理清理要等下一次小时级调度，积压时延迟线性放大。
-    // 游标按 id 前进（被跳过的非空目录不会挡住后续页），并设轮次护栏避免无限占用调度。
-    const MAX_ROUNDS = 20;
-    let deleted = 0;
-    let cursor: string | null = null;
-
-    for (let round = 0; round < MAX_ROUNDS; round++) {
-      const query = repo.createQueryBuilder('folder')
-        .where('folder.isDeleted = true')
-        .andWhere('folder.deleteScheduledAt IS NOT NULL')
-        .andWhere('folder.deleteScheduledAt <= :now', { now })
-        .orderBy('folder.id', 'ASC')
-        .take(pageSize);
-      if (cursor) query.andWhere('folder.id > :cursor', { cursor });
-      const pending = await query.getMany();
-      if (pending.length === 0) break;
-      cursor = pending[pending.length - 1].id;
-
-      // 计算深度：沿 parentId 上溯，只用本批数据 + 逐条查询兜底
-      const depthOf = async (folder: Folder): Promise<number> => {
-        let depth = 0;
-        let parentId = folder.parentId;
-        const guard = new Set<string>();
-        while (parentId && depth < 64 && !guard.has(parentId)) {
-          guard.add(parentId);
-          const parent = await repo.findOne({ where: { id: parentId }, select: { id: true, parentId: true } });
-          if (!parent) break;
-          parentId = parent.parentId;
-          depth++;
-        }
-        return depth;
-      };
-
-      const ranked: Array<{ folder: Folder; depth: number }> = [];
-      for (const folder of pending) ranked.push({ folder, depth: await depthOf(folder) });
-      ranked.sort((a, b) => b.depth - a.depth);
-
-      for (const { folder } of ranked) {
-        const folderId = folder.id;
-        try {
-          const removed = await repo.manager.transaction(async (manager) => {
-            const folders = manager.getRepository(Folder);
-            const locked = await folders.findOne({
-              where: { id: folderId },
-              ...databasePessimisticWriteLock(),
-            });
-            if (!locked || !locked.isDeleted || !locked.deleteScheduledAt) return false;
-            if (locked.deleteScheduledAt > now) return false;
-
-            // 子目录：不论是否到期、是否已删除，只要还有就直接跳过。
-            // 数据库的 CASCADE 会连带删除它们，包括尚未到期的。
-            const childFolders = await folders.count({ where: { parentId: folderId } });
-            if (childFolders > 0) return false;
-
-            // 文件：files.folderId 是 SET NULL，删目录会把未到期文件静默移到根目录。
-            const childFiles = await manager.getRepository(File).count({ where: { folderId } });
-            if (childFiles > 0) return false;
-
-            await this.namespaceService.remove(manager, { entityType: 'folder', entityId: folderId });
-            await folders.remove(locked);
-            return true;
-          });
-          if (!removed) continue;
-          deleted++;
-          await this.auditService.logAwait({
-            action: 'folder_delete',
-            userId: folder.ownerId,
-            resourceType: 'folder',
-            resourceId: folderId,
-            metadata: { name: folder.name, source: 'scheduled_sweep', scheduledAt: folder.deleteScheduledAt?.toISOString() },
-          }).catch(() => undefined);
-          this.logger.log(`已永久删除文件夹数据库记录: ${folder.name} (${folderId})`);
-        } catch (error: unknown) {
-          this.logger.warn(
-            `清除文件夹记录失败，保留记录待下次重试: ${folder.name} (${folderId}), 错误: ${(error as Error).message}`,
-          );
-        }
-      }
-
-      if (pending.length < pageSize) break;
-    }
-    return deleted;
-  }
 
   // ---------- 访问策略变更（M6 拆分：实现见 FileAccessControlService） ----------
 

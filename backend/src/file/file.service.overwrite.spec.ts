@@ -139,6 +139,7 @@ function setup(options: { locked?: File; target?: File } = {}) {
     {} as never,               // 15 fileUploadQueue
     {} as never,               // 16 accessControl
     uploadConfig as never,     // 17 uploadConfig
+    {} as never,               // 18 folderService（目录清扫已下沉 folder 域）
     null,                      // 18 accountAwareDownload（可选）
     null,                      // 19 accountAwareUpload（可选）
     copies as never,           // 20 fileCopies（可选）

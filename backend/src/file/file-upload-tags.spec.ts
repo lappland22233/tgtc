@@ -9,6 +9,7 @@ import { getQueueToken } from '@nestjs/bull';
 import { FileService } from './file.service';
 import { FileAccessControlService } from './file-access-control.service';
 import { FileUploadConfigService } from './file-upload-config.service';
+import { FolderService } from '../folder/folder.service';
 import { File } from '../common/entities/file.entity';
 import { Folder } from '../common/entities/folder.entity';
 import { FileAccessLog } from '../common/entities/file-access-log.entity';
@@ -93,6 +94,7 @@ describe('FileService 上传标签事务（M2/N1）', () => {
         FileService,
         // M6 拆分：上传配置 / 类型校验域（用真实实现，保证大小/类型校验行为不变）
         FileUploadConfigService,
+        { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService（本套件不涉及）
         { provide: FileAccessControlService, useValue: {} },
         { provide: getRepositoryToken(File), useValue: fileRepo },
