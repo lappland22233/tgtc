@@ -630,7 +630,7 @@ onBeforeUnmount(() => {
 }
 
 /* ---------- 页头与工具区 ---------- */
-.bot-operations :deep(.ops-hero) {
+.bot-operations .ops-hero {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
@@ -639,11 +639,11 @@ onBeforeUnmount(() => {
   margin-bottom: 0;
 }
 
-.bot-operations :deep(.ops-hero-copy) {
+.bot-operations .ops-hero-copy {
   min-width: 0;
 }
 
-.bot-operations :deep(.ops-hero-tools) {
+.bot-operations .ops-hero-tools {
   display: flex;
   align-items: flex-end;
   gap: 8px;
@@ -651,7 +651,7 @@ onBeforeUnmount(() => {
   width: 100%;
 }
 
-.bot-operations :deep(.ops-range) {
+.bot-operations .ops-range {
   flex: 1 1 160px;
   width: auto;
 }
@@ -943,7 +943,7 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-.bot-operations :deep(.ops-detail-bar) {
+.bot-operations .ops-detail-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -951,7 +951,7 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
-.bot-operations :deep(.ops-detail-bar .ops-btn) {
+.bot-operations .ops-detail-bar .ops-btn {
   display: inline-flex;
   gap: 4px;
 }
@@ -961,25 +961,25 @@ onBeforeUnmount(() => {
   height: 18px;
 }
 
-.bot-operations :deep(.ops-detail-hint) {
+.bot-operations .ops-detail-hint {
   font-size: 12px;
   color: var(--text-secondary);
 }
 
 /* ---------- 概览：KPI ---------- */
-.bot-operations :deep(.ops-dashboard) {
+.bot-operations .ops-dashboard {
   display: grid;
   gap: 16px;
   min-width: 0;
 }
 
-.bot-operations :deep(.ops-kpis) {
+.bot-operations .ops-kpis {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
   gap: 12px;
 }
 
-.bot-operations :deep(.ops-kpi) {
+.bot-operations .ops-kpi {
   display: flex;
   align-items: flex-start;
   gap: 12px;
@@ -990,7 +990,7 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-md);
 }
 
-.bot-operations :deep(.ops-kpi-icon) {
+.bot-operations .ops-kpi-icon {
   display: grid;
   place-items: center;
   flex: none;
@@ -1006,28 +1006,28 @@ onBeforeUnmount(() => {
   height: 22px;
 }
 
-.bot-operations :deep(.ops-kpi--warning .ops-kpi-icon) {
+.bot-operations .ops-kpi--warning .ops-kpi-icon {
   background: var(--color-warning-soft);
   color: var(--color-warning);
 }
 
-.bot-operations :deep(.ops-kpi--success .ops-kpi-icon) {
+.bot-operations .ops-kpi--success .ops-kpi-icon {
   background: var(--color-success-soft);
   color: var(--color-success);
 }
 
-.bot-operations :deep(.ops-kpi-body) {
+.bot-operations .ops-kpi-body {
   display: grid;
   gap: 2px;
   min-width: 0;
 }
 
-.bot-operations :deep(.ops-kpi-label) {
+.bot-operations .ops-kpi-label {
   font-size: 12px;
   color: var(--text-secondary);
 }
 
-.bot-operations :deep(.ops-kpi-value) {
+.bot-operations .ops-kpi-value {
   font-family: var(--font-mono);
   font-size: 20px;
   font-weight: 600;
@@ -1037,20 +1037,20 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
-.bot-operations :deep(.ops-kpi-sub) {
+.bot-operations .ops-kpi-sub {
   font-size: 12px;
   color: var(--text-tertiary);
   overflow-wrap: anywhere;
 }
 
 /* ---------- 概览：图表 ---------- */
-.bot-operations :deep(.ops-charts) {
+.bot-operations .ops-charts {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
 
-.bot-operations :deep(.ops-card) {
+.bot-operations .ops-card {
   display: grid;
   gap: 8px;
   align-content: start;
@@ -1061,7 +1061,7 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-md);
 }
 
-.bot-operations :deep(.ops-chart-head) {
+.bot-operations .ops-chart-head {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
@@ -1073,24 +1073,24 @@ onBeforeUnmount(() => {
   font-size: 16px;
 }
 
-.bot-operations :deep(.ops-chart-hint) {
+.bot-operations .ops-chart-hint {
   font-size: 12px;
   color: var(--text-secondary);
 }
 
-.bot-operations :deep(.ops-chart-canvas),
-.bot-operations :deep(.ops-chart-canvas--trend) {
+.bot-operations .ops-chart-canvas,
+.bot-operations .ops-chart-canvas--trend {
   width: 100%;
   height: 220px;
   min-width: 0;
 }
 
-.bot-operations :deep(.ops-chart-summary) {
+.bot-operations .ops-chart-summary {
   font-size: 12px;
   color: var(--text-secondary);
 }
 
-.bot-operations :deep(.ops-chart-empty) {
+.bot-operations .ops-chart-empty {
   padding: 28px 0;
   text-align: center;
   font-size: 13px;
@@ -1098,11 +1098,11 @@ onBeforeUnmount(() => {
 }
 
 @media (min-width: 769px) {
-  .bot-operations :deep(.ops-hero-tools) {
+  .bot-operations .ops-hero-tools {
     width: auto;
   }
 
-  .bot-operations :deep(.ops-range) {
+  .bot-operations .ops-range {
     flex: none;
     width: 160px;
   }
@@ -1119,23 +1119,23 @@ onBeforeUnmount(() => {
     text-align: right;
   }
 
-  .bot-operations :deep(.ops-charts) {
+  .bot-operations .ops-charts {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .bot-operations :deep(.ops-chart--wide) {
+  .bot-operations .ops-chart--wide {
     grid-column: 1 / -1;
   }
 
-  .bot-operations :deep(.ops-chart-canvas) {
+  .bot-operations .ops-chart-canvas {
     height: 238px;
   }
 
-  .bot-operations :deep(.ops-chart-canvas--trend) {
+  .bot-operations .ops-chart-canvas--trend {
     height: 260px;
   }
 
-  .bot-operations :deep(.ops-kpi-value) {
+  .bot-operations .ops-kpi-value {
     font-size: 24px;
   }
 }
