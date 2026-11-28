@@ -78,6 +78,7 @@ function makeProcessor(
       rollbackOverwriteIfSnapshot: jest.fn().mockResolvedValue(false),
     } as any,
     { cleanupNonTelegramObject: jest.fn().mockResolvedValue(undefined) } as any,
+    { mirrorGDriveCache: jest.fn().mockResolvedValue(undefined) } as any,
     undefined,
     accountUpload,
   );

@@ -3,7 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { AlertLevel } from '../common/entities/alert.entity';
 import { AlertEngineService } from '../alert/alert-engine.service';
 import { GDRIVE_CACHE_BACKLOG_THRESHOLD } from '../common/utils/gdrive-cache-backoff';
-import { FileService } from '../file/file.service';
+import { GDriveCacheMirrorService } from '../file/gdrive-cache-mirror.service';
 import { DownloadResourceCoordinatorService } from '../file/download-resource-coordinator.service';
 import { StorageRouterService } from '../storage/storage-router.service';
 import { TelegramBotConfigService } from './telegram-bot-config.service';
@@ -33,7 +33,7 @@ export class GDriveCacheRetryService {
   constructor(
     private readonly botConfig: TelegramBotConfigService,
     private readonly dispatch: TelegramBotDispatchService,
-    private readonly fileService: FileService,
+    private readonly gdriveMirror: GDriveCacheMirrorService,
     private readonly grantService: TelegramBotGrantService,
     private readonly storageRouter: StorageRouterService,
     @Optional() @Inject(DownloadResourceCoordinatorService)
@@ -64,7 +64,7 @@ export class GDriveCacheRetryService {
   }
 
   private async retryWebFiles(): Promise<void> {
-    const due = await this.fileService.findDueGDriveCacheMirrors(FILES_PER_RUN);
+    const due = await this.gdriveMirror.findDueGDriveCacheMirrors(FILES_PER_RUN);
     for (const { id, size } of due) {
       let lease: Awaited<ReturnType<DownloadResourceCoordinatorService['acquireUpstreamSlot']>> | null = null;
       try {
@@ -76,7 +76,7 @@ export class GDriveCacheRetryService {
             waitTimeoutMs: 30_000,
           })
           : null;
-        await this.fileService.mirrorGDriveCache(id, { knownSize: size });
+        await this.gdriveMirror.mirrorGDriveCache(id, { knownSize: size });
       } catch (error) {
         // 单个文件失败（上行繁忙/回源失败）不得中断整轮，下轮继续
         this.logger.warn(
@@ -92,7 +92,7 @@ export class GDriveCacheRetryService {
     if (!this.alertEngine) return;
     try {
       const [files, grants] = await Promise.all([
-        this.fileService.countDueGDriveCacheMirrors(),
+        this.gdriveMirror.countDueGDriveCacheMirrors(),
         this.grantService.countDueGDriveCacheMirrors(),
       ]);
       const backlog = files + grants;

@@ -93,12 +93,14 @@ function makeProcessor(
   storageRouter: ReturnType<typeof makeStorageRouter> | undefined,
   telegram?: any,
   objectCleanup: { cleanupNonTelegramObject: jest.Mock } = { cleanupNonTelegramObject: jest.fn().mockResolvedValue(undefined) },
+  gdriveMirror: { mirrorGDriveCache: jest.Mock } = { mirrorGDriveCache: jest.fn().mockResolvedValue(undefined) },
 ) {
   return new FileUploadProcessor(
     repo as any,
     telegram ?? ({ uploadFile: jest.fn() } as any),
     fileService as any,
     objectCleanup as any,
+    gdriveMirror as any,
     undefined,
     undefined,
     storageRouter as any,
@@ -294,11 +296,12 @@ describe('FileUploadProcessor 非 TG 存储后端分支', () => {
       releaseLocalFile: jest.fn(),
     };
     const fileService = makeFileService();
-    const processor = makeProcessor(repo, fileService, makeStorageRouter(), telegram);
+    const gdriveMirror = { mirrorGDriveCache: jest.fn().mockResolvedValue(undefined) };
+    const processor = makeProcessor(repo, fileService, makeStorageRouter(), telegram, undefined, gdriveMirror);
 
     await processor.uploadToTelegram(makeJob(0));
 
-    expect(fileService.mirrorGDriveCache).toHaveBeenCalledWith(
+    expect(gdriveMirror.mirrorGDriveCache).toHaveBeenCalledWith(
       fileId,
       expect.objectContaining({ localPath: expect.any(String) }),
     );

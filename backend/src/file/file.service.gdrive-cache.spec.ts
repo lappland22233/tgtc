@@ -1,6 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { Readable } from 'stream';
-import { FileService } from './file.service';
+import { GDriveCacheMirrorService } from './gdrive-cache-mirror.service';
 
 /**
  * Google 双写状态机的并发与失败语义（codex PR #68 回归）。
@@ -16,7 +16,7 @@ function makeService(options: {
   claimThrows?: boolean;
   uploadImpl?: () => Promise<{ backendType: string; accountId: string; objectRef: string; size: number }>;
 } = {}) {
-  const service = Object.create(FileService.prototype) as FileService;
+  const service = Object.create(GDriveCacheMirrorService.prototype) as GDriveCacheMirrorService;
 
   const file = options.file === null
     ? null
@@ -67,7 +67,7 @@ function makeService(options: {
   const deleteRemoteObject = jest.fn(async () => true);
 
   Object.assign(service, {
-    logger: new Logger('FileServiceGDriveCacheSpec'),
+    logger: new Logger('GDriveCacheMirrorSpec'),
     fileRepository: repo,
     storageRouter: {
       isGDriveCacheModeEnabled: jest.fn(async () => true),
