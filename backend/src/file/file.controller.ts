@@ -52,6 +52,7 @@ import { MediaTicketService } from '../common/services/media-ticket.service';
 import { DownloadTaskService } from './download-task.service';
 import { FileCacheService } from './file-cache.service';
 import { UploadJobService } from './upload-job.service';
+import { FileQueryService } from './file-query.service';
 import { CreateDownloadTaskDto } from './dto/create-download-task.dto';
 import { PublicMediaAdmissionService, PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES } from '../common/services/public-media-admission.service';
 import { UploadConcurrencyService } from './upload-concurrency.service';
@@ -99,6 +100,7 @@ export class FileController {
     private readonly publicMediaAdmission: PublicMediaAdmissionService,
     private readonly uploadJobService: UploadJobService,
     private readonly uploadConcurrency: UploadConcurrencyService,
+    private readonly fileQuery: FileQueryService,
   ) {}
 
   @Post('upload')
@@ -290,11 +292,11 @@ export class FileController {
 
     // Non-admin users（含 API Key 请求）can only see their own files
     if (!hasAdminPrivileges(user)) {
-      return this.fileService.findAll(Number(page), Number(limit), user.id, keyword, shouldIncludeDeleted, sortBy, sortOrder, cursor, tagIds, folderId);
+      return this.fileQuery.findAll(Number(page), Number(limit), user.id, keyword, shouldIncludeDeleted, sortBy, sortOrder, cursor, tagIds, folderId);
     }
     // Admin: only show all files when userId filter is explicitly provided;
     // default to own files for the "我的文件" page
-    return this.fileService.findAll(Number(page), Number(limit), userId || user.id, keyword, shouldIncludeDeleted, sortBy, sortOrder, cursor, tagIds, folderId);
+    return this.fileQuery.findAll(Number(page), Number(limit), userId || user.id, keyword, shouldIncludeDeleted, sortBy, sortOrder, cursor, tagIds, folderId);
   }
 
   /**

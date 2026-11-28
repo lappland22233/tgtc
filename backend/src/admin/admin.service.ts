@@ -9,6 +9,7 @@ import { FileAccessLog } from '../common/entities/file-access-log.entity';
 import { AccessLog } from '../common/entities/access-log.entity';
 import { AuditLog } from '../common/entities/audit-log.entity';
 import { FileService } from '../file/file.service';
+import { FileQueryService } from '../file/file-query.service';
 import { AuditService } from '../common/services/audit.service';
 import { FILE_DELETE_GRACE_MS, FILE_DELETE_COOLDOWN_MS } from '../common/constants/durations';
 import { databaseCast, databaseCurrentTimestamp, databaseDateBucket, databaseQuery, getDatabaseType } from '../database/database-types';
@@ -42,6 +43,7 @@ export class AdminService {
     private fileService: FileService,
     private auditService: AuditService,
     private exportService: ExportService,
+    private fileQuery: FileQueryService,
   ) {}
 
   async getStats(): Promise<{
@@ -223,7 +225,7 @@ export class AdminService {
   }
 
   async getAllFiles(page = 1, limit = 20, keyword?: string, userId?: string, sortBy?: string, sortOrder?: string, cursor?: string): Promise<{ files: File[]; total: number; nextCursor?: string | null }> {
-    return this.fileService.findAll(page, limit, userId, keyword, true, sortBy, sortOrder, cursor);
+    return this.fileQuery.findAll(page, limit, userId, keyword, true, sortBy, sortOrder, cursor);
   }
 
   /**

@@ -12,6 +12,7 @@ jest.mock('fs', () => ({
 const fs = require('fs') as typeof import('fs');
 
 import { FileService } from './file.service';
+import { FileQueryService } from './file-query.service';
 import { FileAccessType } from '../common/entities/file.entity';
 import { UserRole } from '../common/entities/user.entity';
 
@@ -91,9 +92,7 @@ describe('G2-11: findAll limit 钳制', () => {
       call += 1;
       return call === 1 ? qb : countQb;
     });
-    const service = createService({
-      fileRepository: { createQueryBuilder, manager: { query: jest.fn().mockResolvedValue([]) } },
-    });
+    const service = new FileQueryService({ createQueryBuilder } as any);
     return { service, taken };
   }
 

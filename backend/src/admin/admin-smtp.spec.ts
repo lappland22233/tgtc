@@ -41,6 +41,7 @@ function buildAdminService() {
     {} as any, // fileService
     auditService as any,
     {} as any, // exportService
+    {} as any, // fileQuery
   );
   return { service, config, configCacheService, auditService, mailerService };
 }

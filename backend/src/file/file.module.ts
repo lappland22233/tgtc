@@ -20,6 +20,7 @@ import { TelegramModule } from '../telegram/telegram.module';
 import { FolderModule } from '../folder/folder.module';
 import { ThumbnailCryptoService } from './thumbnail-crypto.service';
 import { UploadJobService } from './upload-job.service';
+import { FileQueryService } from './file-query.service';
 import { UploadConcurrencyService } from './upload-concurrency.service';
 import { ChunkUploadService } from './chunk-upload.service';
 import { ChunkUploadController } from './chunk-upload.controller';
@@ -86,6 +87,7 @@ import { StorageModule } from '../storage/storage.module';
     FileUploadConfigService,
     ThumbnailCryptoService,
     UploadJobService,
+    FileQueryService,
     UploadConcurrencyService,
     UploadDiskBudgetService,
     ChunkUploadService,
@@ -105,6 +107,7 @@ import { StorageModule } from '../storage/storage.module';
   // FileCacheService 供 Bot 直链匿名下载复用（同一实例，保证会话/缓存目录唯一）
   exports: [
     FileService,
+    FileQueryService,
     UploadDiskBudgetService,
     FileCacheService,
     DownloadResourceCoordinatorService,

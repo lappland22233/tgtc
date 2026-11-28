@@ -16,11 +16,16 @@ describe('A-10：LIKE 转义必须携带 ESCAPE 子句', () => {
     expect(escapeLike('a%b_c\\d')).toBe('a\\%b\\_c\\\\d');
   });
 
-  it('file.service.ts 中所有基于 escapeLike 的 LIKE 子句都声明了 ESCAPE', () => {
+  it('file 域所有基于 escapeLike 的 LIKE 子句都声明了 ESCAPE', () => {
     // SQLite 的 LIKE 没有默认转义符：只转义不声明 ESCAPE '\' 时，
     // 含 % _ \ 的关键词仍按通配匹配，与 PostgreSQL 结果不一致。
-    const source = readFileSync(join(__dirname, 'file.service.ts'), 'utf8');
-    const lines = source.split('\n').filter((l) => l.includes('escapeLike(') && l.includes('LIKE'));
+    // A-04 拆分后列表查询落在 file-query.service.ts，故两个文件都要扫。
+    const files = ['file.service.ts', 'file-query.service.ts'];
+    const lines = files.flatMap((f) =>
+      readFileSync(join(__dirname, f), 'utf8')
+        .split('\n')
+        .filter((l) => l.includes('escapeLike(') && l.includes('LIKE')),
+    );
     expect(lines.length).toBeGreaterThan(0);
     for (const line of lines) {
       expect(line).toContain('ESCAPE');

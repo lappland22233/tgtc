@@ -372,6 +372,7 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
     const { AlertService } = require('../alert/alert.service') as typeof import('../alert/alert.service');
     const { AdminService } = require('../admin/admin.service') as typeof import('../admin/admin.service');
     const { AdminAnalyticsService } = require('../admin/admin-analytics.service') as typeof import('../admin/admin-analytics.service');
+    const { FileQueryService } = require('../file/file-query.service') as typeof import('../file/file-query.service');
     const { TasksService } = require('../tasks/tasks.service') as typeof import('../tasks/tasks.service');
 
     const userRepo = dataSource.getRepository(User);
@@ -403,6 +404,7 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
       dataSource.getRepository(BannedIP), fileRepo, userRepo,
       dataSource.getRepository(FileAccessLog), dataSource.getRepository(AccessLog), dataSource.getRepository(AuditLog),
       {} as any, audit, {} as any,
+      new FileQueryService(fileRepo),
     );
     const adminAnalytics = new AdminAnalyticsService(
       dataSource.getRepository(BannedIP), fileRepo, userRepo,
