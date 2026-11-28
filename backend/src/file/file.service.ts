@@ -3488,13 +3488,9 @@ export class FileService implements OnModuleInit {
     const total = Number(file.size);
     const etag = buildFileVersionETag(file);
     if (ifRange && !matchesIfRange(ifRange, etag)) return null;
-    const parsed = parseByteRange(rangeHeader, total);
     // 非法/越界统一 416（含正确 Content-Range）；语法性错误同样按不可满足处理，
     // 避免把垃圾 Range 悄悄回退为 200 造成客户端按完整长度解析出错。
-    if (!parsed.ok) {
-      throw new RangeNotSatisfiableException(total);
-    }
-    const { start, end } = parsed.range;
+    const { start, end } = this.parseRangeOr416(rangeHeader, total);
 
     const expectedSize = Number(file.size);
     const fetchFn = () => this.openSourceStream(file, expectedSize, {
@@ -4296,12 +4292,7 @@ export class FileService implements OnModuleInit {
     // If-Range 不匹配时返回 null，由控制器按 HTTP 语义发送完整 200；其余有效 Range 必须保持 206。
     if (ifRange && !matchesIfRange(ifRange, etag)) return null;
     // 严格单 Range 解析：支持 closed/open-ended/suffix；非法/越界统一 416
-    const parsed = parseByteRange(rangeHeader, total);
-    if (!parsed.ok) {
-      throw new RangeNotSatisfiableException(total);
-    }
-    const start = parsed.range.start;
-    const actualEnd = parsed.range.end;
+    const { start, end: actualEnd } = this.parseRangeOr416(rangeHeader, total);
     const chunkSize = actualEnd - start + 1;
     // 冷资源（无正式缓存）不支持真实分片：返回 null 交由控制器回退全量预览，
     // 由 getPreviewStream → getOrCacheStream 复用同一缓存构建会话，保证单连接加载；
@@ -4382,12 +4373,7 @@ export class FileService implements OnModuleInit {
     const etag = buildFileVersionETag(file);
     if (ifRange && !matchesIfRange(ifRange, etag)) return null;
     // 严格单 Range 解析：支持 closed/open-ended/suffix；非法/越界统一 416
-    const parsed = parseByteRange(rangeHeader, total);
-    if (!parsed.ok) {
-      throw new RangeNotSatisfiableException(total);
-    }
-    const start = parsed.range.start;
-    const end = parsed.range.end;
+    const { start, end } = this.parseRangeOr416(rangeHeader, total);
 
     const fetchFn = () => this.openSourceStream(file, total, {
       noCache: this.fileCacheService.isNoCacheMode(),
