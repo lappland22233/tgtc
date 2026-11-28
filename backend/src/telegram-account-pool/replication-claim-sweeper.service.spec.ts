@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import { ReplicationClaimSweeperService } from './replication-claim-sweeper.service';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
 
 /**
  * B-13：认领窗口清扫此前零直接测试。
@@ -46,11 +47,13 @@ function makeService(opts: {
     desiredReplicas: jest.fn().mockResolvedValue(opts.desiredReplicas === undefined ? 5 : opts.desiredReplicas),
   };
   const pool = { bumpCounter: jest.fn() };
+  const periodic = new PeriodicTaskRegistry();
   const service = new ReplicationClaimSweeperService(
     attempts as any, copies as any, replicaTargets as any, pool as any,
+    periodic,
   );
   (service as any).logger = { warn: jest.fn(), log: jest.fn() };
-  return { service, attempts, copies, replicaTargets, pool };
+  return { service, attempts, copies, replicaTargets, pool, periodic };
 }
 
 describe('ReplicationClaimSweeperService（B-13）', () => {
@@ -151,17 +154,21 @@ describe('ReplicationClaimSweeperService（B-13）', () => {
     expect(attempts.listDueClaimWindows).toHaveBeenCalledWith(50, now);
   });
 
-  it('onModuleInit 幂等；onApplicationShutdown 清理定时器', () => {
+  it('onModuleInit 幂等注册；onApplicationShutdown 停止周期任务', async () => {
     jest.useFakeTimers();
     try {
-      const { service } = makeService();
+      const { service, periodic, attempts } = makeService();
       service.onModuleInit();
-      const timer = (service as any).timer;
-      expect(timer).toBeTruthy();
+      expect(periodic.snapshot().map((t) => t.name)).toEqual(['replication-claim-sweep']);
       service.onModuleInit();
-      expect((service as any).timer).toBe(timer);
+      expect(periodic.snapshot()).toHaveLength(1);
+
+      // 周期到点确实驱动清扫（而不是只注册了个名字）
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(attempts.listDueClaimWindows).toHaveBeenCalled();
+
       service.onApplicationShutdown();
-      expect((service as any).timer).toBeNull();
+      expect(periodic.snapshot()).toHaveLength(0);
       expect(() => service.onApplicationShutdown()).not.toThrow();
     } finally {
       jest.useRealTimers();

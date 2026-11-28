@@ -9,6 +9,7 @@ import { AlertEngineService } from './alert-engine.service';
 import { QUEUE_NAMES } from '../jobs/bull-queue.module';
 import { freeDiskBytes } from '../file/cache-disk-manager';
 import { pendingUploadDirectory } from '../file/pending-upload';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
 
 /** 磁盘余量告警阈值：低于 2 GiB 即告警（缓存与上传暂存常共用同一卷） */
 const DISK_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024;
@@ -20,6 +21,11 @@ const UPLOAD_QUEUE_FAILED = 50;
 const SCHEDULER_BACKLOG = 10;
 /** 队列查询超时：Redis 挂起时不得拖住进程内观测 */
 const QUEUE_PROBE_TIMEOUT_MS = 5000;
+/** 周期任务超期判据：距上次成功超过 3 个周期（且不少于 5 分钟）即视为停摆 */
+const PERIODIC_STALL_FACTOR = 3;
+const PERIODIC_STALL_MIN_MS = 5 * 60 * 1000;
+/** 连续失败次数阈值 */
+const PERIODIC_FAILURE_STREAK = 3;
 
 type JobCounts = { waiting?: number; active?: number; delayed?: number; failed?: number };
 
@@ -41,6 +47,7 @@ export class OpsObservationService {
     @InjectQueue(QUEUE_NAMES.FILE_UPLOAD) private readonly fileUploadQueue: Queue,
     @InjectQueue(QUEUE_NAMES.FILE_VERIFY) private readonly fileVerifyQueue: Queue,
     @InjectQueue(QUEUE_NAMES.METRICS_AGGREGATION) private readonly metricsQueue: Queue,
+    private readonly periodicTasks: PeriodicTaskRegistry,
   ) {}
 
   @Cron(CronExpression.EVERY_5_MINUTES)
@@ -48,7 +55,39 @@ export class OpsObservationService {
     await Promise.all([
       this.observeDisk().catch((err) => this.logger.warn(`磁盘余量观测失败：${(err as Error).message}`)),
       this.observeQueues().catch((err) => this.logger.warn(`队列观测失败：${(err as Error).message}`)),
+      this.observePeriodicTasks().catch((err) => this.logger.warn(`周期任务观测失败：${(err as Error).message}`)),
     ]);
+  }
+
+  /**
+   * A-09：进程内周期任务的静默停摆。定时器被误清、回调长期挂起或连续抛错，
+   * 从外部看都只是「功能悄悄不生效」，故按 lastSuccessAt 超期与连续失败两条判据告警。
+   */
+  private async observePeriodicTasks(): Promise<void> {
+    const now = Date.now();
+    const stalled = this.periodicTasks.snapshot().filter((task) => {
+      // 注册后尚未跑过第一轮：给两个周期的宽限，避免刚启动就误报
+      const baseline = task.lastSuccessAt ?? task.lastRunAt ?? now;
+      const overdue = now - baseline > Math.max(task.intervalMs * PERIODIC_STALL_FACTOR, PERIODIC_STALL_MIN_MS);
+      return overdue || task.consecutiveFailures >= PERIODIC_FAILURE_STREAK;
+    });
+    if (!stalled.length) return;
+
+    await this.alertEngine.createAlerts([{
+      ruleId: 'OPS_PERIODIC_TASK_STALLED',
+      level: AlertLevel.CRITICAL,
+      title: '进程内周期任务停摆',
+      message: stalled
+        .map((task) => `${task.name} 距上次成功 ${task.lastSuccessAt ? Math.round((now - task.lastSuccessAt) / 1000) : '从未成功'}s`
+          + `（周期 ${Math.round(task.intervalMs / 1000)}s，连续失败 ${task.consecutiveFailures}）`)
+        .join('；')
+        + `。判据：超期 ${PERIODIC_STALL_FACTOR}× 周期或连续失败 ${PERIODIC_FAILURE_STREAK} 次；`
+        + '这些任务维护进程内状态，停摆会导致内存/租约/待结算记录持续堆积',
+      context: {
+        stalled,
+        thresholds: { stallFactor: PERIODIC_STALL_FACTOR, minStallMs: PERIODIC_STALL_MIN_MS, failureStreak: PERIODIC_FAILURE_STREAK },
+      },
+    }]);
   }
 
   private async observeDisk(): Promise<void> {

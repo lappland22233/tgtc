@@ -41,6 +41,7 @@ describe('TelegramMirrorTriggerService Bot 入站扩散', () => {
       feature as never,
       metrics as never,
       source as never,
+      { register: jest.fn(() => jest.fn()) } as never,
     );
     return { service, tasks, config, feature, metrics, source };
   }

@@ -350,6 +350,13 @@ export async function createAlertRules(configCache: ConfigCacheService): Promise
       cooldownMinutes: 15,
       evaluate: async () => null,
     },
+    {
+      id: 'OPS_PERIODIC_TASK_STALLED',
+      name: '进程内周期任务停摆（内存清理/租约/待结算不再推进）',
+      level: AlertLevel.CRITICAL,
+      cooldownMinutes: 15,
+      evaluate: async () => null,
+    },
   ];
 }
 
@@ -389,5 +396,6 @@ export function getAlertRuleMetadata() {
     { id: 'OPS_DISK_LOW', name: '缓存/上传盘余量不足', level: AlertLevel.CRITICAL },
     { id: 'OPS_UPLOAD_QUEUE_BACKLOG', name: '上传/校验队列积压', level: AlertLevel.WARNING },
     { id: 'OPS_SCHEDULER_STALLED', name: '任务调度停摆（Redis 不可用或消费者不前进）', level: AlertLevel.CRITICAL },
+    { id: 'OPS_PERIODIC_TASK_STALLED', name: '进程内周期任务停摆（内存清理/租约/待结算不再推进）', level: AlertLevel.CRITICAL },
   ];
 }

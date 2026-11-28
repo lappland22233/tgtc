@@ -18,6 +18,7 @@ import { DirectoryNamespaceModule } from './common/services/directory-namespace.
 import { StreamResponderModule } from './common/services/stream-responder.module';
 import { AccessLogModule } from './common/access-log.module';
 import { JobsModule } from './jobs/jobs.module';
+import { PeriodicTaskModule } from './jobs/periodic-task.module';
 import { AlertModule } from './alert/alert.module';
 import { TelegramModule } from './telegram/telegram.module';
 import { SecurityModule } from './security/security.module';
@@ -53,6 +54,7 @@ import { StorageModule } from './storage/storage.module';
     DirectoryNamespaceModule,
     StreamResponderModule,
     AccessLogModule,
+    PeriodicTaskModule,
     JobsModule,
     AlertModule,
     SecurityModule,

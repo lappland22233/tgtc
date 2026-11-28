@@ -4,6 +4,7 @@ import { TELEGRAM_ACCOUNT_DEFAULT_MAX_INFLIGHT, TelegramAccountPoolService } fro
 import type { TelegramAccountConfig } from '../telegram-account-pool/telegram-account-pool.types';
 import { ACCOUNT_FEATURE_KEYS, TelegramAccountFeatureService } from './telegram-account-feature.service';
 import { TelegramAccountsService } from './telegram-accounts.service';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
 
 /** 面板账号刷新间隔：管理员在后台增删账号后最多 1 分钟生效（单实例内存态，无需重启） */
 const REFRESH_INTERVAL_MS = 60_000;
@@ -24,24 +25,24 @@ const REFRESH_INTERVAL_MS = 60_000;
 @Injectable()
 export class TelegramAccountPoolBridgeService implements OnModuleInit, OnApplicationShutdown {
   private readonly logger = new Logger(TelegramAccountPoolBridgeService.name);
-  private timer: NodeJS.Timeout | null = null;
+  private stopPeriodic: (() => void) | null = null;
 
   constructor(
     private readonly pool: TelegramAccountPoolService,
     private readonly accounts: TelegramAccountsService,
     private readonly feature: TelegramAccountFeatureService,
+    private readonly periodic: PeriodicTaskRegistry,
   ) {}
 
   async onModuleInit(): Promise<void> {
     this.pool.registerAccountSource(() => this.loadPanelAccounts());
     await this.sync();
-    this.timer = setInterval(() => void this.sync(), REFRESH_INTERVAL_MS);
-    this.timer.unref?.();
+    this.stopPeriodic = this.periodic.register('account-pool-bridge-sync', REFRESH_INTERVAL_MS, () => this.sync());
   }
 
   onApplicationShutdown(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    this.stopPeriodic?.();
+    this.stopPeriodic = null;
   }
 
   /** 配置热更新事件：开关一改立即同步，不必等下一个周期 */
