@@ -11,6 +11,7 @@ import { validate } from 'class-validator';
 jest.mock('../file/file.service', () => ({ FileService: class FileService {} }));
 
 import { AdminService } from './admin.service';
+import { AdminAnalyticsService } from './admin-analytics.service';
 import { SmtpTestDto, SmtpConfigDto } from './admin.dto';
 
 /** AdminService 依赖较多，此处仅关心 SMTP 相关逻辑，其余依赖用空 mock 占位 */
@@ -67,7 +68,11 @@ describe('AdminService query condition branches', () => {
     access.createQueryBuilder = jest.fn(() => chain(raw));
     (service as any).accessLogRepository.createQueryBuilder = jest.fn(() => chain(raw));
     (service as any).auditLogRepo.createQueryBuilder = jest.fn(() => chain(raw));
-    return { service, access };
+    const analytics = new AdminAnalyticsService(
+      (service as any).bannedIPRepository, (service as any).fileRepository, (service as any).userRepository,
+      (service as any).accessLogRepository, access, (service as any).auditLogRepo,
+    );
+    return { service, access, analytics };
   };
 
   it('covers access log optional filters and pagination clamps', async () => {
@@ -84,18 +89,18 @@ describe('AdminService query condition branches', () => {
 
   it('covers top file whitelist, filters and both sorting modes', async () => {
     let built = build([{fileId:'f',fileName:'n',mimeType:'x',fileSize:'2',accessCount:'3',totalBandwidth:'4'}]);
-    await expect(built.service.getTopFiles({sortBy:'invalid'} as any)).rejects.toThrow();
-    await built.service.getTopFiles({sortBy:'bandwidth',startDate:'2026-01-01',endDate:'2026-02-01',action:'download',limit:1} as any);
-    built = build([]); await built.service.getTopFiles({} as any);
+    await expect(built.analytics.getTopFiles({sortBy:'invalid'} as any)).rejects.toThrow();
+    await built.analytics.getTopFiles({sortBy:'bandwidth',startDate:'2026-01-01',endDate:'2026-02-01',action:'download',limit:1} as any);
+    built = build([]); await built.analytics.getTopFiles({} as any);
   });
 
   it('covers excluded paths, status filters and zero/error rates', async () => {
     let built = build([{path:'/x',requestCount:'2',totalBandwidth:'3',avgDuration:'4'}]);
-    await built.service.getTopPaths({excludePaths:'admin, %_'} as any);
+    await built.analytics.getTopPaths({excludePaths:'admin, %_'} as any);
     built = build([{path:'/x',count2xx:'1',count3xx:'0',count4xx:'1',count5xx:'1',totalCount:'2'}]);
-    const rows = await built.service.getStatusByPath({statusCode:0,minCount:0,limit:0} as any); expect(rows[0].errorRate).toBe(100);
+    const rows = await built.analytics.getStatusByPath({statusCode:0,minCount:0,limit:0} as any); expect(rows[0].errorRate).toBe(100);
     built = build([{path:'/x',count2xx:'0',count3xx:'0',count4xx:null,count5xx:null,totalCount:'0'}]);
-    expect((await built.service.getStatusByPath({} as any))[0].errorRate).toBe(0);
+    expect((await built.analytics.getStatusByPath({} as any))[0].errorRate).toBe(0);
   });
 
   it('covers latency sampled and unsampled query branches', async () => {
@@ -103,8 +108,8 @@ describe('AdminService query condition branches', () => {
     const access=(built.service as any).accessLogRepo; access.createQueryBuilder = jest.fn()
       .mockReturnValueOnce(Object.assign(chain(),{getCount:jest.fn().mockResolvedValue(1000001)}))
       .mockReturnValueOnce(Object.assign(chain(),{getRawOne:jest.fn().mockResolvedValue({avgDuration:'1'})}));
-    await expect(built.service.getLatencyStats({startDate:'2026-01-01',endDate:'2026-02-01'} as any)).resolves.toMatchObject({sampled:true,totalRequests:1000001});
-    built=build([]); await expect(built.service.getLatencyStats({} as any)).resolves.toMatchObject({avgDuration:0,totalRequests:0});
+    await expect(built.analytics.getLatencyStats({startDate:'2026-01-01',endDate:'2026-02-01'} as any)).resolves.toMatchObject({sampled:true,totalRequests:1000001});
+    built=build([]); await expect(built.analytics.getLatencyStats({} as any)).resolves.toMatchObject({avgDuration:0,totalRequests:0});
   });
 
   it('covers audit optional filters and username fallback', async () => {

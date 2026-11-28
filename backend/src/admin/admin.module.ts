@@ -2,6 +2,7 @@ import { Module, forwardRef } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AdminController } from './admin.controller';
 import { AdminService } from './admin.service';
+import { AdminAnalyticsService } from './admin-analytics.service';
 import { SystemConfig } from '../common/entities/system-config.entity';
 import { BannedIP } from '../common/entities/banned-ip.entity';
 import { File } from '../common/entities/file.entity';
@@ -30,7 +31,7 @@ import { StorageModule } from '../storage/storage.module';
     forwardRef(() => AlertModule),
   ],
   controllers: [AdminController],
-  providers: [AdminService, ExportService, FileVerifyService],
-  exports: [AdminService, FileVerifyService],
+  providers: [AdminService, AdminAnalyticsService, ExportService, FileVerifyService],
+  exports: [AdminService, AdminAnalyticsService, FileVerifyService],
 })
 export class AdminModule {}

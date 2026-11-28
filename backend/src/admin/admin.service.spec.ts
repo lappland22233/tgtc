@@ -4,6 +4,7 @@ import 'reflect-metadata';
 jest.mock('../file/file.service', () => ({ FileService: class FileService {} }));
 
 import { AdminService } from './admin.service';
+import { AdminAnalyticsService } from './admin-analytics.service';
 
 function buildAdminService() {
   const fileRepository = {
@@ -53,9 +54,8 @@ describe('AdminService.getTopFiles 带宽排序契约', () => {
     };
     accessLogRepository.createQueryBuilder.mockReturnValue(qb);
     const repoMock = () => ({}) as any;
-    const service = new AdminService(
-      repoMock(), repoMock(), repoMock(), repoMock(), accessLogRepository as any,
-      repoMock(), repoMock(), {} as any, {} as any, {} as any, {} as any, {} as any,
+    const service = new AdminAnalyticsService(
+      repoMock(), repoMock(), repoMock(), accessLogRepository as any, repoMock(), repoMock(),
     );
 
     await expect(service.getTopFiles({ sortBy: 'bandwidth', limit: 7 } as any)).resolves.toEqual([]);
@@ -282,11 +282,8 @@ describe('AdminService.getLatencyStats endDate 口径 (G7-05)', () => {
 
     const repoMock = () => ({}) as any;
     const fileRepository = { createQueryBuilder: jest.fn(), find: jest.fn(), findOne: jest.fn(), update: jest.fn() };
-    const auditService = { log: jest.fn(), logAwait: jest.fn() };
-    const svc = new AdminService(
-      repoMock(), repoMock(), fileRepository as any, repoMock(), repoMock(),
-      accessLogRepo as any, repoMock(), repoMock(), {} as any, {} as any,
-      auditService as any, {} as any,
+    const svc = new AdminAnalyticsService(
+      repoMock(), fileRepository as any, repoMock(), repoMock(), accessLogRepo as any, repoMock(),
     );
 
     const result = await svc.getLatencyStats({

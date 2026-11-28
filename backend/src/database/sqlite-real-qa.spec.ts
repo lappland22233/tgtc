@@ -372,6 +372,7 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
     const { ShareService } = require('../share/share.service') as typeof import('../share/share.service');
     const { AlertService } = require('../alert/alert.service') as typeof import('../alert/alert.service');
     const { AdminService } = require('../admin/admin.service') as typeof import('../admin/admin.service');
+    const { AdminAnalyticsService } = require('../admin/admin-analytics.service') as typeof import('../admin/admin-analytics.service');
     const { TasksService } = require('../tasks/tasks.service') as typeof import('../tasks/tasks.service');
 
     const userRepo = dataSource.getRepository(User);
@@ -404,6 +405,10 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
       dataSource.getRepository(FileAccessLog), dataSource.getRepository(AccessLog), dataSource.getRepository(AuditLog),
       {} as any, {} as any, audit, {} as any, {} as any, {} as any,
     );
+    const adminAnalytics = new AdminAnalyticsService(
+      dataSource.getRepository(BannedIP), fileRepo, userRepo,
+      dataSource.getRepository(FileAccessLog), dataSource.getRepository(AccessLog), dataSource.getRepository(AuditLog),
+    );
     await admin.banIP(owner, '198.51.100.7', 'QA', true);
     await expect(admin.banIP(owner, '198.51.100.7', 'QA duplicate', true)).rejects.toThrow('该IP已被封禁');
     expect(await dataSource.getRepository(BannedIP).countBy({ ip: '198.51.100.7' })).toBe(1);
@@ -416,14 +421,14 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
       ip: index % 2 ? '198.51.100.8' : '198.51.100.9', method: 'GET', path: '/qa', statusCode: 200,
       responseSize: 100 + index, duration, userAgent: 'qa', referer: null, userId: owner.id,
     })));
-    const latency = await admin.getLatencyStats({ timeRange: '24h' });
+    const latency = await adminAnalytics.getLatencyStats({ timeRange: '24h' });
     expect(latency).toMatchObject({ avgDuration: 25, p50Duration: 25, totalRequests: 4 });
     expect(latency.p95Duration).toBeCloseTo(38.5);
-    expect(Array.isArray((await admin.getBandwidthAnalysis({ timeRange: '24h' })).trend)).toBe(true);
-    expect((await admin.getFileTypeStats({})).categories).toEqual(expect.arrayContaining([
+    expect(Array.isArray((await adminAnalytics.getBandwidthAnalysis({ timeRange: '24h' })).trend)).toBe(true);
+    expect((await adminAnalytics.getFileTypeStats({})).categories).toEqual(expect.arrayContaining([
       expect.objectContaining({ name: '其他', fileCount: expect.any(Number) }),
     ]));
-    expect((await admin.getUserActivityStats({ timeRange: '24h' })).topActiveUsers[0]).toMatchObject({ userId: owner.id });
+    expect((await adminAnalytics.getUserActivityStats({ timeRange: '24h' })).topActiveUsers[0]).toMatchObject({ userId: owner.id });
     expect((await admin.getComparison('24h')).current.requests).toBeGreaterThanOrEqual(4);
 
     const expired = dataSource.getRepository(RateLimit).create({

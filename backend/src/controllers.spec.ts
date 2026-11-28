@@ -15,7 +15,7 @@ const user: any = { id: 'u' };
 describe('thin controllers', () => {
   it('covers admin delegation, parsing, defaults and validation', async () => {
     const service = serviceProxy();
-    const c = new AdminController(service, service);
+    const c = new AdminController(service, service, service);
     for (const method of ['getStats','getConfig','getBannedIPs','getSMTPConfig','getUploadConfig','getCacheConfig','getAuthConfig','getBanStats','getSecurityConfig'] as const) await c[method]();
     await c.getMyFileStats(user); await c.updateConfig(user, { key: 'k', value: 'v' } as any);
     await c.updateConfigs(user, { configs: [] });
@@ -41,7 +41,7 @@ describe('thin controllers', () => {
   it('returns 404 for unknown file verify task', async () => {
     const service = serviceProxy();
     service.getTask.mockResolvedValue(null);
-    const c = new AdminController(service, service);
+    const c = new AdminController(service, service, service);
     await expect(c.getFileVerifyTask('missing')).rejects.toBeInstanceOf(NotFoundException);
     expect(service.getTask).toHaveBeenCalledWith('missing');
   });
@@ -49,7 +49,7 @@ describe('thin controllers', () => {
   it('streams admin exports and validates export parameters', async () => {
     const service = serviceProxy();
     service.exportData.mockResolvedValue({ contentType: 'text/csv', filename: 'x.csv', data: 'a,b' });
-    const c = new AdminController(service, service);
+    const c = new AdminController(service, service, service);
     const res: any = { setHeader: jest.fn(), send: jest.fn(), set: jest.fn() };
     for (const args of [['xml','',''],['','1y',''],['','','users']]) await expect(c.exportData(user, args[0],args[1],args[2],res)).rejects.toBeInstanceOf(BadRequestException);
     await c.exportData(user,'','','',res);

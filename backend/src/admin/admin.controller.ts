@@ -1,6 +1,7 @@
 import { Controller, Get, Post, Put, Delete, Body, Param, Query, UseGuards, Res, BadRequestException, HttpCode, NotFoundException } from '@nestjs/common';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { AdminService } from './admin.service';
+import { AdminAnalyticsService } from './admin-analytics.service';
 import { FileVerifyService } from './file-verify.service';
 import { Roles } from '../common/decorators/roles.decorator';
 import { RolesGuard } from '../common/guards/roles.guard';
@@ -17,6 +18,7 @@ import { DownloadConfigDto } from './dto/download-config.dto';
 export class AdminController {
   constructor(
     private adminService: AdminService,
+    private analytics: AdminAnalyticsService,
     private fileVerifyService: FileVerifyService,
   ) {}
 
@@ -282,13 +284,13 @@ export class AdminController {
   @Get('source-analysis/referer')
   @Roles(UserRole.SUPER_ADMIN)
   async getRefererAnalysis(@Query() query: RefererAnalysisQueryDto) {
-    return this.adminService.getRefererAnalysis(query);
+    return this.analytics.getRefererAnalysis(query);
   }
 
   @Get('source-analysis/user-agent')
   @Roles(UserRole.SUPER_ADMIN)
   async getUserAgentAnalysis(@Query() query: UserAgentAnalysisQueryDto) {
-    return this.adminService.getUserAgentAnalysis(query);
+    return this.analytics.getUserAgentAnalysis(query);
   }
 
   // ==================== Phase 3: 活动与消耗分析 ====================
@@ -296,19 +298,19 @@ export class AdminController {
   @Get('user-activity/stats')
   @Roles(UserRole.SUPER_ADMIN)
   async getUserActivityStats(@Query() query: DateRangeQueryDto) {
-    return this.adminService.getUserActivityStats(query);
+    return this.analytics.getUserActivityStats(query);
   }
 
   @Get('bandwidth/top-files')
   @Roles(UserRole.SUPER_ADMIN)
   async getBandwidthAnalysis(@Query() query: BandwidthQueryDto) {
-    return this.adminService.getBandwidthAnalysis(query);
+    return this.analytics.getBandwidthAnalysis(query);
   }
 
   @Get('file-type-stats')
   @Roles(UserRole.SUPER_ADMIN)
   async getFileTypeStats(@Query() query: FileTypeQueryDto) {
-    return this.adminService.getFileTypeStats(query);
+    return this.analytics.getFileTypeStats(query);
   }
 
   // ==================== Phase 7: 数据导出 ====================
@@ -357,43 +359,43 @@ export class AdminController {
   @Get('access-logs/top-files')
   @Roles(UserRole.SUPER_ADMIN)
   async getTopFiles(@Query() query: TopFilesQueryDto) {
-    return this.adminService.getTopFiles(query);
+    return this.analytics.getTopFiles(query);
   }
 
   @Get('access-logs/top-paths')
   @Roles(UserRole.SUPER_ADMIN)
   async getTopPaths(@Query() query: TopPathsQueryDto) {
-    return this.adminService.getTopPaths(query);
+    return this.analytics.getTopPaths(query);
   }
 
   @Get('access-logs/latency')
   @Roles(UserRole.SUPER_ADMIN)
   async getLatencyStats(@Query() query: DateRangeQueryDto) {
-    return this.adminService.getLatencyStats(query);
+    return this.analytics.getLatencyStats(query);
   }
 
   @Get('access-logs/status-by-path')
   @Roles(UserRole.SUPER_ADMIN)
   async getStatusByPath(@Query() query: StatusByPathQueryDto) {
-    return this.adminService.getStatusByPath(query);
+    return this.analytics.getStatusByPath(query);
   }
 
   @Get('access-logs/download-stats')
   @Roles(UserRole.SUPER_ADMIN)
   async getDownloadStats(@Query() query: DateRangeQueryDto) {
-    return this.adminService.getDownloadStats(query);
+    return this.analytics.getDownloadStats(query);
   }
 
   @Get('access-logs/abnormal-ips')
   @Roles(UserRole.SUPER_ADMIN)
   async getAbnormalIps(@Query() query: AbnormalIpsQueryDto) {
-    return this.adminService.getAbnormalIps(query);
+    return this.analytics.getAbnormalIps(query);
   }
 
   @Get('ban-stats')
   @Roles(UserRole.SUPER_ADMIN)
   async getBanStats() {
-    return this.adminService.getBanStats();
+    return this.analytics.getBanStats();
   }
 
   @Get('access-logs/stats')
