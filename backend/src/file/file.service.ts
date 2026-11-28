@@ -1220,22 +1220,11 @@ export class FileService implements OnModuleInit {
 
   // ---------- 上传配置与类型/大小校验（M6 拆分：实现见 FileUploadConfigService） ----------
 
-  async getMaxFileSize(): Promise<number> {
-    return this.uploadConfig.getMaxFileSize();
-  }
-
   async getFileTypeConfig(): Promise<{
     fileTypeMode: 'blacklist' | 'whitelist';
     fileTypeFilter: string[];
   }> {
     return this.uploadConfig.getFileTypeConfig();
-  }
-
-  /**
-   * 从文件路径读取前 maxBytes 字节（供分片上传合并后使用）
-   */
-  getFileSampleFromPath(filePath: string, maxBytes?: number): Buffer {
-    return this.uploadConfig.getFileSampleFromPath(filePath, maxBytes);
   }
 
   /**
@@ -1825,55 +1814,11 @@ export class FileService implements OnModuleInit {
     return (await this.fileCacheService.getCachedPath(fileId)) !== null;
   }
 
-  async updateAccessType(id: string, accessType: FileAccessType, user: User): Promise<void> {
-    return this.accessControl.updateAccessType(id, accessType, user);
-  }
-
   async updateAccessCount(id: string, maxAccessCount: number, user: User): Promise<void> {
-    // 次数上限来自本服务的配置热更新（FILE_ACCESS_COUNT_MAX），显式传入以保持单一来源
+    // A-30 复核后刻意保留：这不是纯转发——它把本服务热更新的 FILE_ACCESS_COUNT_MAX
+    // 绑定进调用，accessControl 自身不读配置（见其 updateAccessCount 注释）。
+    // 移到控制器会复制热更新来源，违反单一来源约定。
     return this.accessControl.updateAccessCount(id, maxAccessCount, user, this.accessCountMax);
-  }
-
-  async setPassword(id: string, password: string, user: User): Promise<void> {
-    return this.accessControl.setPassword(id, password, user);
-  }
-
-  async updateExpires(id: string, expiresIn: number | null, user: User): Promise<void> {
-    return this.accessControl.updateExpires(id, expiresIn, user);
-  }
-
-  // ---------- 访问校验与防爆破（M6 拆分：实现见 FileAccessControlService） ----------
-
-  async verifyPassword(id: string, password: string): Promise<boolean> {
-    return this.accessControl.verifyPassword(id, password);
-  }
-
-  /**
-   * 检查文件访问约束并递增计数器，返回是否允许访问
-   */
-  async checkAndIncrementAccess(id: string): Promise<{ allowed: boolean; reason?: string }> {
-    return this.accessControl.checkAndIncrementAccess(id);
-  }
-
-  async hasPassword(id: string): Promise<boolean> {
-    return this.accessControl.hasPassword(id);
-  }
-
-  async isPrivateFile(id: string): Promise<boolean> {
-    return this.accessControl.isPrivateFile(id);
-  }
-
-  async isIPBanned(ip: string): Promise<{ banned: boolean; message?: string }> {
-    return this.accessControl.isIPBanned(ip);
-  }
-
-  /**
-   * 记录失败的密码尝试
-   * 每5次错误 → 封禁1小时
-   * 1小时内被封禁5次 → 升级为封禁6小时
-   */
-  async recordFailedPasswordAttempt(ip: string): Promise<void> {
-    return this.accessControl.recordFailedPasswordAttempt(ip);
   }
 
   /**

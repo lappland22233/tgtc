@@ -42,7 +42,7 @@ describe('ChunkUploadService session quota', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     uploadDiskBudget.isStrictMode.mockReturnValue(false);
-    service = new ChunkUploadService(fileService as any, fileUploadQueue as any, configService as any, uploadDiskBudget as any);
+    service = new ChunkUploadService(fileService as any, fileUploadQueue as any, configService as any, fileService as any, uploadDiskBudget as any);
   });
 
   afterEach(async () => {
@@ -692,7 +692,7 @@ describe('ChunkUploadService 空闲会话回收', () => {
     // 隔离到临时工作目录，避免每个用例在仓库 tmp/uploads 留下 UUID 空目录。
     tempRoot = await fsp.mkdtemp(path.join(tmpdir(), 'chunk-reclaim-'));
     jest.spyOn(process, 'cwd').mockReturnValue(tempRoot);
-    service = new ChunkUploadService(fileService as any, fileUploadQueue as any, configService as any, uploadDiskBudget as any);
+    service = new ChunkUploadService(fileService as any, fileUploadQueue as any, configService as any, fileService as any, uploadDiskBudget as any);
   });
 
   afterEach(async () => {
@@ -892,6 +892,8 @@ describe('ChunkUploadService 空闲会话回收', () => {
       fileService as any,
       fileUploadQueue as any,
       configService as any,
+      // 该 mock 同时提供 getMaxFileSize / getFileSampleFromPath，充当上传配置域
+      fileService as any,
       budget,
     );
 

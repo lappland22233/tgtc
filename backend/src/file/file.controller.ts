@@ -55,6 +55,8 @@ import { UploadJobService } from './upload-job.service';
 import { FileQueryService } from './file-query.service';
 import { FileTagService } from './file-tag.service';
 import { FileRecycleService } from './file-recycle.service';
+import { FileAccessControlService } from './file-access-control.service';
+import { FileUploadConfigService } from './file-upload-config.service';
 import { CreateDownloadTaskDto } from './dto/create-download-task.dto';
 import { PublicMediaAdmissionService, PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES } from '../common/services/public-media-admission.service';
 import { UploadConcurrencyService } from './upload-concurrency.service';
@@ -105,6 +107,8 @@ export class FileController {
     private readonly fileQuery: FileQueryService,
     private readonly fileTags: FileTagService,
     private readonly recycle: FileRecycleService,
+    private readonly accessControl: FileAccessControlService,
+    private readonly uploadConfig: FileUploadConfigService,
   ) {}
 
   @Post('upload')
@@ -241,7 +245,7 @@ export class FileController {
   @Get('upload-config')
   @UseGuards(JwtOrApiKeyAuthGuard)
   async getUploadConfig() {
-    const maxFileSize = await this.fileService.getMaxFileSize();
+    const maxFileSize = await this.uploadConfig.getMaxFileSize();
     const typeConfig = await this.fileService.getFileTypeConfig();
     return {
       maxFileSize,
@@ -781,7 +785,7 @@ export class FileController {
     @Body() data: UpdateAccessTypeDto,
     @CurrentUser() user: User,
   ) {
-    await this.fileService.updateAccessType(id, data.accessType as FileAccessType, user);
+    await this.accessControl.updateAccessType(id, data.accessType as FileAccessType, user);
     return { message: '访问权限已更新' };
   }
 
@@ -803,7 +807,7 @@ export class FileController {
     @Body() data: SetPasswordDto,
     @CurrentUser() user: User,
   ) {
-    await this.fileService.setPassword(id, data.password, user);
+    await this.accessControl.setPassword(id, data.password, user);
     return { message: '密码已设置' };
   }
 
@@ -814,7 +818,7 @@ export class FileController {
     @Body() data: UpdateExpiresDto,
     @CurrentUser() user: User,
   ) {
-    await this.fileService.updateExpires(id, data.expiresIn, user);
+    await this.accessControl.updateExpires(id, data.expiresIn, user);
     return { message: '有效期已更新' };
   }
 

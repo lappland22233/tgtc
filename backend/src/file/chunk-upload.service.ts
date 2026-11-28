@@ -19,6 +19,7 @@ import {
 } from '../common/constants/durations';
 import { QUEUE_NAMES } from '../jobs/bull-queue.module';
 import { FileService } from './file.service';
+import { FileUploadConfigService } from './file-upload-config.service';
 import { UploadDiskBudgetService } from './upload-disk-budget.service';
 import { User } from '../common/entities/user.entity';
 
@@ -187,6 +188,8 @@ export class ChunkUploadService implements OnModuleInit {
     @InjectQueue(QUEUE_NAMES.FILE_UPLOAD)
     private fileUploadQueue: Queue,
     private readonly configService: ConfigService,
+    // A-30：上传规则直接依赖配置域，不再绕 FileService 转发
+    private readonly uploadConfig: FileUploadConfigService,
     private readonly uploadDiskBudget?: UploadDiskBudgetService,
   ) {
     this.baseDir = path.resolve(process.cwd(), 'tmp', 'uploads');
@@ -296,7 +299,7 @@ export class ChunkUploadService implements OnModuleInit {
     overwriteFileId?: string | null,
   ): Promise<{ uploadId: string }> {
     // 文件大小上限校验：结合动态 MAX_FILE_SIZE，防止绕过限制写满磁盘（DoS）
-    const maxFileSize = await this.fileService.getMaxFileSize();
+    const maxFileSize = await this.uploadConfig.getMaxFileSize();
     if (!Number.isFinite(fileSize) || fileSize <= 0) {
       throw new BadRequestException('非法的 fileSize');
     }
@@ -826,7 +829,7 @@ export class ChunkUploadService implements OnModuleInit {
     }
 
     // magic bytes 类型检查
-    const fileSample = this.fileService.getFileSampleFromPath(mergedPath);
+    const fileSample = this.uploadConfig.getFileSampleFromPath(mergedPath);
     const typeCheck = await this.fileService.isFileTypeAllowed(
       session.fileName,
       fileSample,
