@@ -2,6 +2,7 @@ import { Controller, Get, Post, Put, Delete, Body, Param, Query, UseGuards, Res,
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { AdminService } from './admin.service';
 import { AdminAnalyticsService } from './admin-analytics.service';
+import { AdminConfigService } from './admin-config.service';
 import { FileVerifyService } from './file-verify.service';
 import { Roles } from '../common/decorators/roles.decorator';
 import { RolesGuard } from '../common/guards/roles.guard';
@@ -19,6 +20,7 @@ export class AdminController {
   constructor(
     private adminService: AdminService,
     private analytics: AdminAnalyticsService,
+    private config: AdminConfigService,
     private fileVerifyService: FileVerifyService,
   ) {}
 
@@ -35,7 +37,7 @@ export class AdminController {
   // System Config
   @Get('config')
   async getConfig() {
-    return this.adminService.getConfig();
+    return this.config.getConfig();
   }
 
   @Put('config')
@@ -44,7 +46,7 @@ export class AdminController {
     @CurrentUser() user: User,
     @Body() dto: ConfigDto,
   ) {
-    await this.adminService.updateConfig(user, dto.key, dto.value, dto.description);
+    await this.config.updateConfig(user, dto.key, dto.value, dto.description);
     return { message: '配置已更新' };
   }
 
@@ -54,7 +56,7 @@ export class AdminController {
     @CurrentUser() user: User,
     @Body() dto: BatchConfigDto,
   ) {
-    await this.adminService.updateConfigs(user, dto.configs);
+    await this.config.updateConfigs(user, dto.configs);
     return { message: '配置已批量更新' };
   }
 
@@ -182,7 +184,7 @@ export class AdminController {
   // SMTP Config
   @Get('smtp')
   async getSMTPConfig() {
-    return this.adminService.getSMTPConfig();
+    return this.config.getSMTPConfig();
   }
 
   @Put('smtp')
@@ -191,7 +193,7 @@ export class AdminController {
     @CurrentUser() user: User,
     @Body() dto: SmtpConfigDto,
   ) {
-    await this.adminService.updateSMTPConfig(user, dto);
+    await this.config.updateSMTPConfig(user, dto);
     return { message: 'SMTP配置已更新' };
   }
 
@@ -202,14 +204,14 @@ export class AdminController {
     @CurrentUser() user: User,
     @Body() dto: SmtpTestDto,
   ) {
-    await this.adminService.sendTestSMTPMail(user, dto.recipient);
+    await this.config.sendTestSMTPMail(user, dto.recipient);
     return { message: '测试邮件发送成功，请检查收件箱' };
   }
 
   // Upload Config
   @Get('upload-config')
   async getUploadConfig() {
-    return this.adminService.getUploadConfig();
+    return this.config.getUploadConfig();
   }
 
   @Put('upload-config')
@@ -218,7 +220,7 @@ export class AdminController {
     @CurrentUser() user: User,
     @Body() dto: UploadConfigDto,
   ) {
-    await this.adminService.updateUploadConfig(user, dto);
+    await this.config.updateUploadConfig(user, dto);
     return { message: '上传配置已更新' };
   }
 
@@ -226,7 +228,7 @@ export class AdminController {
   @Get('cache-config')
   @Roles(UserRole.SUPER_ADMIN)
   async getCacheConfig() {
-    return this.adminService.getCacheConfig();
+    return this.config.getCacheConfig();
   }
 
   @Put('cache-config')
@@ -235,7 +237,7 @@ export class AdminController {
     @CurrentUser() user: User,
     @Body() dto: CacheConfigDto,
   ) {
-    await this.adminService.updateCacheConfig(user, dto);
+    await this.config.updateCacheConfig(user, dto);
     return { message: '缓存配置已更新' };
   }
 
@@ -243,7 +245,7 @@ export class AdminController {
   @Get('download-config')
   @Roles(UserRole.SUPER_ADMIN)
   async getDownloadConfig() {
-    return this.adminService.getDownloadConfig();
+    return this.config.getDownloadConfig();
   }
 
   @Put('download-config')
@@ -252,7 +254,7 @@ export class AdminController {
     @CurrentUser() user: User,
     @Body() dto: DownloadConfigDto,
   ) {
-    await this.adminService.updateDownloadConfig(user, dto);
+    await this.config.updateDownloadConfig(user, dto);
     return { message: '下载调度配置已更新' };
   }
 
@@ -260,13 +262,13 @@ export class AdminController {
   @Get('download-runtime')
   @Roles(UserRole.SUPER_ADMIN)
   async getDownloadRuntime() {
-    return this.adminService.getDownloadRuntimeStatus();
+    return this.config.getDownloadRuntimeStatus();
   }
 
   // Auth Config
   @Get('auth-config')
   async getAuthConfig() {
-    return this.adminService.getAuthConfig();
+    return this.config.getAuthConfig();
   }
 
   @Put('auth-config')
@@ -275,7 +277,7 @@ export class AdminController {
     @CurrentUser() user: User,
     @Body() dto: AuthConfigDto,
   ) {
-    await this.adminService.updateAuthConfig(user, dto);
+    await this.config.updateAuthConfig(user, dto);
     return { message: '认证配置已更新' };
   }
 
@@ -451,7 +453,7 @@ export class AdminController {
   @Get('security-config')
   @Roles(UserRole.SUPER_ADMIN)
   async getSecurityConfig() {
-    return this.adminService.getSecurityConfig();
+    return this.config.getSecurityConfig();
   }
 
   @Put('security-config')
@@ -460,7 +462,7 @@ export class AdminController {
     @CurrentUser() user: User,
     @Body() dto: SecurityConfigBatchDto,
   ) {
-    await this.adminService.updateSecurityConfig(user, dto.configs);
+    await this.config.updateSecurityConfig(user, dto.configs);
     return { message: '安全配置已更新' };
   }
 }

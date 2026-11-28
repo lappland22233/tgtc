@@ -4,6 +4,7 @@ import 'reflect-metadata';
 jest.mock('../file/file.service', () => ({ FileService: class FileService {} }));
 
 import { AdminService } from './admin.service';
+import { AdminConfigService } from './admin-config.service';
 import { AdminAnalyticsService } from './admin-analytics.service';
 
 function buildAdminService() {
@@ -20,8 +21,13 @@ function buildAdminService() {
     setBatch: jest.fn().mockResolvedValue(undefined),
   };
   const repoMock = () => ({}) as any;
-  const service = new AdminService(
+  const config = new AdminConfigService(
     repoMock(), // systemConfigRepository
+    configCacheService as any,
+    auditService as any,
+    {} as any, // mailerService
+  );
+  const service = new AdminService(
     repoMock(), // bannedIPRepository
     fileRepository as any, // fileRepository
     repoMock(), // userRepository
@@ -29,12 +35,10 @@ function buildAdminService() {
     repoMock(), // accessLogRepo
     repoMock(), // auditLogRepo
     {} as any, // fileService
-    configCacheService as any,
     auditService as any,
     {} as any, // exportService
-    {} as any, // mailerService
   );
-  return { service, fileRepository, auditService, configCacheService };
+  return { service, config, fileRepository, auditService, configCacheService };
 }
 
 describe('AdminService.getTopFiles 带宽排序契约', () => {
@@ -173,30 +177,30 @@ describe('AdminService 通用配置写入白名单 (G7-01)', () => {
   const user = { id: 'user-1', email: 'admin@example.com' } as any;
 
   it('updateConfig 拒绝 sec_* 安全键（必须走安全配置专用端点）', async () => {
-    const { service } = buildAdminService();
+    const { config } = buildAdminService();
     await expect(
-      service.updateConfig(user, 'sec_scan_requests', '1'),
+      config.updateConfig(user, 'sec_scan_requests', '1'),
     ).rejects.toThrow('必须通过安全配置专用端点');
   });
 
   it('updateConfig 拒绝 SMTP_PASSWORD（必须走加密专用端点）', async () => {
-    const { service } = buildAdminService();
+    const { config } = buildAdminService();
     await expect(
-      service.updateConfig(user, 'SMTP_PASSWORD', 'plaintext'),
+      config.updateConfig(user, 'SMTP_PASSWORD', 'plaintext'),
     ).rejects.toThrow('必须通过专用端点更新');
   });
 
   it('updateConfig 拒绝白名单之外的未知键', async () => {
-    const { service } = buildAdminService();
+    const { config } = buildAdminService();
     await expect(
-      service.updateConfig(user, 'ARBITRARY_NEW_KEY', 'x'),
+      config.updateConfig(user, 'ARBITRARY_NEW_KEY', 'x'),
     ).rejects.toThrow('不允许通过通用配置端点修改未声明的键');
   });
 
   it('updateConfig 对 SITE_TITLE 执行非空和长度校验', async () => {
-    const { service } = buildAdminService();
-    await expect(service.updateConfig(user, 'SITE_TITLE', '   ')).rejects.toThrow('网站标题不能为空');
-    await expect(service.updateConfig(user, 'SITE_TITLE', 'a'.repeat(201))).rejects.toThrow('网站标题不能超过 200 个字符');
+    const { config } = buildAdminService();
+    await expect(config.updateConfig(user, 'SITE_TITLE', '   ')).rejects.toThrow('网站标题不能为空');
+    await expect(config.updateConfig(user, 'SITE_TITLE', 'a'.repeat(201))).rejects.toThrow('网站标题不能超过 200 个字符');
   });
 
   it('updateConfig 允许白名单内的普通配置键并写入', async () => {
@@ -207,12 +211,9 @@ describe('AdminService 通用配置写入白名单 (G7-01)', () => {
       setBatch: jest.fn().mockResolvedValue(undefined),
     };
     // 用自定义 configCacheService 构造 service
-    const fileRepository = { createQueryBuilder: jest.fn(), find: jest.fn(), findOne: jest.fn(), update: jest.fn() };
     const repoMock = () => ({}) as any;
-    const svc = new AdminService(
-      repoMock(), repoMock(), fileRepository as any, repoMock(), repoMock(),
-      repoMock(), repoMock(), {} as any, configCache as any,
-      auditService as any, {} as any, {} as any, {} as any,
+    const svc = new AdminConfigService(
+      repoMock(), configCache as any, auditService as any, {} as any,
     );
 
     await svc.updateConfig(user, 'MAX_FILE_SIZE', '20971520');
@@ -222,9 +223,9 @@ describe('AdminService 通用配置写入白名单 (G7-01)', () => {
   });
 
   it('updateConfigs 批量入口也逐键执行白名单校验', async () => {
-    const { service } = buildAdminService();
+    const { config } = buildAdminService();
     await expect(
-      service.updateConfigs(user, [
+      config.updateConfigs(user, [
         { key: 'MAX_FILE_SIZE', value: '100' },
         { key: 'sec_scan_requests', value: '1' },
       ]),
@@ -241,13 +242,9 @@ describe('AdminService.getConfig 敏感键掩码 (G7-03)', () => {
         { key: 'TELEGRAM_BOT_TOKEN', value: 'tok' },
       ]),
     };
-    const repoMock = () => ({}) as any;
-    const fileRepository = { createQueryBuilder: jest.fn(), find: jest.fn(), findOne: jest.fn(), update: jest.fn() };
     const auditService = { log: jest.fn(), logAwait: jest.fn() };
-    const svc = new AdminService(
-      systemConfigRepository as any, repoMock(), fileRepository as any, repoMock(),
-      repoMock(), repoMock(), repoMock(), {} as any, {} as any,
-      auditService as any, {} as any, {} as any,
+    const svc = new AdminConfigService(
+      systemConfigRepository as any, {} as any, auditService as any, {} as any,
     );
 
     const configs = await svc.getConfig();
@@ -311,12 +308,9 @@ describe('AdminService.updateSecurityConfig 归一化 (G7-06)', () => {
       setBatch: jest.fn().mockResolvedValue(undefined),
     };
     const repoMock = () => ({}) as any;
-    const fileRepository = { createQueryBuilder: jest.fn(), find: jest.fn(), findOne: jest.fn(), update: jest.fn() };
     const auditService = { log: jest.fn(), logAwait: jest.fn() };
-    const svc = new AdminService(
-      repoMock(), repoMock(), fileRepository as any, repoMock(), repoMock(),
-      repoMock(), repoMock(), {} as any, configCache as any,
-      auditService as any, {} as any, {} as any, {} as any,
+    const svc = new AdminConfigService(
+      repoMock(), configCache as any, auditService as any, {} as any,
     );
 
     // 使用 scan 请求阈值键，'1e3' -> Number('1e3')=1000 -> String(1000)='1000'
@@ -333,12 +327,9 @@ describe('AdminService.updateSecurityConfig 归一化 (G7-06)', () => {
   it('非法数值仍被拒绝（不落库）', async () => {
     const configCache = { get: jest.fn(), setBatch: jest.fn() };
     const repoMock = () => ({}) as any;
-    const fileRepository = { createQueryBuilder: jest.fn(), find: jest.fn(), findOne: jest.fn(), update: jest.fn() };
     const auditService = { log: jest.fn(), logAwait: jest.fn() };
-    const svc = new AdminService(
-      repoMock(), repoMock(), fileRepository as any, repoMock(), repoMock(),
-      repoMock(), repoMock(), {} as any, configCache as any,
-      auditService as any, {} as any, {} as any, {} as any,
+    const svc = new AdminConfigService(
+      repoMock(), configCache as any, auditService as any, {} as any,
     );
 
     await expect(
@@ -354,8 +345,8 @@ describe('AdminService 下载调度配置（与运行时共用同一套规范化
   const user = { id: 'user-1' } as any;
 
   it('缺失配置回退仓库默认值，而不是把空值展示成 0', async () => {
-    const { service } = buildAdminService();
-    const cfg = await service.getDownloadConfig();
+    const { config } = buildAdminService();
+    const cfg = await config.getDownloadConfig();
     expect(cfg.maxReservedGB).toBe(0);
     expect(cfg.maxConcurrentUpstreams).toBe(8);
     expect(cfg.queueCapacity).toBe(128);
@@ -369,31 +360,31 @@ describe('AdminService 下载调度配置（与运行时共用同一套规范化
   });
 
   it('越界配置按统一区间裁剪后展示（直通窗口 <= 4MiB、权重预算 <= 128）', async () => {
-    const { service, configCacheService } = buildAdminService();
+    const { config, configCacheService } = buildAdminService();
     configCacheService.get.mockImplementation(async (key: string, fallback: string) => {
       if (key === 'FILE_DOWNLOAD_DIRECT_WINDOW_MB') return '1024';
       if (key === 'FILE_DOWNLOAD_MAX_CONCURRENT_UPSTREAMS') return '999';
       return fallback;
     });
-    const cfg = await service.getDownloadConfig();
+    const cfg = await config.getDownloadConfig();
     expect(cfg.directWindowMB).toBe(4);
     expect(cfg.maxConcurrentUpstreams).toBe(128);
   });
 
   it('写入校验使用与运行时相同的区间，越界值一律拒绝', async () => {
-    const { service, configCacheService } = buildAdminService();
-    await expect(service.updateDownloadConfig(user, { directWindowMB: 5 }))
+    const { config, configCacheService } = buildAdminService();
+    await expect(config.updateDownloadConfig(user, { directWindowMB: 5 }))
       .rejects.toThrow('直通缓冲窗口（MB）应在 1-4 之间');
-    await expect(service.updateDownloadConfig(user, { maxConcurrentUpstreams: 129 }))
+    await expect(config.updateDownloadConfig(user, { maxConcurrentUpstreams: 129 }))
       .rejects.toThrow('上游权重预算应在 1-128 之间');
-    await expect(service.updateDownloadConfig(user, { upstreamQueuePolicy: 'fast' as any }))
+    await expect(config.updateDownloadConfig(user, { upstreamQueuePolicy: 'fast' as any }))
       .rejects.toThrow('上游队列策略');
     expect(configCacheService.set).not.toHaveBeenCalled();
   });
 
   it('合法写入落到 SystemConfig 并覆盖策略与自动扩缩容开关', async () => {
-    const { service, configCacheService, auditService } = buildAdminService();
-    await service.updateDownloadConfig(user, {
+    const { config, configCacheService, auditService } = buildAdminService();
+    await config.updateDownloadConfig(user, {
       maxConcurrentUpstreams: 32,
       directWindowMB: 4,
       upstreamQueuePolicy: 'bounded_fit',

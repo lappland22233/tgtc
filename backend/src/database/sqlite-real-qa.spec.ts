@@ -362,7 +362,6 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
     const { ShareLink, ShareTargetType } = require('../common/entities/share-link.entity') as typeof import('../common/entities/share-link.entity');
     const { Alert, AlertLevel } = require('../common/entities/alert.entity') as typeof import('../common/entities/alert.entity');
     const { BannedIP } = require('../common/entities/banned-ip.entity') as typeof import('../common/entities/banned-ip.entity');
-    const { SystemConfig } = require('../common/entities/system-config.entity') as typeof import('../common/entities/system-config.entity');
     const { FileAccessLog } = require('../common/entities/file-access-log.entity') as typeof import('../common/entities/file-access-log.entity');
     const { AccessLog } = require('../common/entities/access-log.entity') as typeof import('../common/entities/access-log.entity');
     const { AuditLog } = require('../common/entities/audit-log.entity') as typeof import('../common/entities/audit-log.entity');
@@ -401,9 +400,9 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
     expect((await alertRepo.findOneByOrFail({ id: alert.id })).acknowledgedBy).toBe(owner.id);
 
     const admin = new AdminService(
-      dataSource.getRepository(SystemConfig), dataSource.getRepository(BannedIP), fileRepo, userRepo,
+      dataSource.getRepository(BannedIP), fileRepo, userRepo,
       dataSource.getRepository(FileAccessLog), dataSource.getRepository(AccessLog), dataSource.getRepository(AuditLog),
-      {} as any, {} as any, audit, {} as any, {} as any, {} as any,
+      {} as any, audit, {} as any,
     );
     const adminAnalytics = new AdminAnalyticsService(
       dataSource.getRepository(BannedIP), fileRepo, userRepo,
