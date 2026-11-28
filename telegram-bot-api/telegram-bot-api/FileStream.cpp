@@ -215,13 +215,15 @@ void FileStreamConnection::try_read() {
 
   read_in_flight_ = true;
   td::BufferSlice data(static_cast<std::size_t>(count));
-  // G16-04: this pread is a synchronous, blocking read of up to a full chunk (at most 4 MiB by
-  // default) executed on the FileStreamConnection actor, which inherits the slow-incoming HTTP
-  // scheduler thread. On a slow/contended disk this blocks that shared scheduler thread and can
-  // stall unrelated slow HTTP connections. Recommended follow-up (Linux): migrate the streaming
-  // actor and its disk reads to a dedicated scheduler (e.g. a new per-stream IO thread), or issue
-  // async reads. Conservative mitigation applied here: the maximum chunk size is capped to 1 MiB
-  // (see --file-stream-chunk-size validation) so each blocking read is bounded.
+  // G16-04: this pread is a synchronous, blocking read executed on the FileStreamConnection actor,
+  // which inherits the slow-incoming HTTP scheduler thread. On a slow/contended disk this blocks
+  // that shared scheduler thread and can stall unrelated slow HTTP connections.
+  // Mitigation in place: --file-stream-chunk-size is validated to 16 KiB..1 MiB (default 256 KiB,
+  // see telegram-bot-api.cpp), so each blocking read is bounded to at most 1 MiB.
+  // Still open: migrate the streaming actor and its disk reads to a dedicated scheduler (the fork
+  // already has that pattern, e.g. SharedData::get_file_gc_scheduler_id()) or issue async reads.
+  // That change touches actor lifetime and cross-thread hand-off, so it needs a Linux build plus a
+  // live streaming run to verify; it is deliberately not attempted blind.
   auto read_size = local_file_.pread(data.as_mutable_slice(), cursor_.next_offset);
   if (read_size.is_error()) {
     read_in_flight_ = false;
