@@ -134,7 +134,7 @@ describe('FileService 上传标签事务（M2/N1）', () => {
   });
 
   const invoke = (tagIds?: string[]) =>
-    (service as any).uploadToTelegram(makeMulterFile(), makeUser(userId), 'notes.txt', undefined, null, undefined, tagIds);
+    (service as any).uploadToTelegram(makeMulterFile(), makeUser(userId), 'notes.txt', null, undefined, tagIds);
 
   it('把 file_tags 写入纳入文件行所在的同一事务', async () => {
     await invoke([validTagId]);

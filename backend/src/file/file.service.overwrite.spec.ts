@@ -233,11 +233,10 @@ describe('FileService 覆盖分支接入旧副本失效（invalidateByOwner）',
         file: Express.Multer.File,
         user: User,
         originalName: string,
-        abortSignal?: AbortSignal,
         folderId?: string | null,
         overwriteFileId?: string,
       ) => Promise<File>;
-    }).uploadToTelegram(makeMulterFile(), makeUser(ownerId), '新文件.pdf', undefined, null, targetFileId);
+    }).uploadToTelegram(makeMulterFile(), makeUser(ownerId), '新文件.pdf', null, targetFileId);
 
     // exceptAccountId 与 registerPrimaryTelegramSource 写副本行的账号口径一致
     // （无 TELEGRAM_BOT_TOKEN 时兜底 'default'），避免误删刚写入的主副本行

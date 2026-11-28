@@ -204,7 +204,6 @@ export class FileService implements OnModuleInit {
     openPoolStream?: () => Readable;
     openLegacySource: () => Buffer | Readable;
     legacyKnownLength?: number;
-    signal?: AbortSignal;
     noCache?: boolean;
   }): Promise<UploadedTelegramFile> {
     if (this.storageRouter && params.pooledLength !== undefined && params.openPoolStream) {
@@ -215,7 +214,6 @@ export class FileService implements OnModuleInit {
           objectName: params.displayName ?? params.filename,
           openStream: params.openPoolStream,
           knownLength: params.pooledLength,
-          signal: params.signal,
         });
         return {
           // 非 TG 文件无 Telegram 引用：file_id 留空，权威引用是 storageObjectRef
@@ -257,7 +255,6 @@ export class FileService implements OnModuleInit {
     openLegacySource: () => Buffer | Readable;
     /** 单账号链路的 knownLength（既有行为：流式给长度，Buffer 不给） */
     legacyKnownLength?: number;
-    signal?: AbortSignal;
     /** 严格无缓存上传必须走单账号链路，以保留 fork 的本地媒体释放语义 */
     noCache?: boolean;
   }): Promise<UploadedTelegramFile> {
@@ -273,7 +270,6 @@ export class FileService implements OnModuleInit {
           filename: params.filename,
           knownLength: params.pooledLength,
           openStream: params.openPoolStream,
-          signal: params.signal,
         });
         if (pooled) {
           return {
@@ -288,18 +284,17 @@ export class FileService implements OnModuleInit {
         }
         this.logger.warn('账号池上传未成功（无可用候选或换号耗尽），回退单账号链路');
       } catch (error) {
-        if (params.signal?.aborted || error instanceof AccountUploadUnavailableError) throw error;
+        if (error instanceof AccountUploadUnavailableError) throw error;
         this.logger.warn(
           `账号池上传异常，回退单账号链路：${error instanceof Error ? error.message.slice(0, 200) : String(error)}`,
         );
       }
     }
 
-    if (params.signal?.aborted) throw new Error('上传已取消');
     const uploaded = await this.telegramService.uploadFile(
       params.openLegacySource(),
       params.filename,
-      params.signal,
+      undefined,
       params.legacyKnownLength,
       params.noCache === true ? { noCache: true } : undefined,
     );
@@ -2421,14 +2416,9 @@ export class FileService implements OnModuleInit {
 
     // 文件已由 Multer 完整接收后，后台任务与原 HTTP 连接解耦；
     // 正常响应结束也会触发 request close，不能据此取消仍在进行的 Telegram 上传。
-    // 因此该 controller **刻意永不 abort**：signal 只是预留的显式取消通道，
-    // 下游的 signal.aborted 分支在当前接线方式下不可达。彻底移除这套惰性管线
-    // 属于 FileService 拆分（A-04）的范围，不在本次修复内。
-    const abortController = new AbortController();
-    const cleanup = () => {};
 
     // 后台处理：不阻塞响应
-    this.processAsyncUpload(job.jobId, file, user, originalName, abortController.signal, cleanup, tagIds, folderId, overwriteFileId, typeCheck.detectedExt ?? null);
+    this.processAsyncUpload(job.jobId, file, user, originalName, tagIds, folderId, overwriteFileId, typeCheck.detectedExt ?? null);
     return { jobId: job.jobId, warning: '任务在内存中处理，进程重启会丢失' };
   }
 
@@ -2453,11 +2443,6 @@ export class FileService implements OnModuleInit {
 
     // 文件已由 Multer 完整接收后，后台任务与原 HTTP 连接解耦；
     // 正常响应结束也会触发 request close，不能据此取消仍在进行的 Telegram 上传。
-    // 因此该 controller **刻意永不 abort**：signal 只是预留的显式取消通道，
-    // 下游的 signal.aborted 分支在当前接线方式下不可达。彻底移除这套惰性管线
-    // 属于 FileService 拆分（A-04）的范围，不在本次修复内。
-    const abortController = new AbortController();
-    const cleanup = () => {};
 
     setImmediate(async () => {
       const success: File[] = [];
@@ -2467,10 +2452,6 @@ export class FileService implements OnModuleInit {
         const file = files[i];
         const originalName = fixFilenameEncoding(file.originalname);
         try {
-          // 每个文件上传前检查是否已被放弃
-          if (abortController.signal.aborted) {
-            throw new Error('任务已被放弃（客户端连接断开）');
-          }
           const fileSample = this.uploadConfig.getFileSample(file);
           const typeCheck = await this.uploadConfig.isFileTypeAllowed(originalName, fileSample);
           if (!typeCheck.allowed) {
@@ -2483,16 +2464,11 @@ export class FileService implements OnModuleInit {
           }
           // M2/N1：tagIds 与文件行写入同事务，标签失败即整体回滚，不再产生幽灵失败。
           const uploadedFile = await this.uploadToTelegram(
-            file, user, originalName, abortController.signal, null, undefined, tagIds,
+            file, user, originalName, null, undefined, tagIds,
             typeCheck.detectedExt ?? null,
           );
           success.push(uploadedFile);
         } catch (error: unknown) {
-          // 任务被放弃时直接退出循环
-          if (abortController.signal.aborted) {
-            this.logger.warn(`批量上传任务 ${job.jobId} 已被放弃，剩余 ${files.length - i} 个文件未处理`);
-            break;
-          }
           failed.push({
             name: originalName,
             reason: error instanceof Error ? error.message : '上传失败',
@@ -2504,15 +2480,11 @@ export class FileService implements OnModuleInit {
         });
       }
 
-      // 若任务已被放弃，processAsyncUpload 的清理逻辑会标记 failed，此处不覆盖
-      if (!abortController.signal.aborted) {
-        this.uploadJobService.updateJob(job.jobId, {
-          status: 'completed',
-          progress: 100,
-          result: { success, failed },
-        });
-      }
-      cleanup();
+      this.uploadJobService.updateJob(job.jobId, {
+        status: 'completed',
+        progress: 100,
+        result: { success, failed },
+      });
     });
 
     return { jobId: job.jobId, total: files.length, warning: '任务在内存中处理，进程重启会丢失' };
@@ -2521,17 +2493,14 @@ export class FileService implements OnModuleInit {
   /**
    * 后台处理单个文件上传到 Telegram
    *
-   * @param abortSignal 客户端连接断开 30 秒后触发 abort，中止上传
-   * @param cleanup 任务完成/失败时调用的收尾钩子。当前两个调用方都传入空实现
-   *                （没有 req 监听器或 timer 需要清理），保留形参供未来显式取消通道使用。
+   * A-11：原「断开 30s 放弃上传」管线从未接线（controller 永不 abort、cleanup 为空），
+   * 已整体移除；此处不再保留不可达的 signal/cleanup 形参。
    */
   private async processAsyncUpload(
     jobId: string,
     file: Express.Multer.File,
     user: User,
     originalName: string,
-    abortSignal?: AbortSignal,
-    cleanup: () => void = () => {},
     tagIds?: string[],
     folderId?: string | null,
     overwriteFileId?: string,
@@ -2540,21 +2509,11 @@ export class FileService implements OnModuleInit {
     try {
       this.uploadJobService.updateJob(jobId, { status: 'uploading' });
 
-      // 任务开始前检查是否已被放弃
-      if (abortSignal?.aborted) {
-        throw new Error('任务已被放弃');
-      }
-
       // M2/N1：tagIds 直接传入 uploadToTelegram，与文件行写入同事务，杜绝幽灵失败。
       const savedFile = await this.uploadToTelegram(
-        file, user, originalName, abortSignal, folderId, overwriteFileId, tagIds,
+        file, user, originalName, folderId, overwriteFileId, tagIds,
         detectedExtension,
       );
-
-      // 完成前再次检查，避免连接断开后仍写入成功结果
-      if (abortSignal?.aborted) {
-        throw new Error('任务已被放弃');
-      }
 
       this.uploadJobService.updateJob(jobId, {
         status: 'completed',
@@ -2562,7 +2521,7 @@ export class FileService implements OnModuleInit {
         result: savedFile,
       });
     } catch (error: unknown) {
-      // 若任务已被放弃，setupAbortOnDisconnect 已标记 failed，此处不覆盖
+      // 任务已被其它路径标记 failed 时不覆盖（A-11：断开取消管线已移除，此处只防并发终态）
       const job = this.uploadJobService.getJob(jobId);
       if (job && job.status !== 'failed') {
         this.uploadJobService.updateJob(jobId, {
@@ -2570,21 +2529,17 @@ export class FileService implements OnModuleInit {
           error: error instanceof Error ? error.message : '上传失败',
         });
       }
-    } finally {
-      cleanup();
     }
   }
 
   /**
    * 上传文件到 Telegram 并保存数据库记录
    *
-   * @param abortSignal 透传到 Telegram axios 请求，支持中途取消
    */
   private async uploadToTelegram(
     file: Express.Multer.File,
     user: User,
     originalName: string,
-    abortSignal?: AbortSignal,
     folderId?: string | null,
     overwriteFileId?: string,
     tagIds?: string[],
@@ -2600,7 +2555,6 @@ export class FileService implements OnModuleInit {
       openPoolStream: () => (useStream ? createReadStream(file.path) : Readable.from([file.buffer])),
       openLegacySource: () => (useStream ? createReadStream(file.path) : file.buffer),
       legacyKnownLength: useStream ? file.size : undefined,
-      signal: abortSignal,
     });
     const isNonTelegram = isRemoteStorageBackend(telegramFile.backendType);
     
