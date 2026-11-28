@@ -20,6 +20,7 @@ import { TelegramModule } from '../telegram/telegram.module';
 import { FolderModule } from '../folder/folder.module';
 import { ThumbnailCryptoService } from './thumbnail-crypto.service';
 import { UploadJobService } from './upload-job.service';
+import { UploadConcurrencyService } from './upload-concurrency.service';
 import { ChunkUploadService } from './chunk-upload.service';
 import { ChunkUploadController } from './chunk-upload.controller';
 import { DownloadTaskController } from './download-task.controller';
@@ -85,6 +86,7 @@ import { StorageModule } from '../storage/storage.module';
     FileUploadConfigService,
     ThumbnailCryptoService,
     UploadJobService,
+    UploadConcurrencyService,
     UploadDiskBudgetService,
     ChunkUploadService,
     ChunkUploadResourceInterceptor,

@@ -53,7 +53,8 @@ import { DownloadTaskService } from './download-task.service';
 import { FileCacheService } from './file-cache.service';
 import { UploadJobService } from './upload-job.service';
 import { CreateDownloadTaskDto } from './dto/create-download-task.dto';
-import { PublicMediaAdmissionService } from '../common/services/public-media-admission.service';
+import { PublicMediaAdmissionService, PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES } from '../common/services/public-media-admission.service';
+import { UploadConcurrencyService } from './upload-concurrency.service';
 
 // Multer 层硬上限（600MB，仅防止极端 DoS；精确的动态限制由 FileService.upload() 业务层负责）
 const multerFileSize = 600 * 1024 * 1024; // 600MB
@@ -61,17 +62,12 @@ const multerFileSize = 600 * 1024 * 1024; // 600MB
 // G2-16：上传端点合理超时（接收阶段）。大文件上传本身耗时较长，设 30 分钟上限，
 // 避免恶意/异常慢连接长期占用 worker 与连接资源。
 const UPLOAD_REQUEST_TIMEOUT_MS = 30 * 60 * 1000;
-// G2-16：每用户并发上传数上限（内存计数）。防止单用户并发大量上传挤占带宽与磁盘。
-const UPLOAD_USER_CONCURRENCY_LIMIT = 3;
-const activeUploadsByUser = new Map<string, number>();
 
 // G2-17/G5-14：匿名媒体 /files/media/:id 的限流与并发上限。
-// 保守方案：IP 维度限流（复用 RateLimitService）+ 简单并发连接计数，防刷带宽。
+// 保守方案：IP 维度限流（复用 RateLimitService）+ 并发连接计数，防刷带宽。
+// 计数状态由 PublicMediaAdmissionService / UploadConcurrencyService 持有（A-13）。
 const MEDIA_RATE_LIMIT_PER_SEC = 30;              // 同 IP 每秒最多 30 次媒体请求
 const MEDIA_RATE_BAN_MS = 60 * 1000;              // 超限封禁 1 分钟
-export const PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES = 20_000_000; // 严格小于 20MB 的图床资源不占 per-IP 并发槽
-const MEDIA_CONCURRENCY_PER_IP = 4;               // 同 IP 最大并发媒体连接数（20MB 及以上）
-const activeMediaByIp = new Map<string, number>();
 
 // G2-07 修复：Multer 默认 memoryStorage 会把大文件整体驻留内存，多文件并发可 OOM。
 // 改为 diskStorage 落盘到临时目录（与分片上传的 incoming 目录同体系），
@@ -102,27 +98,8 @@ export class FileController {
     private fileCacheService: FileCacheService,
     private readonly publicMediaAdmission: PublicMediaAdmissionService,
     private readonly uploadJobService: UploadJobService,
+    private readonly uploadConcurrency: UploadConcurrencyService,
   ) {}
-
-  /**
-   * G2-16：每用户并发上传限制。简单内存计数：并发达到上限则返回 429，
-   * 完成后释放槽位。不跨进程/副本共享（保守方案，避免引入分布式状态）。
-   */
-  private acquireUploadSlot(userId: string): () => void {
-    const current = activeUploadsByUser.get(userId) || 0;
-    if (current >= UPLOAD_USER_CONCURRENCY_LIMIT) {
-      throw new HttpException('上传并发过多，请等待现有上传完成', HttpStatus.TOO_MANY_REQUESTS);
-    }
-    activeUploadsByUser.set(userId, current + 1);
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const remaining = (activeUploadsByUser.get(userId) || 1) - 1;
-      if (remaining > 0) activeUploadsByUser.set(userId, remaining);
-      else activeUploadsByUser.delete(userId);
-    };
-  }
 
   @Post('upload')
   @UseGuards(JwtOrApiKeyAuthGuard, StrictUploadModeGuard)
@@ -136,7 +113,7 @@ export class FileController {
   ) {
     // G2-16：大文件接收阶段设置合理超时 + 每用户并发上传数限制
     applyUploadTimeout(req, res);
-    const release = this.acquireUploadSlot(user.id);
+    const release = this.uploadConcurrency.acquire(user.id);
     try {
       if (!file) {
         throw new BadRequestException('请选择要上传的文件');
@@ -161,7 +138,7 @@ export class FileController {
   ) {
     // G2-16：大文件接收阶段设置合理超时 + 每用户并发上传数限制
     applyUploadTimeout(req, res);
-    const release = this.acquireUploadSlot(user.id);
+    const release = this.uploadConcurrency.acquire(user.id);
     try {
       if (!files || files.length === 0) {
         throw new BadRequestException('请选择要上传的文件');
@@ -193,7 +170,7 @@ export class FileController {
   ) {
     // G2-16：接收阶段设置合理超时 + 每用户并发上传数限制
     applyUploadTimeout(req, res);
-    const release = this.acquireUploadSlot(user.id);
+    const release = this.uploadConcurrency.acquire(user.id);
     try {
       if (!file) {
         throw new BadRequestException('请选择要上传的文件');
@@ -223,7 +200,7 @@ export class FileController {
   ) {
     // G2-16：接收阶段设置合理超时 + 每用户并发上传数限制
     applyUploadTimeout(req, res);
-    const release = this.acquireUploadSlot(user.id);
+    const release = this.uploadConcurrency.acquire(user.id);
     try {
       if (!files || files.length === 0) {
         throw new BadRequestException('请选择要上传的文件');
@@ -378,26 +355,11 @@ export class FileController {
         releaseGlobalMediaSlot();
         return;
       }
-      const enforceIpConcurrency = mediaMetadata.size >= PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES;
-      const currentConcurrency = activeMediaByIp.get(clientIp) || 0;
-      if (enforceIpConcurrency && currentConcurrency >= MEDIA_CONCURRENCY_PER_IP) {
-        throw new HttpException('媒体并发连接过多，请稍后再试', HttpStatus.TOO_MANY_REQUESTS);
-      }
-      // 小于 20MB 的媒体免 per-IP 连接槽；大文件继续占用同一组幂等槽位。
-      let slotHeld = false;
-      releaseMediaSlot = () => {
-        if (!slotHeld) return;
-        slotHeld = false;
-        const remaining = Math.max(0, (activeMediaByIp.get(clientIp) || 0) - 1);
-        if (remaining > 0) activeMediaByIp.set(clientIp, remaining);
-        else activeMediaByIp.delete(clientIp);
-      };
-      if (enforceIpConcurrency) {
-        activeMediaByIp.set(clientIp, currentConcurrency + 1);
-        slotHeld = true;
-      }
+      // 小于 20MB 的媒体免 per-IP 连接槽；大文件占槽，release 幂等。
+      const ipSlot = this.publicMediaAdmission.acquireIpSlot(clientIp, mediaMetadata.size);
+      releaseMediaSlot = () => ipSlot.release();
       // 流响应结束/客户端断开时释放并发槽位。close 监听同时兜底释放全局 admission。
-      if (slotHeld) res.on('close', releaseMediaSlot);
+      if (mediaMetadata.size >= PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES) res.on('close', releaseMediaSlot);
       const rangeHeader = req.headers.range;
       if (rangeHeader) {
         const rangeResult = await this.fileService.getPublicMediaStreamWithRange(id, rangeHeader, clientIp, typeof req.headers['if-range'] === 'string' ? req.headers['if-range'] : undefined);
