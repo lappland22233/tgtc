@@ -11,7 +11,7 @@ import { hashPassword, comparePassword } from '../common/utils/bcrypt-pool';
 import { randomBytes } from 'crypto';
 import { Readable } from 'stream';
 import { ShareLink, ShareTargetType, ShareLinkStatus } from '../common/entities/share-link.entity';
-import { File } from '../common/entities/file.entity';
+import { File, FileAccessType } from '../common/entities/file.entity';
 import { Folder } from '../common/entities/folder.entity';
 import { AuditService } from '../common/services/audit.service';
 import { AuditAction, AuditStatus } from '../common/entities/audit-log.entity';
@@ -718,6 +718,21 @@ export class ShareService {
     if (link.isDeleted || link.status === ShareLinkStatus.DISABLED) {
       throw new NotFoundException('分享已取消或不可用');
     }
+
+    // 纵深防御：legacy 行（token 就是文件 ID）是文件约束的镜像载体，不是用户创建的分享。
+    // 它可能因历史路径以 isDeleted=false 落库，而文件本身已转私有——
+    // 分享入口其余校验只看 link，不看 File.accessType，会零凭据放行私有文件。
+    // 这里对所有 legacy 行强制回查文件访问类型，随机 token 的显式分享不受影响。
+    if (link.targetType === ShareTargetType.FILE && link.token === link.targetId) {
+      const target = await this.fileRepo.findOne({
+        where: { id: link.targetId },
+        select: { id: true, accessType: true, isDeleted: true },
+      });
+      if (!target || target.isDeleted || target.accessType !== FileAccessType.PUBLIC) {
+        throw new NotFoundException('分享不存在或已被取消');
+      }
+    }
+
 
     // 过期检查
     if (link.expiresIn && link.expiresStartAt) {

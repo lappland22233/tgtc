@@ -2209,6 +2209,19 @@ export class FileService implements OnModuleInit {
       throw new NotFoundException('分享不存在或已被取消');
     }
 
+    // 软删行必须真正恢复：本方法只在文件已校验为 PUBLIC 后走到这里，
+    // 而调用方随后 302 到 /s/<id>，那一跳查的是 isDeleted=false。
+    // 只查不恢复等于把「查不到」变成「查到了但下一跳 404」，行为一样是坏的。
+    // 与 ensureLegacyShare 的「刻意不复活」不冲突：那里文件可能是私有，这里必为公开。
+    if (shareLink.isDeleted || shareLink.status !== ShareLinkStatus.ACTIVE) {
+      await this.shareLinkRepository.update(
+        { id: shareLink.id },
+        { isDeleted: false, status: ShareLinkStatus.ACTIVE },
+      );
+      shareLink.isDeleted = false;
+      shareLink.status = ShareLinkStatus.ACTIVE;
+    }
+
     return { file, shareLink };
   }
 

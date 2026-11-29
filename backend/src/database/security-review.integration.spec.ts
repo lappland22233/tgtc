@@ -550,4 +550,45 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     // 只有一行，未因唯一键冲突产生重复或抛错
     expect(await shareRepo.countBy({ token: file.id })).toBe(1);
   });
+
+  /**
+   * 越权回归（真库）：legacy 行 token 就是文件 ID，分享入口其余校验只看 link。
+   * 私有文件一旦拿到 isDeleted=false 的 legacy 行，任何人零凭据即可下载。
+   */
+  it('私有文件设约束后不得产生可用公开入口（创建分支 + 入口纵深双重拦截）', async () => {
+    const repo = db.getRepository(models.File);
+    const shareRepo = db.getRepository(models.ShareLink);
+    await repo.update(file.id, { accessType: 'private', maxAccessCount: -1, password: null });
+
+    // 私有文件设访问次数 → mirrorConstraints → ensureLegacyShare 创建分支
+    await access.updateAccessCount(file.id, 5, owner);
+    const legacy = await shareRepo.findOneBy({ token: file.id });
+    expect(legacy).toBeTruthy();
+    expect(legacy!.isDeleted).toBe(true);
+    await expect(shares.getSharePublicInfo(file.id)).rejects.toThrow();
+
+    // 纵深：模拟历史脏数据——强行把该行置为可用，入口仍须按 File.accessType 拒绝
+    await shareRepo.update({ id: legacy!.id }, { isDeleted: false, status: 'active' });
+    await expect(shares.getSharePublicInfo(file.id)).rejects.toThrow();
+  });
+
+  it('公开→私有→再公开后，legacy 行被真正恢复，下一跳 /s/<id> 可用', async () => {
+    const repo = db.getRepository(models.File);
+    const shareRepo = db.getRepository(models.ShareLink);
+    await repo.update(file.id, { accessType: 'public', maxAccessCount: 3, currentAccessCount: 0 });
+    await access.enforceAccessConstraints(await repo.findOneByOrFail({ id: file.id }));
+    await access.updateAccessType(file.id, 'private', owner);
+    expect((await shareRepo.findOneByOrFail({ token: file.id })).isDeleted).toBe(true);
+
+    await repo.update(file.id, { accessType: 'public', password: null, maxAccessCount: -1,
+      currentAccessCount: 0, expiresIn: null, expiresStartAt: null });
+    const downloader = Object.create(services.FileService.prototype);
+    Object.assign(downloader, { fileRepository: repo, shareLinkRepository: shareRepo });
+    const { shareLink } = await downloader.ensureLegacyPublicShare(file.id);
+
+    // 关键：不能只查到软删行就返回，否则 302 后的 /s/<id> 必然 404
+    expect(shareLink.isDeleted).toBe(false);
+    expect((await shareRepo.findOneByOrFail({ token: file.id })).isDeleted).toBe(false);
+    await expect(shares.getSharePublicInfo(file.id)).resolves.toBeTruthy();
+  });
 });

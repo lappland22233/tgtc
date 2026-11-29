@@ -83,6 +83,10 @@ export class FileAccessControlService {
 
     const created = repo.create({
       token: file.id,
+      // 私有文件绝不能凭空获得公开入口：token = 文件 ID，一旦 isDeleted 默认 false，
+      // 任何人 GET /api/s/<fileId> 即可零凭据拿到私有文件（分享入口只看 link，不看 accessType）。
+      // 该行此后只作为配额/时效的权威载体，公开入口保持关闭。
+      isDeleted: file.accessType === FileAccessType.PRIVATE,
       targetType: ShareTargetType.FILE,
       targetId: file.id,
       creatorId: file.uploaderId,
