@@ -158,3 +158,41 @@ describe('覆盖上传失败回滚原内容引用（B-02）', () => {
     );
   });
 });
+/**
+ * 高危回归：快照此前不存 detectedExtension，回滚也不还原它。
+ * 「合法 PNG 覆盖伪造图片但失败回滚」后 mimeType 回退、探测值却留在新内容的值，
+ * 旧 MIME 配新探测值同样绕过 /files/media/:id 的魔数一致性闸门 → 同源 XSS。
+ */
+describe('覆盖回滚必须一并还原 detectedExtension', () => {
+  it('快照带旧探测值时，回滚载荷还原该值', async () => {
+    const prev = { ...PREV, mimeType: 'image/png', detectedExtension: 'png' };
+    const { service, update } = makeService(makeProcessingRow(JSON.stringify(prev)));
+
+    await service.rollbackOverwriteIfSnapshot(fileId, uploadVersion);
+
+    expect(update).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ mimeType: 'image/png', detectedExtension: 'png' }),
+    );
+  });
+
+  it('旧内容无探测值时回滚为 null，不得保留新内容的探测值', async () => {
+    const prev = { ...PREV, detectedExtension: null };
+    const { service, update } = makeService(makeProcessingRow(JSON.stringify(prev)));
+
+    await service.rollbackOverwriteIfSnapshot(fileId, uploadVersion);
+
+    const patch = (update.mock.calls as unknown as Array<[unknown, Record<string, unknown>]>)[0][1];
+    expect(patch.detectedExtension).toBeNull();
+  });
+
+  it('历史快照缺该字段时同样落 null（不得 undefined 导致列不被写）', async () => {
+    const { service, update } = makeService(makeProcessingRow(JSON.stringify(PREV)));
+
+    await service.rollbackOverwriteIfSnapshot(fileId, uploadVersion);
+
+    const patch = (update.mock.calls as unknown as Array<[unknown, Record<string, unknown>]>)[0][1];
+    expect('detectedExtension' in patch).toBe(true);
+    expect(patch.detectedExtension).toBeNull();
+  });
+});

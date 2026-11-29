@@ -796,6 +796,7 @@ export class FileService implements OnModuleInit {
               storageObjectRef: locked.storageObjectRef,
               size: locked.size,
               mimeType: locked.mimeType,
+              detectedExtension: locked.detectedExtension ?? null,
               originalName: locked.originalName,
               thumbnailPath: locked.thumbnailPath,
               status: locked.status,
@@ -1030,6 +1031,9 @@ export class FileService implements OnModuleInit {
           storageObjectRef: prev.storageObjectRef,
           size: prev.size,
           mimeType: prev.mimeType,
+          // 魔数探测结果必须与 mimeType 一起回滚：只回退 MIME 会留下新内容的探测值，
+          // 旧 MIME 配新探测值同样会绕过 /files/media/:id 的一致性闸门。
+          detectedExtension: prev.detectedExtension ?? null,
           originalName: prev.originalName,
           thumbnailPath: prev.thumbnailPath,
           status: prev.status,
@@ -1141,7 +1145,10 @@ export class FileService implements OnModuleInit {
   async uploadMultiple(files: Express.Multer.File[], user: User, tagIds?: string[]): Promise<BatchUploadResult> {
     // 预验证阶段：先检查所有文件的类型和大小，避免部分上传后因一个文件失败产生垃圾数据
     const preCheckFailed: BatchUploadFailedItem[] = [];
-    const passPreCheck: Express.Multer.File[] = [];
+    // 预检算出的魔数探测结果必须随文件一起带到落库阶段：
+    // createProcessingFile 在 skipTypeCheck=true 时只认 options.detectedExtension，
+    // 丢弃它会让批量上传的 detectedExtension 恒为 null，魔数一致性闸门形同虚设。
+    const passPreCheck: Array<{ file: Express.Multer.File; detectedExt: string | null }> = [];
 
     for (const file of files) {
       if (file.size > this.uploadConfig.maxFileSizeBytes) {
@@ -1161,7 +1168,7 @@ export class FileService implements OnModuleInit {
         });
         continue;
       }
-      passPreCheck.push(file);
+      passPreCheck.push({ file, detectedExt: typeCheck.detectedExt ?? null });
     }
 
     // 全部预检失败 → 直接返回，不上传任何文件
@@ -1173,10 +1180,10 @@ export class FileService implements OnModuleInit {
     const success: File[] = [];
     const failed = [...preCheckFailed];
 
-    for (const file of passPreCheck) {
+    for (const { file, detectedExt } of passPreCheck) {
       try {
         const originalName = fixFilenameEncoding(file.originalname);
-        const savedFile = await this.createProcessingFile(file, originalName, user, tagIds, true);
+        const savedFile = await this.createProcessingFile(file, originalName, user, tagIds, true, undefined, undefined, { detectedExtension: detectedExt });
         // 将文件写入持久化路径供后台 processor 读取
         const pendingDir = pendingUploadDirectory();
         if (!fs.existsSync(pendingDir)) fs.mkdirSync(pendingDir, { recursive: true });
@@ -2167,8 +2174,12 @@ export class FileService implements OnModuleInit {
     }
 
     // 3. 懒创建 ShareLink（如果不存在）——复制文件的遗留约束字段
+    // token 唯一索引覆盖软删行：转私有会软删该 legacy 行，token 仍被占用。
+    // 只查 isDeleted=false 会误判不存在 → INSERT 撞唯一键 → 回查仍空 → 404。
+    // 与 FileAccessControlService.ensureLegacyShare 同口径：按 token 查全量并复用。
+    // 这里能走到说明文件已是 PUBLIC（上方已校验），复用软删行不构成私有文件外泄。
     let shareLink = await this.shareLinkRepository.findOne({
-      where: { token: id, isDeleted: false },
+      where: { token: id },
     });
     if (!shareLink) {
       shareLink = this.shareLinkRepository.create({
@@ -2188,7 +2199,7 @@ export class FileService implements OnModuleInit {
       } catch {
         // 并发创建时可能触发唯一约束冲突，忽略——另一个请求已创建
         shareLink = await this.shareLinkRepository.findOne({
-          where: { token: id, isDeleted: false },
+          where: { token: id },
         });
       }
     }

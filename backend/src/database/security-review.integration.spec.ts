@@ -521,4 +521,33 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     const exhausted = await access.enforceAccessConstraints(await repo.findOneByOrFail({ id: file.id }));
     expect(exhausted).toEqual({ allowed: false, reason: '文件访问次数已用尽' });
   });
+
+  /**
+   * 阻断项真库回归：ensureLegacyPublicShare 与 ensureLegacyShare 是同一个 bug。
+   * 曾设约束的文件转私有（软删 legacy 行）→ 再转回公开 → 旧实现只查 isDeleted=false
+   * → INSERT 撞 token 唯一键 → 回查仍空 → /files/public/:id 返回 404。
+   */
+  it('转私有再转回公开后，公开链路仍能懒命中 legacy 分享（真库唯一索引）', async () => {
+    const repo = db.getRepository(models.File);
+    const shareRepo = db.getRepository(models.ShareLink);
+    await repo.update(file.id, { accessType: 'public', maxAccessCount: 3, currentAccessCount: 0 });
+    await access.enforceAccessConstraints(await repo.findOneByOrFail({ id: file.id }));
+    expect((await shareRepo.findOneByOrFail({ token: file.id })).isDeleted).toBe(false);
+
+    await access.updateAccessType(file.id, 'private', owner);
+    expect((await shareRepo.findOneByOrFail({ token: file.id })).isDeleted).toBe(true);
+
+    // 转回公开：createDownloadLink 会清空 File 侧遗留约束
+    await repo.update(file.id, { accessType: 'public', password: null, maxAccessCount: -1,
+      currentAccessCount: 0, expiresIn: null, expiresStartAt: null });
+
+    const downloader = Object.create(services.FileService.prototype);
+    Object.assign(downloader, { fileRepository: repo, shareLinkRepository: shareRepo });
+    const result = await downloader.ensureLegacyPublicShare(file.id);
+
+    expect(result.shareLink).toBeTruthy();
+    expect(result.shareLink.token).toBe(file.id);
+    // 只有一行，未因唯一键冲突产生重复或抛错
+    expect(await shareRepo.countBy({ token: file.id })).toBe(1);
+  });
 });
