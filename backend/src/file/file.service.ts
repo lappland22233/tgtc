@@ -487,6 +487,8 @@ export class FileService implements OnModuleInit {
       originalName: string;
       size: number;
       mimeType: string;
+      /** 新内容的 magic bytes 探测结果；覆盖必须整体改写，否则旧值会绕过 MIME 一致性闸门 */
+      detectedExtension?: string | null;
       user: User;
     },
   ): Promise<File> {
@@ -536,6 +538,7 @@ export class FileService implements OnModuleInit {
         originalName: params.originalName,
         size: params.size,
         mimeType: params.mimeType,
+        detectedExtension: params.detectedExtension ?? null,
         telegramFileId: params.telegramFileId,
         telegramFilePath: params.telegramFilePath,
         telegramFileUniqueId: params.telegramFileUniqueId ?? null,
@@ -2578,6 +2581,7 @@ export class FileService implements OnModuleInit {
           originalName,
           size: file.size,
           mimeType: file.mimetype,
+          detectedExtension: detectedExtension ?? null,
           user,
         }),
         'uploadToTelegram',

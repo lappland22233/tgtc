@@ -73,7 +73,12 @@ export class FileAccessControlService {
    */
   private async ensureLegacyShare(file: File): Promise<ShareLink> {
     const repo = this.legacyShareRepo();
-    const existing = await repo.findOne({ where: { token: file.id, isDeleted: false } });
+    // token 的唯一索引**覆盖软删行**（@Index({ unique: true }) 无 where 条件）。
+    // 文件转私有会软删该 legacy 行（见 updateAccessType 的纵深防御），token 仍被占用；
+    // 若这里只查 isDeleted=false，就会误判「不存在」→ INSERT 撞唯一键 → 回查仍查不到 → 404。
+    // 因此按 token 查全量：软删行同样是本文件约束的权威载体，直接复用。
+    // **刻意不复活 isDeleted**：那会重新打开 /s/<fileId> 公开入口，抵消转私有的防御。
+    const existing = await repo.findOne({ where: { token: file.id } });
     if (existing) return existing;
 
     const created = repo.create({
@@ -91,8 +96,8 @@ export class FileAccessControlService {
     try {
       return await repo.save(created);
     } catch {
-      // 并发创建撞唯一约束：另一个请求已建好，直接取回
-      const raced = await repo.findOne({ where: { token: file.id, isDeleted: false } });
+      // 并发创建撞唯一约束：另一个请求已建好，直接取回（同样不限 isDeleted）
+      const raced = await repo.findOne({ where: { token: file.id } });
       if (!raced) throw new NotFoundException('文件访问约束初始化失败');
       return raced;
     }
@@ -301,7 +306,9 @@ export class FileAccessControlService {
         .set({ currentAccessCount: () => '"currentAccessCount" + 1' })
         .where('id = :id', { id: share.id })
         .andWhere('"currentAccessCount" < "maxAccessCount"')
-        .andWhere('"isDeleted" = false')
+        // 刻意不加 isDeleted=false：转私有会把 legacy 行软删（公开入口防御），
+        // 但该行仍是本文件配额的权威载体。若在此过滤软删，私有文件经授权路径下载
+        // 会恒判「次数已用尽」。公开入口的关闭由分享侧的 isDeleted 判定负责，不靠这里。
         .execute();
 
       if (result.affected === 0) {

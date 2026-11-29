@@ -488,4 +488,37 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     await expect(folders.copyFile(owner.id, file.id, {})).rejects.toThrow('源文件已变化');
     expect(await db.getRepository(models.File).countBy({ uploaderId: owner.id })).toBe(1);
   });
+
+  /**
+   * 阻断项真库回归：token 唯一索引覆盖软删行。转私有软删 legacy 行后，
+   * 任何带约束的访问都必须仍能初始化约束载体，而不是撞唯一键后抛 404。
+   * 用真实 SQLite 唯一索引验证——mock 测不出唯一键冲突。
+   */
+  it('转私有软删 legacy 分享后，带约束访问仍可用且不复活公开入口', async () => {
+    const repo = db.getRepository(models.File);
+    const shareRepo = db.getRepository(models.ShareLink);
+    await repo.update(file.id, { accessType: 'public', maxAccessCount: 3, currentAccessCount: 0 });
+
+    // 首次带约束访问：物化 legacy 分享行（token = 文件 ID）
+    const first = await access.enforceAccessConstraints(await repo.findOneByOrFail({ id: file.id }));
+    expect(first.allowed).toBe(true);
+    const legacy = await shareRepo.findOneByOrFail({ token: file.id });
+    expect(legacy.isDeleted).toBe(false);
+
+    // 转私有：纵深防御软删该 legacy 行，token 仍被唯一索引占用
+    await access.updateAccessType(file.id, 'private', owner);
+    expect((await shareRepo.findOneByOrFail({ token: file.id })).isDeleted).toBe(true);
+
+    // 关键断言：不得抛「文件访问约束初始化失败」，且配额继续生效
+    const afterPrivate = await access.enforceAccessConstraints(await repo.findOneByOrFail({ id: file.id }));
+    expect(afterPrivate.allowed).toBe(true);
+    const stillRevoked = await shareRepo.findOneByOrFail({ token: file.id });
+    expect(stillRevoked.isDeleted).toBe(true);
+    expect(stillRevoked.currentAccessCount).toBe(2);
+
+    // 用尽后仍拒绝
+    await shareRepo.update({ id: legacy.id }, { currentAccessCount: 3 });
+    const exhausted = await access.enforceAccessConstraints(await repo.findOneByOrFail({ id: file.id }));
+    expect(exhausted).toEqual({ allowed: false, reason: '文件访问次数已用尽' });
+  });
 });

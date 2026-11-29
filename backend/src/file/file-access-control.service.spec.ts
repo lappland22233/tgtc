@@ -365,3 +365,102 @@ describe('FileAccessControlService（M6 拆分契约）', () => {
     });
   });
 });
+
+/**
+ * 阻断项回归：token 的唯一索引覆盖软删行（@Index({ unique: true }) 无 where），
+ * 而文件转私有会软删 legacy 行作为公开入口的纵深防御。
+ * 旧实现只查 isDeleted=false → 误判不存在 → INSERT 撞唯一键 → 回查仍空 → 404，
+ * 表现为「文件一旦转过私有，任何带约束的访问都初始化失败」。
+ */
+describe('ensureLegacyShare 与软删 legacy 行共存', () => {
+  let service: FileAccessControlService;
+  let fileRepo: any;
+  let shareRepo: any;
+
+  const constrainedFile = {
+    id: 'f-legacy',
+    uploaderId: ownerId,
+    isDeleted: false,
+    accessType: FileAccessType.PRIVATE,
+    maxAccessCount: 5,
+    currentAccessCount: 1,
+    password: null,
+    expiresIn: null,
+    expiresStartAt: null,
+  };
+
+  beforeEach(() => {
+    fileRepo = { findOne: jest.fn().mockResolvedValue(constrainedFile), update: jest.fn() };
+    shareRepo = {
+      findOne: jest.fn(),
+      create: jest.fn((x: any) => ({ id: 'share-new', ...x })),
+      save: jest.fn(async (x: any) => ({ id: 'share-new', ...x })),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+      createQueryBuilder: jest.fn(),
+    };
+    fileRepo.manager = { getRepository: (e: any) => (e === ShareLink ? shareRepo : fileRepo) };
+    service = new FileAccessControlService(
+      fileRepo, {} as never, { log: jest.fn() } as never,
+      { get: jest.fn(async (_k: string, f: string) => f) } as never,
+      { incrementCounter: jest.fn(), reset: jest.fn() } as never,
+    );
+  });
+
+  it('存在软删 legacy 行时直接复用：不 INSERT、不抛 404', async () => {
+    const revoked = { id: 'share-revoked', token: 'f-legacy', isDeleted: true, maxAccessCount: 5, currentAccessCount: 1 };
+    shareRepo.findOne.mockResolvedValue(revoked);
+    shareRepo.createQueryBuilder.mockReturnValue(queryBuilder({ affected: 1 }));
+
+    const result = await service.enforceAccessConstraints(constrainedFile as never);
+
+    expect(result.allowed).toBe(true);
+    expect(shareRepo.save).not.toHaveBeenCalled();
+    expect(shareRepo.create).not.toHaveBeenCalled();
+  });
+
+  it('按 token 查全量而非只查未删行（否则唯一键必撞）', async () => {
+    shareRepo.findOne.mockResolvedValue({ id: 's', token: 'f-legacy', isDeleted: true, maxAccessCount: -1 });
+    await service.enforceAccessConstraints(constrainedFile as never);
+    expect(shareRepo.findOne).toHaveBeenCalledWith({ where: { token: 'f-legacy' } });
+  });
+
+  it('刻意不复活软删行：转私有的公开入口防御不得被抵消', async () => {
+    shareRepo.findOne.mockResolvedValue({ id: 'share-revoked', token: 'f-legacy', isDeleted: true, maxAccessCount: -1 });
+    await service.enforceAccessConstraints(constrainedFile as never);
+    expect(shareRepo.update).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ isDeleted: false }),
+    );
+  });
+
+  it('并发撞唯一键后按 token 回查（同样不限 isDeleted）仍能取回', async () => {
+    shareRepo.findOne
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: 'share-raced', token: 'f-legacy', isDeleted: true, maxAccessCount: -1 });
+    shareRepo.save.mockRejectedValue(new Error('duplicate key value violates unique constraint'));
+
+    const result = await service.enforceAccessConstraints(constrainedFile as never);
+    expect(result.allowed).toBe(true);
+    expect(shareRepo.findOne).toHaveBeenLastCalledWith({ where: { token: 'f-legacy' } });
+  });
+
+  it('配额原子自增不过滤 isDeleted：软删镜像行仍按次数判定，而非恒判用尽', async () => {
+    shareRepo.findOne.mockResolvedValue({ id: 'share-revoked', token: 'f-legacy', isDeleted: true, maxAccessCount: 5, currentAccessCount: 1 });
+    const qb = queryBuilder({ affected: 1 });
+    shareRepo.createQueryBuilder.mockReturnValue(qb);
+
+    const result = await service.enforceAccessConstraints(constrainedFile as never);
+
+    expect(result.allowed).toBe(true);
+    const conditions = qb.andWhere.mock.calls.map((c: any[]) => c[0]);
+    expect(conditions).toContain('"currentAccessCount" < "maxAccessCount"');
+    expect(conditions.some((c: string) => c.includes('isDeleted'))).toBe(false);
+  });
+
+  it('次数用尽仍拒绝（affected=0）', async () => {
+    shareRepo.findOne.mockResolvedValue({ id: 'share-revoked', token: 'f-legacy', isDeleted: true, maxAccessCount: 5, currentAccessCount: 5 });
+    shareRepo.createQueryBuilder.mockReturnValue(queryBuilder({ affected: 0 }));
+    const result = await service.enforceAccessConstraints(constrainedFile as never);
+    expect(result).toEqual({ allowed: false, reason: '文件访问次数已用尽' });
+  });
+});
