@@ -60,6 +60,12 @@ export class StreamResponderService {
     if (headers) res.set(headers);
     if (range) res.set('Content-Range', buildContentRange(range.start, range.end, range.total));
 
+    // 头部立即刷出：状态码与 Content-Range/Content-Length 此时已全部确定。
+    // 冷文件的 Range 要被 leader 顺序回源到请求起点才能出第一个字节（可能数分钟），
+    // 不刷头就一直是无解释的纯 TTFB 挂起，客户端只能超时断开再重连。
+    if (!res.headersSent && !res.destroyed) res.flushHeaders();
+
+    // 计数起点必须在刷头之后：头部字节不属于 body
     const getBytesSent = this.trackBytesSent(res);
     const pipe = promisify(pipeline);
     try {

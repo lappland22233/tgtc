@@ -1,13 +1,12 @@
+import { fileUploadJobId, FILE_UPLOAD_JOB_OPTIONS } from '../jobs/file-upload-job';
 import { pendingUploadDirectory, pendingUploadName } from './pending-upload';
-import { Injectable, NotFoundException, ForbiddenException, BadRequestException, ConflictException, GoneException, HttpException, HttpStatus, OnModuleInit, Logger, Optional, Inject } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException, BadRequestException, ConflictException, GoneException, HttpException, OnModuleInit, Logger, Optional, Inject } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, In, IsNull, EntityManager } from 'typeorm';
+import { Repository, In } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import { OnEvent } from '@nestjs/event-emitter';
-import { Cron, CronExpression } from '@nestjs/schedule';
-import { PassThrough, Readable } from 'stream';
-import { pipeline } from 'stream/promises';
+import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
+import { Readable } from 'stream';
 import { Request } from 'express';
 import { randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'fs';
@@ -25,58 +24,44 @@ import { TelegramService } from '../telegram/telegram.service';
 import { TelegramFileNotFoundError } from '../telegram/telegram.errors';
 import { ConfigCacheService } from '../common/services/config-cache.service';
 import { User } from '../common/entities/user.entity';
-import { hasAdminPrivileges } from '../common/auth-context';
 // M6 拆分：BannedIP / RateLimitService / bcrypt 随访问控制域迁移至 FileAccessControlService
 import {
-  databaseForUpdate,
   databasePessimisticWriteLock,
-  databaseQuery,
-  databaseRawQuery,
-  getDatabaseType,
   isDatabaseUniqueViolation,
 } from '../database/database-types';
 import { ShareAudit } from '../common/entities/share-audit.entity';
 
 import { AuditService } from '../common/services/audit.service';
+import { FileTagService } from './file-tag.service';
+import { FileObjectCleanupService } from './file-object-cleanup.service';
+import { FileSourceRouterService } from './file-source-router.service';
+import { defaultBotAccountId, copyAccountIdOf } from './telegram-account-id';
 import { DirectoryNamespaceService } from '../common/services/directory-namespace.service';
-import { UploadJobService, UploadJob } from './upload-job.service';
+import { UploadJobService } from './upload-job.service';
 import { FileCacheService } from './file-cache.service';
 import { ThumbnailService } from './thumbnail.service';
 import { FileAccessControlService } from './file-access-control.service';
 import { FileUploadConfigService } from './file-upload-config.service';
 import { assertFileReadable, assertFileWritable } from '../common/utils/file-permissions';
 // 阶段 4：普通 Web 上传文件的回源接入账号池（可选依赖，未装配/未启用时保持原单账号链路）
-import { AccountAwareDownloadService } from '../telegram-account-pool/account-aware-download.service';
 import { AccountAwareUploadService, AccountUploadUnavailableError } from '../telegram-account-pool/account-aware-upload.service';
 import { FileCopyService } from '../telegram-account-pool/file-copy.service';
 // 镜像触发（可选依赖：不装配时不产生任何行为变化）
-import { TelegramMirrorTriggerService } from '../telegram-mirror/telegram-mirror-trigger.service';
 // 下载期懒触发补扩散（可选依赖：老文件副本不足时补建镜像任务，零字节、不阻塞下载）
-import { TelegramMirrorLazyTriggerService } from '../telegram-mirror/telegram-mirror-lazy-trigger.service';
 // 5a fail-closed：跨账号回退拒绝复用下载调度层的结构化异常与错误码（与全局过滤器/流式响应透传口径一致）
-import { DownloadResourceException, DOWNLOAD_ERROR_CODES, DOWNLOAD_RESOURCE_DEFAULTS } from './download-resource-coordinator.service';
 // 账号标识脱敏（日志只允许输出末 4 位，绝不打印完整标识与 file_id）
-import { maskIdentifier } from '../telegram-accounts/telegram-account-view';
 // 可插拔存储后端（S3 / WebDAV / GDrive 账号池）：可选依赖，未装配时逐字节等价于原 TG 链路
 import { StorageRouterService } from '../storage/storage-router.service';
-import { UserPreferredDownloadService } from './user-preferred-download.service';
-import type { StorageUploadReceipt } from '../storage/storage.types';
-import { GDRIVE_CACHE_LEASE_MS, gdriveCacheBackoffMs } from '../common/utils/gdrive-cache-backoff';
 import {
   isRemoteStorageBackend,
-  StorageDownloadUnavailableError,
 } from '../storage/storage.types';
 import type { StorageBackendType } from '../storage/storage.types';
 
-import { FILE_DELETE_GRACE_MS, FILE_DELETE_COOLDOWN_MS, FILE_FORCE_DELETE_WAIT_MS, MS_PER_SECOND } from '../common/constants/durations';
 import { isSafePublicInlineContentType } from '../common/utils/preview-content-type';
 import { buildFileVersionETag, matchesIfRange } from '../common/utils/file-range-validator';
 import { parseByteRange } from '../common/utils/byte-range';
 import {
   RangeNotSatisfiableException,
-  encodeCursor,
-  decodeCursor,
-  escapeLike,
   fixFilenameEncoding,
   ensureFileExtension,
   parseAccessCount,
@@ -157,6 +142,10 @@ export class FileService implements OnModuleInit {
   private static readonly RANGE_QUOTA_DEDUP_MS = 30 * 1000;
   private readonly rangeQuotaDedup = new Map<string, number>();
 
+  /** GDrive 副本 Range 命中 / 静默降级次数（阶段 2 的生效判据，见 tryOpenGDriveCacheRange） */
+  private gdriveRangeHits = 0;
+  private gdriveRangeFallbacks = 0;
+
   constructor(
     @InjectRepository(File)
     private fileRepository: Repository<File>,
@@ -184,281 +173,23 @@ export class FileService implements OnModuleInit {
     private readonly accessControl: FileAccessControlService,
     // M6 拆分：上传配置与类型/大小校验域（见 file-upload-config.service.ts）
     private readonly uploadConfig: FileUploadConfigService,
-    // 阶段 4（P2）可选依赖：账号池回源与副本表。均为 @Optional：
-    // 模块未装配或账号池未启用时，回源行为与改造前逐字节一致。
-    @Optional() @Inject(AccountAwareDownloadService)
-    private readonly accountAwareDownload: AccountAwareDownloadService | null = null,
+    // A-04：标签关联域（见 file-tag.service.ts）
+    private readonly fileTags: FileTagService,
+    // A-04：远端对象回收域（见 file-object-cleanup.service.ts）
+    private readonly objectCleanup: FileObjectCleanupService,
+    // A-04：回源路由域（见 file-source-router.service.ts）
+    private readonly sourceRouter: FileSourceRouterService,
+    // A-06：镜像触发改发事件，本服务不再持有镜像服务实例
+    private readonly events: EventEmitter2,
     // 上传选号（新文件写入的多账号入口；未装配/未启用时逐字节等价于原单账号链路）
     @Optional() @Inject(AccountAwareUploadService)
     private readonly accountAwareUpload: AccountAwareUploadService | null = null,
     @Optional() @Inject(FileCopyService)
     private readonly fileCopies: FileCopyService | null = null,
-    // 镜像触发（可选依赖；关闭时零开销）
-    @Optional() @Inject(TelegramMirrorTriggerService)
-    private readonly mirrorTrigger: TelegramMirrorTriggerService | null = null,
-    // 下载期懒触发补扩散（可选依赖；镜像未启用 / 副本已达标时零行为）
-    @Optional() @Inject(TelegramMirrorLazyTriggerService)
-    private readonly lazyMirrorTrigger: TelegramMirrorLazyTriggerService | null = null,
     // 可插拔存储路由（可选依赖；未装配时所有上传/回源逐字节等价于原 TG 链路）
     @Optional() @Inject(StorageRouterService)
     private readonly storageRouter: StorageRouterService | null = null,
-    // 临时能力：下载优先 Premium 用户账号（MTProto）回源；开关关闭时不介入
-    @Optional() @Inject(UserPreferredDownloadService)
-    private readonly userPreferredDownload: UserPreferredDownloadService | null = null,
   ) {
-  }
-
-  /**
-   * 统一的存储回源分发器（可插拔存储改造）。
-   *
-   * 非 TG 文件（s3/webdav/gdrive）经存储路由取流：对象引用与账号强绑定，
-   * 账号不可用时 fail-closed 返回可诊断 503（绝不跨账号猜测）；
-   * TG 文件原样走 openTelegramSourceStream（池化副本 + 回退矩阵逐字节不变）。
-   * 缓存/Range/预览/分享层对本分发器透明，语义零改动。
-   */
-  private async openSourceStream(
-    file: File,
-    expectedSize: number,
-    options?: { noCache?: boolean; upstreamLeaseHeld?: boolean },
-  ): Promise<{ stream: Readable; info: { file_id: string; file_path: string; file_size: number } }> {
-    if (!isRemoteStorageBackend(file.storageBackend)) {
-      return this.openTelegramSourceStream(file, expectedSize, options);
-    }
-    const accountId = (file.storageAccountId || '').trim();
-    const objectRef = (file.storageObjectRef || '').trim();
-    if (!this.storageRouter || !accountId || !objectRef) {
-      this.logger.error(`非 TG 文件存储引用缺失或路由未装配（file=${file.id}，backend=${file.storageBackend}）`);
-      throw new DownloadResourceException({
-        status: HttpStatus.SERVICE_UNAVAILABLE,
-        errorCode: DOWNLOAD_ERROR_CODES.SERVER_BUSY,
-        message: '文件暂不可用：存储引用缺失，请联系管理员',
-        scope: 'upstream',
-        queueReason: 'upstream',
-        retryAfterMs: DOWNLOAD_RESOURCE_DEFAULTS.RETRY_AFTER_MS,
-      });
-    }
-    try {
-      const opened = await this.storageRouter.openDownloadStream({
-        backendType: file.storageBackend,
-        accountId,
-        objectRef,
-        expectedSize,
-      });
-      return {
-        stream: opened.stream,
-        // file_path 留空：非 TG 后端无「路径恢复」概念，maybeWriteBackRecoveredPath 自然跳过
-        info: { file_id: objectRef, file_path: '', file_size: opened.size || expectedSize },
-      };
-    } catch (error) {
-      if (error instanceof StorageDownloadUnavailableError) {
-        this.logger.warn(
-          `存储后端回源不可用（file=${file.id}，backend=${file.storageBackend}，原因=${error.reason}）`,
-        );
-        throw new DownloadResourceException({
-          status: HttpStatus.SERVICE_UNAVAILABLE,
-          errorCode: DOWNLOAD_ERROR_CODES.SERVER_BUSY,
-          message: error.message,
-          scope: 'upstream',
-          queueReason: 'upstream',
-          retryAfterMs: DOWNLOAD_RESOURCE_DEFAULTS.RETRY_AFTER_MS,
-        });
-      }
-      throw error;
-    }
-  }
-
-  /**
-   * 统一的 Telegram 回源入口（阶段 4：Web 上传文件接入账号池）。
-   *
-   * 行为约定：
-   * - 账号池可用且该文件已有副本记录 → 按负载选号回源（失败自动换号，账号级冷却）；
-   * - 池化失败但来源账号可确认（非默认 Bot 的池内账号）→ 先用该账号自己的 `file_id` 兜底；
-   * - 来源账号兜底也失败且来源是**非默认 Bot** → fail-closed：拒绝跨账号回退，返回可诊断
-   *   503（`file_id` 按账号隔离，用默认 Bot 去取是跨账号误用）；
-   * - 其他任何情况（未装配 / 未启用 / 无副本 / 来源为空或即默认 Bot）→ **原单账号链路**，
-   *   不改变返回结构与 Range/缓存语义。
-   *
-   * 老文件补扩散（受控懒触发）：进入账号池分支时向懒触发服务「问一声」——副本不足则
-   * 补建镜像任务（零字节，执行仍由镜像任务队列承担）。该调用 fire-and-forget、
-   * **不参与本次取流决策**，也不改变 Range/缓存/准入语义。
-   *
-   * 安全：这里只做「取流」选择，绝不把 A 账号的 `file_id` 交给 B 账号——
-   * 每个候选副本都带有它自己的 `file_id`（副本表事实）。
-   */
-  /**
-   * 尝试用 user 账号回源站内文件；返回 null 表示未命中（调用方继续 Bot 链路）。
-   *
-   * 锚点归属依次尝试 `file:<id>` 与 `fileUnique:<内容标识>`：镜像任务按这两种归属建锚点，
-   * 老文件可能只有其中之一。
-   */
-  private async tryUserPreferredStream(
-    file: File,
-    expectedSize: number,
-    _noCache: boolean,
-    upstreamLeaseHeld = false,
-  ): Promise<{ stream: Readable; info: { file_id: string; file_path: string; file_size: number } } | null> {
-    const preferred = this.userPreferredDownload;
-    if (!preferred) return null;
-    const owners: Array<{ ownerType: 'file' | 'fileUnique'; ownerId: string }> = [
-      { ownerType: 'file', ownerId: file.id },
-    ];
-    const uniqueId = (file.telegramFileUniqueId || '').trim();
-    if (uniqueId) owners.push({ ownerType: 'fileUnique', ownerId: uniqueId });
-
-    for (const owner of owners) {
-      const opened = await preferred.tryOpen({
-        ownerType: owner.ownerType,
-        ownerId: owner.ownerId,
-        expectedSize,
-        upstreamLeaseHeld,
-        // `file` 归属要核对版本：覆盖上传后该锚点仍指向旧内容，直接用会返回过期字节
-        expectedSourceMessageId: owner.ownerType === 'file' ? file.telegramMessageId : null,
-      });
-      if (opened) {
-        return {
-          stream: opened.stream,
-          // user 流没有 Bot API 的 file_path 概念，不回写路径
-          info: { file_id: opened.info.file_id, file_path: '', file_size: opened.info.file_size || expectedSize },
-        };
-      }
-    }
-    return null;
-  }
-
-  private async openTelegramSourceStream(
-    file: File,
-    expectedSize: number,
-    options?: { noCache?: boolean; upstreamLeaseHeld?: boolean },
-  ): Promise<{ stream: Readable; info: { file_id: string; file_path: string; file_size: number } }> {
-    const noCache = options?.noCache === true;
-    const poolDownload = this.accountAwareDownload;
-    const defaultAccountId = this.defaultBotAccountId();
-
-    // 临时能力：优先用 Premium 用户账号（MTProto）回源。开关关闭时该方法直接返回 null，
-    // 后续链路与改造前逐字节一致（fail-open：任何失败都继续走 Bot）。
-    if (this.userPreferredDownload?.isEnabled()) {
-      const userIdOpened = await this.tryUserPreferredStream(
-        file,
-        expectedSize,
-        noCache,
-        options?.upstreamLeaseHeld === true,
-      )
-        .catch((error: unknown) => {
-          this.logger.debug(
-            `user 优先回源异常，回退 Bot（file=${file.id}）：`
-            + `${error instanceof Error ? error.message : String(error)}`,
-          );
-          return null;
-        });
-      if (userIdOpened) return userIdOpened;
-    }
-
-    if (poolDownload?.isActive() && this.fileCopies) {
-      // 下载冷路径上的老文件补扩散：是否建单由懒触发服务按「冷却窗口 + 副本缺口 + 源锚点」
-      // 自行判定。这里再兜一层 try/catch：补扩散的任何失败都不得改变下载行为（fail-open）。
-      try {
-        this.lazyMirrorTrigger?.maybeTrigger('file', file.id);
-      } catch (error) {
-        this.logger.warn(
-          `老文件补扩散懒触发失败（file=${file.id}，不影响下载）：`
-          + `${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-      try {
-        // 按不可变的 Telegram 内容标识选号；file.id 在覆盖上传时不变，旧副本不能按它分流。
-        const uniqueId = (file.telegramFileUniqueId || '').trim();
-        const copies = uniqueId ? await this.fileCopies.listReady('fileUnique', uniqueId) : [];
-        if (copies.length > 0) {
-          const opened = await poolDownload.openStream({
-            ownerType: 'fileUnique',
-            ownerId: uniqueId,
-            expectedSize,
-            noCache,
-            fileName: file.originalName || file.filename,
-            defaultAccountId,
-            openDefault: (fileId: string) => this.telegramService.getRealtimeFileStream(fileId, expectedSize, { noCache }),
-          });
-          if (opened) {
-            return {
-              stream: opened.stream,
-              // 池化副本的 file_path 属于该账号的 Bot API 实例，不回写主副本路径
-              info: { file_id: opened.info.file_id, file_path: '', file_size: opened.info.file_size },
-            };
-          }
-          this.logger.warn(`账号池回源未取得流，回退单账号链路（file=${file.id}）`);
-        }
-      } catch (error) {
-        this.logger.warn(
-          `账号池回源异常，回退单账号链路（file=${file.id}）：${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
-    // 单账号兜底必须**归属正确**：池化上传产生的 `file_id` 只属于当时的上传账号，
-    // 用默认 Bot 去取会得到 502/无效 file_id。记录来源账号且它不是默认 Bot 时，
-    // 先用该账号自己的 `file_id` 回源（这正是「不把 A 的 file_id 交给 B」的落点）。
-    const sourceAccountId = (file.telegramSourceAccountId || '').trim();
-    const fallbackAccountId = sourceAccountId || defaultAccountId;
-    const requiresSourceAccount = Boolean(sourceAccountId && sourceAccountId !== defaultAccountId);
-    const usePoolFallback = Boolean(poolDownload?.isActive() && fallbackAccountId &&
-      (requiresSourceAccount || poolDownload.hasAccount?.(fallbackAccountId)));
-    if (usePoolFallback && poolDownload && fallbackAccountId) {
-      try {
-        const opened = await poolDownload.openSourceStream({
-          accountId: fallbackAccountId,
-          fileId: file.telegramFileId || file.filename,
-          expectedSize,
-          noCache,
-          ...(fallbackAccountId === defaultAccountId ? {
-            openStandard: () => this.telegramService.getRealtimeFileStream(
-              file.telegramFileId || file.filename, expectedSize, { noCache },
-            ),
-          } : {}),
-        });
-        if (opened) {
-          return {
-            stream: opened.stream,
-            info: { file_id: opened.info.file_id, file_path: '', file_size: opened.info.file_size },
-          };
-        }
-        this.logger.warn(
-          `来源账号 ${maskIdentifier(fallbackAccountId)} 回源未取得流（file=${file.id}）：账号可能已禁用或不在池内`,
-        );
-      } catch (error) {
-        this.logger.warn(
-          `来源账号 ${sourceAccountId} 回源异常（file=${file.id}）：${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
-
-    // 5a fail-closed（安全对齐 Bot 直链路径的回退矩阵）：池化取流与源账号兜底都已失败。
-    // 为什么不能无条件落入默认链路：`file_id` 按账号隔离——来源账号是**非默认 Bot 的
-    // 池内账号**时，它的 `file_id` 只对该账号有效，用默认 Bot 去取会得到上游错误/无效引用
-    // （归属可确认 ≠ 身份一致）。这里宁可返回可诊断 503，也绝不跨账号误用；与
-    // telegram-bot-public.controller 的 acquireUpstreamStream 同一安全矩阵与计数口径。
-    if (usePoolFallback || requiresSourceAccount) {
-      // 脱敏输出：只保留账号 id 末 4 位，不打印 file_id（与账号池日志规范一致）
-      this.logger.error(
-        `来源账号 ${maskIdentifier(fallbackAccountId || '')} 回源不可用，按安全策略拒绝跨账号回退默认 Bot（file=${file.id}）`,
-      );
-      // 与直链路径同口径计数（unresolved）：供告警识别「归属不可确认」的影响面
-      poolDownload?.bumpCounter('unresolved');
-      throw new DownloadResourceException({
-        status: HttpStatus.SERVICE_UNAVAILABLE,
-        errorCode: DOWNLOAD_ERROR_CODES.SERVER_BUSY,
-        message: '文件暂不可用：来源账号当前不可用（限流或满载），请稍后重试',
-        scope: 'upstream',
-        queueReason: 'upstream',
-        retryAfterMs: DOWNLOAD_RESOURCE_DEFAULTS.RETRY_AFTER_MS,
-      });
-    }
-
-    // 其余情况（来源账号为空 = 历史单账号数据；来源账号即默认 Bot = 身份一致）回退安全，
-    // 保持既有默认链路不变。
-    return this.telegramService.getRealtimeFileStream(
-      file.telegramFileId || file.filename,
-      expectedSize,
-      { noCache },
-    );
   }
 
   /**
@@ -477,7 +208,6 @@ export class FileService implements OnModuleInit {
     openPoolStream?: () => Readable;
     openLegacySource: () => Buffer | Readable;
     legacyKnownLength?: number;
-    signal?: AbortSignal;
     noCache?: boolean;
   }): Promise<UploadedTelegramFile> {
     if (this.storageRouter && params.pooledLength !== undefined && params.openPoolStream) {
@@ -488,7 +218,6 @@ export class FileService implements OnModuleInit {
           objectName: params.displayName ?? params.filename,
           openStream: params.openPoolStream,
           knownLength: params.pooledLength,
-          signal: params.signal,
         });
         return {
           // 非 TG 文件无 Telegram 引用：file_id 留空，权威引用是 storageObjectRef
@@ -505,322 +234,6 @@ export class FileService implements OnModuleInit {
       }
     }
     return this.uploadTelegramObject(params);
-  }
-
-  /**
-   * 非 TG 远端对象的共享安全清理（覆盖提交后 / 永久删除后调用）。
-   *
-   * 红线：仅当无其他 File 行引用同一 (storageAccountId, storageObjectRef) 时才删除
-   * （引用复制可能共享远端对象）；best-effort，失败只告警绝不影响主流程结论。
-   * TG 对象维持不删现状（telegramFileId 可能被多条记录共享）。
-   * 公开给 FileUploadProcessor：异步覆盖提交后清理旧对象复用同一共享检查口径。
-   */
-  async cleanupNonTelegramObject(ref: {
-    storageBackend?: string | null;
-    storageAccountId?: string | null;
-    storageObjectRef?: string | null;
-  }): Promise<void> {
-    if (!this.storageRouter || !isRemoteStorageBackend(ref.storageBackend)) return;
-    const accountId = (ref.storageAccountId || '').trim();
-    const objectRef = (ref.storageObjectRef || '').trim();
-    if (!accountId || !objectRef) return;
-    try {
-      const shared = await this.fileRepository.count({
-        where: { storageAccountId: accountId, storageObjectRef: objectRef },
-      });
-      if (shared > 0) {
-        this.logger.debug(`远端对象仍被 ${shared} 条记录引用，跳过删除（backend=${ref.storageBackend}）`);
-        return;
-      }
-      await this.storageRouter.deleteRemoteObject(ref.storageBackend, accountId, objectRef);
-    } catch (error) {
-      this.logger.warn(
-        `远端对象清理失败（不影响主流程，对象残留）：${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  }
-
-  /**
-   * Google 双写（网页上传成功后的镜像，以及失败重试）。
-   *
-   * - 传 `localPath`：上传任务内的快路径，直接读本地临时文件，避免再从 Telegram 拉一遍；
-   * - 不传：扫描任务的重试路径（本地临时文件已清理），从 Telegram 账号池回源。
-   *
-   * 状态机：`pending`（租约）→ `ready` / `failed`（指数退避）。
-   * 并发防御分两层：
-   * - 行级 CAS：租约内的重复触发直接丢弃；
-   * - 上传期间**持续续期**：租约短于传输耗时时（大文件常见），不续期会让重试扫描
-   *   抢到仍在跑的行，并发上传同一个文件并在完成后互相覆盖 objectRef、留下孤儿对象。
-   */
-  async mirrorGDriveCache(
-    fileId: string,
-    options: { localPath?: string; signal?: AbortSignal; knownSize?: number } = {},
-  ): Promise<void> {
-    if (!this.storageRouter) return;
-    // 进程内互斥：同一文件在本实例内同时只允许一次双写（重试扫描与上传收尾可能并发）。
-    // 但覆盖上传会用新版本再次调用；此时不能直接丢弃——旧版本的上传会因
-    // uploadVersion 校验失败而删掉自己的对象、并把缓存状态重置为 none（重试扫描不扫 none），
-    // 新版本就此永久失去镜像。改为排队：等在飞的那次结束后再跑一遍。
-    const running = this.gdriveCacheInflight.get(fileId);
-    if (running) {
-      this.gdriveCacheRepending.set(fileId, { localPath: options.localPath, knownSize: options.knownSize });
-      await running;
-      const pending = this.gdriveCacheRepending.get(fileId);
-      if (pending) {
-        this.gdriveCacheRepending.delete(fileId);
-        // 用排队时登记的最新参数重跑（覆盖上传的新版本）
-        await this.mirrorGDriveCache(fileId, {
-          localPath: pending.localPath,
-          knownSize: pending.knownSize,
-          signal: options.signal,
-        });
-      }
-      return;
-    }
-    const task = this.runMirrorGDriveCache(fileId, options);
-    this.gdriveCacheInflight.set(fileId, task);
-    try {
-      await task;
-    } finally {
-      this.gdriveCacheInflight.delete(fileId);
-    }
-  }
-
-  private async runMirrorGDriveCache(
-    fileId: string,
-    options: { localPath?: string; signal?: AbortSignal; knownSize?: number } = {},
-  ): Promise<void> {
-    const storageRouter = this.storageRouter;
-    if (!storageRouter) return;
-    let leaseTimer: NodeJS.Timeout | null = null;
-    let receipt: StorageUploadReceipt | null = null;
-    let file: File | null = null;
-    try {
-      file = await this.fileRepository.findOne({ where: { id: fileId } });
-      if (!file || file.isDeleted) return;
-      if (isRemoteStorageBackend(file.storageBackend)) return;
-      const size = options.knownSize ?? Number(file.size);
-      if (!Number.isSafeInteger(size) || size <= 0) {
-        this.logger.debug(`文件 ${fileId} 大小未知，跳过 Google 双写`);
-        return;
-      }
-      if (!(await storageRouter.isGDriveCacheModeEnabled().catch(() => false))) return;
-
-      // 抢占失败（其它执行者持有租约）不是错误，直接退出即可
-      if (!(await this.claimGDriveCacheMirror(file))) return;
-
-      // 上传可能远超租约时长：定期续期，避免被重试扫描重复领取
-      leaseTimer = this.startGDriveCacheLeaseRenewal(file.id);
-      const targetFile = file; // 供闭包捕获（file 在下方可能被重新赋值）
-      const localPath = options.localPath && fs.existsSync(options.localPath) ? options.localPath : undefined;
-      receipt = await storageRouter.upload({
-        backendType: 'gdrive',
-        objectName: targetFile.originalName,
-        mimeType: targetFile.mimeType || undefined,
-        knownLength: size,
-        signal: options.signal,
-        openStream: localPath
-          ? () => createReadStream(localPath, { highWaterMark: 1024 * 1024 })
-          : () => this.openPooledMirrorStream(targetFile, size, options.signal),
-      });
-      const uploadedAccountId = receipt.accountId;
-      const updated = await this.fileRepository.update(
-        { id: file.id, uploadVersion: file.uploadVersion },
-        {
-          gdriveCacheStatus: 'ready',
-          gdriveCacheAccountId: receipt.accountId,
-          gdriveCacheObjectRef: receipt.objectRef,
-          gdriveCacheAttempts: 0,
-          gdriveCacheLastError: null,
-          gdriveCacheNextRetryAt: null,
-        } as Partial<File>,
-      );
-      if (updated.affected === 0) {
-        this.logger.warn(`文件 ${file.id} 版本已变更或记录已删除，清理孤立的 Google 副本`);
-        if (receipt.accountId) {
-          await storageRouter.deleteRemoteObject('gdrive', receipt.accountId, receipt.objectRef).catch(() => {});
-        }
-        return;
-      }
-      receipt = null;
-      this.logger.log(`文件 ${file.id} 已同步至 Google 存储（账号: ${uploadedAccountId ?? 'unknown'}）`);
-    } catch (error) {
-      if (receipt?.accountId) {
-        await storageRouter.deleteRemoteObject('gdrive', receipt.accountId, receipt.objectRef).catch(() => {});
-      }
-      // 抢占阶段就可能抛错（DB 抖动）：必须落成 failed 才能进入重试扫描。
-      // 若让它冒泡出去，processor 的收尾（含临时文件清理）会被跳过，而文件已 ready，
-      // 重试只会走提交分支、不再经过双写，最终永久停在 none。
-      if (file) {
-        await this.markGDriveCacheMirrorFailed(file.id, error);
-        this.logger.warn(
-          `文件 ${file.id} Google 双写失败（将按退避重试）：${error instanceof Error ? error.message : String(error)}`,
-        );
-      } else {
-        this.logger.warn(
-          `文件 ${fileId} Google 双写失败（获取记录阶段）：${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    } finally {
-      if (leaseTimer) clearInterval(leaseTimer);
-    }
-  }
-
-  /** 进程内在飞的双写（同一实例内不会并发上传同一文件） */
-  private readonly gdriveCacheInflight = new Map<string, Promise<void>>();
-  /** 在飞期间又被触发的文件（覆盖上传的新版本）→ 结束后补跑一次 */
-  private readonly gdriveCacheRepending = new Map<string, { localPath?: string; knownSize?: number }>();
-
-  /** 上传期间持续续期，避免长传输被重试扫描重复领取 */
-  private startGDriveCacheLeaseRenewal(fileId: string): NodeJS.Timeout {
-    const timer = setInterval(() => {
-      void this.renewGDriveCacheLease(fileId).catch(() => undefined);
-    }, Math.max(30_000, Math.floor(GDRIVE_CACHE_LEASE_MS / 2)));
-    timer.unref?.();
-    return timer;
-  }
-
-  /** 仅当仍处于 pending 时把租约推到下一个完整窗口（不复活已 ready/failed 的行） */
-  private async renewGDriveCacheLease(fileId: string): Promise<void> {
-    await this.fileRepository
-      .createQueryBuilder()
-      .update(File)
-      .set({ gdriveCacheNextRetryAt: new Date(Date.now() + GDRIVE_CACHE_LEASE_MS) })
-      .where('id = :id', { id: fileId })
-      .andWhere('"gdriveCacheStatus" = :status', { status: 'pending' })
-      .execute();
-  }
-
-  /**
-   * 到期待重试的网页文件（仅 pending/failed；不回填历史 none）。
-   * 同时带出 `size`：重试方需要按真实体量申请上行权重，缺省会让大文件按权重 1 计入预算。
-   */
-  async findDueGDriveCacheMirrors(limit = 3): Promise<Array<{ id: string; size: number }>> {
-    const now = new Date();
-    const rows = await this.fileRepository
-      .createQueryBuilder('file')
-      .select('file.id', 'id')
-      .addSelect('file.size', 'size')
-      .where('file.isDeleted = :notDeleted', { notDeleted: false })
-      .andWhere('file.storageBackend = :backend', { backend: 'telegram' })
-      .andWhere('file.gdriveCacheStatus IN (:...statuses)', { statuses: ['pending', 'failed'] })
-      .andWhere('(file.gdriveCacheNextRetryAt IS NULL OR file.gdriveCacheNextRetryAt <= :now)', { now })
-      .andWhere('file.telegramFileId <> :empty', { empty: '' })
-      .orderBy('file.gdriveCacheNextRetryAt', 'ASC')
-      .limit(limit)
-      .getRawMany<{ id: string; size: string | number | null }>();
-    return rows.map((row) => ({ id: row.id, size: Number(row.size) }));
-  }
-
-  /** 到期重试积压量（供告警判定） */
-  async countDueGDriveCacheMirrors(): Promise<number> {
-    const now = new Date();
-    return this.fileRepository
-      .createQueryBuilder('file')
-      .where('file.isDeleted = :notDeleted', { notDeleted: false })
-      .andWhere('file.storageBackend = :backend', { backend: 'telegram' })
-      .andWhere('file.gdriveCacheStatus IN (:...statuses)', { statuses: ['pending', 'failed'] })
-      .andWhere('(file.gdriveCacheNextRetryAt IS NULL OR file.gdriveCacheNextRetryAt <= :now)', { now })
-      .andWhere('file.telegramFileId <> :empty', { empty: '' })
-      .getCount();
-  }
-
-  /** CAS 抢占一次双写：租约内不会重复执行 */
-  private async claimGDriveCacheMirror(file: File): Promise<boolean> {
-    const now = new Date();
-    const result = await this.fileRepository
-      .createQueryBuilder()
-      .update(File)
-      .set({
-        gdriveCacheStatus: 'pending',
-        gdriveCacheNextRetryAt: new Date(now.getTime() + GDRIVE_CACHE_LEASE_MS),
-      })
-      .where('id = :id', { id: file.id })
-      .andWhere('"uploadVersion" = :version', { version: file.uploadVersion })
-      .andWhere('"isDeleted" = :notDeleted', { notDeleted: false })
-      .andWhere('("gdriveCacheStatus" IS NULL OR "gdriveCacheStatus" IN (:...statuses))', {
-        statuses: ['none', 'pending', 'failed'],
-      })
-      .andWhere('("gdriveCacheNextRetryAt" IS NULL OR "gdriveCacheNextRetryAt" <= :now)', { now })
-      .execute();
-    return (result.affected ?? 0) > 0;
-  }
-
-  /** 记录一次双写失败：次数自增（原子）+ 原因 + 指数退避 */
-  private async markGDriveCacheMirrorFailed(fileId: string, error: unknown): Promise<void> {
-    const detail = error instanceof Error ? error.message : String(error);
-    try {
-      // 先读当前次数只为算退避；自增本身交给 SQL，避免并发两条失败路径互相覆盖计数
-      const row = await this.fileRepository.findOne({
-        where: { id: fileId },
-        select: { id: true, gdriveCacheAttempts: true },
-      });
-      const attempts = (row?.gdriveCacheAttempts ?? 0) + 1;
-      await this.fileRepository
-        .createQueryBuilder()
-        .update(File)
-        .set({
-          gdriveCacheStatus: 'failed',
-          gdriveCacheLastError: (detail || 'unknown').slice(0, 500),
-          gdriveCacheNextRetryAt: new Date(Date.now() + gdriveCacheBackoffMs(attempts)),
-          gdriveCacheAttempts: () => '"gdriveCacheAttempts" + 1',
-        })
-        .where('id = :id', { id: fileId })
-        .execute();
-    } catch (err) {
-      this.logger.warn(
-        `记录 Google 双写失败状态时出错（忽略）：${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  }
-
-  /** 重试取源：从 Telegram 账号池开一条新流（每次 openStream 调用都重新回源） */
-  private openPooledMirrorStream(file: File, size: number, signal?: AbortSignal): Readable {
-    const buffered = new PassThrough({ readableHighWaterMark: 1024 * 1024, writableHighWaterMark: 64 * 1024 });
-    void pipeline(
-      this.readPooledMirrorSource(file, size),
-      buffered,
-      { signal },
-    ).catch(() => {
-      // pipeline 已销毁 buffered，读取方会收到同一错误
-    });
-    return buffered;
-  }
-
-  private async *readPooledMirrorSource(file: File, size: number): AsyncGenerator<Buffer> {
-    // 重试 cron 已按真实体量持有上行租约：这里必须标记，否则 user 优先会再申请一次，
-    // 两个同权重（>1GiB 时为 8）申请在默认预算下互相等待到超时。
-    const opened = await this.openSourceStream(file, size, { noCache: true, upstreamLeaseHeld: true });
-    for await (const chunk of opened.stream) {
-      yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Buffer);
-    }
-  }
-
-  /**
-   * Google 缓存副本清理：删除文件时若含有 GDrive 缓存副本，通过 StorageRouter 删除远端对象以释放 Google 盘容量。
-   */
-  async cleanupGDriveCacheObject(ref: {
-    gdriveCacheAccountId?: string | null;
-    gdriveCacheObjectRef?: string | null;
-  }): Promise<void> {
-    if (!this.storageRouter) return;
-    const accountId = (ref.gdriveCacheAccountId || '').trim();
-    const objectRef = (ref.gdriveCacheObjectRef || '').trim();
-    if (!accountId || !objectRef) return;
-    try {
-      const shared = await this.fileRepository.count({
-        where: { gdriveCacheAccountId: accountId, gdriveCacheObjectRef: objectRef },
-      });
-      if (shared > 0) {
-        this.logger.debug(`Google 缓存对象仍被 ${shared} 条记录引用，跳过删除`);
-        return;
-      }
-      await this.storageRouter.deleteRemoteObject('gdrive', accountId, objectRef);
-    } catch (error) {
-      this.logger.warn(
-        `Google 缓存对象清理失败（不影响主流程，对象残留）：${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
   }
 
   /**
@@ -846,7 +259,6 @@ export class FileService implements OnModuleInit {
     openLegacySource: () => Buffer | Readable;
     /** 单账号链路的 knownLength（既有行为：流式给长度，Buffer 不给） */
     legacyKnownLength?: number;
-    signal?: AbortSignal;
     /** 严格无缓存上传必须走单账号链路，以保留 fork 的本地媒体释放语义 */
     noCache?: boolean;
   }): Promise<UploadedTelegramFile> {
@@ -862,7 +274,6 @@ export class FileService implements OnModuleInit {
           filename: params.filename,
           knownLength: params.pooledLength,
           openStream: params.openPoolStream,
-          signal: params.signal,
         });
         if (pooled) {
           return {
@@ -877,22 +288,21 @@ export class FileService implements OnModuleInit {
         }
         this.logger.warn('账号池上传未成功（无可用候选或换号耗尽），回退单账号链路');
       } catch (error) {
-        if (params.signal?.aborted || error instanceof AccountUploadUnavailableError) throw error;
+        if (error instanceof AccountUploadUnavailableError) throw error;
         this.logger.warn(
           `账号池上传异常，回退单账号链路：${error instanceof Error ? error.message.slice(0, 200) : String(error)}`,
         );
       }
     }
 
-    if (params.signal?.aborted) throw new Error('上传已取消');
     const uploaded = await this.telegramService.uploadFile(
       params.openLegacySource(),
       params.filename,
-      params.signal,
+      undefined,
       params.legacyKnownLength,
       params.noCache === true ? { noCache: true } : undefined,
     );
-    return { ...uploaded, accountId: this.defaultBotAccountId() };
+    return { ...uploaded, accountId: defaultBotAccountId(this.configService) };
   }
 
   /**
@@ -919,7 +329,7 @@ export class FileService implements OnModuleInit {
      */
     sourceAccountId?: string | null,
   ): Promise<void> {
-    const accountId = (sourceAccountId ?? '').trim() || this.defaultBotAccountId();
+    const accountId = (sourceAccountId ?? '').trim() || defaultBotAccountId(this.configService);
     try {
       const sourceUpdate = await this.fileRepository.update({ id: file.id, uploadVersion: file.uploadVersion }, {
         telegramChatId: uploaded.chat_id ?? null,
@@ -935,7 +345,7 @@ export class FileService implements OnModuleInit {
           ownerId: file.id,
           // 副本行账号取值统一走 copyAccountIdOf：与覆盖失效的 exceptAccountId 同一口径，
           // 避免「删了刚写的主副本行 / 漏删旧行」两类不一致
-          accountId: this.copyAccountIdOf(sourceAccountId),
+          accountId: copyAccountIdOf(sourceAccountId, this.configService),
           telegramFileId: uploaded.file_id,
           chatId: uploaded.chat_id,
           messageId: uploaded.message_id,
@@ -948,27 +358,6 @@ export class FileService implements OnModuleInit {
         `主副本定位信息记录失败（file=${file.id}，不影响上传结果）：${error instanceof Error ? error.message : String(error)}`,
       );
     }
-  }
-
-  /**
-   * 副本行的账号取值口径（唯一实现，主副本登记与覆盖失效共用）。
-   *
-   * 为什么抽出来：覆盖上传失效旧副本时要排除「本次上传账号」——若这里的口径与
-   * `registerPrimaryTelegramSource` 写副本行时不一致，就会误删刚写入的主副本行或
-   * 漏删其它账号的旧行，两边必须严格同源。`'default'` 兜底与既有 upsertReady 调用一致。
-   */
-  private copyAccountIdOf(sourceAccountId?: string | null): string {
-    return (sourceAccountId ?? '').trim() || this.defaultBotAccountId() || 'default';
-  }
-
-  /** Web 上传单账号链路的产生账号（默认 Bot 的 token 前缀） */
-  private defaultBotAccountId(): string | null {
-    // 防御式读取：部分单测以 `Object.create(FileService.prototype)` 构造，不装配 ConfigService；
-    // 该路径是「单账号兜底」的归属判定，缺配置时返回 null（归属未知）而不是抛错。
-    const raw = this.configService ? this.configService.get<string>('TELEGRAM_BOT_TOKEN') : undefined;
-    const token = (raw || '').trim();
-    const prefix = token.split(':')[0];
-    return prefix && token.includes(':') ? prefix : null;
   }
 
   /**
@@ -988,19 +377,19 @@ export class FileService implements OnModuleInit {
      */
     sourceAccountId?: string | null,
   ): Promise<void> {
-    if (!this.mirrorTrigger) return;
     try {
-      await this.mirrorTrigger.onFileCommitted(
-        {
-          ownerType: 'file',
+      // A-06：改发事件，mirror 域订阅——file 域不再直接持有镜像服务
+      await this.events.emitAsync('file.committed', {
+        input: {
+          ownerType: 'file' as const,
           ownerId: file.id,
           sourceVersion: Number(file.uploadVersion) || 1,
-          sourceAccountId: (sourceAccountId ?? '').trim() || this.defaultBotAccountId(),
+          sourceAccountId: (sourceAccountId ?? '').trim() || defaultBotAccountId(this.configService),
           sourceChatId: uploaded.chat_id ?? null,
           sourceMessageId: uploaded.message_id ?? null,
         },
-        'web_upload',
-      );
+        trigger: 'web_upload' as const,
+      });
     } catch (error) {
       this.logger.warn(
         `镜像触发失败（file=${file.id}，不影响上传结果）：${error instanceof Error ? error.message : String(error)}`,
@@ -1102,6 +491,8 @@ export class FileService implements OnModuleInit {
       originalName: string;
       size: number;
       mimeType: string;
+      /** 新内容的 magic bytes 探测结果；覆盖必须整体改写，否则旧值会绕过 MIME 一致性闸门 */
+      detectedExtension?: string | null;
       user: User;
     },
   ): Promise<File> {
@@ -1151,6 +542,7 @@ export class FileService implements OnModuleInit {
         originalName: params.originalName,
         size: params.size,
         mimeType: params.mimeType,
+        detectedExtension: params.detectedExtension ?? null,
         telegramFileId: params.telegramFileId,
         telegramFilePath: params.telegramFilePath,
         telegramFileUniqueId: params.telegramFileUniqueId ?? null,
@@ -1201,7 +593,7 @@ export class FileService implements OnModuleInit {
       && (capturedStorageRef.storageObjectRef !== (params.storageObjectRef ?? null)
         || capturedStorageRef.storageAccountId !== (params.storageAccountId ?? null))
     ) {
-      void this.cleanupNonTelegramObject(capturedStorageRef);
+      void this.objectCleanup.cleanupNonTelegramObject(capturedStorageRef);
     }
 
     const capturedGDriveRef = oldGDriveCacheRef as {
@@ -1209,7 +601,7 @@ export class FileService implements OnModuleInit {
       gdriveCacheObjectRef: string | null;
     } | null;
     if (capturedGDriveRef?.gdriveCacheObjectRef) {
-      void this.cleanupGDriveCacheObject(capturedGDriveRef);
+      void this.objectCleanup.cleanupGDriveCacheObject(capturedGDriveRef);
     }
 
     this.auditService.log({
@@ -1277,10 +669,6 @@ export class FileService implements OnModuleInit {
 
   // ---------- 上传配置与类型/大小校验（M6 拆分：实现见 FileUploadConfigService） ----------
 
-  async getMaxFileSize(): Promise<number> {
-    return this.uploadConfig.getMaxFileSize();
-  }
-
   async getFileTypeConfig(): Promise<{
     fileTypeMode: 'blacklist' | 'whitelist';
     fileTypeFilter: string[];
@@ -1289,19 +677,12 @@ export class FileService implements OnModuleInit {
   }
 
   /**
-   * 从文件路径读取前 maxBytes 字节（供分片上传合并后使用）
-   */
-  getFileSampleFromPath(filePath: string, maxBytes?: number): Buffer {
-    return this.uploadConfig.getFileSampleFromPath(filePath, maxBytes);
-  }
-
-  /**
    * 检查文件类型是否被允许（含 magic bytes 检测）
    */
   async isFileTypeAllowed(
     filename: string,
     buffer?: Buffer,
-  ): Promise<{ allowed: boolean; reason?: string }> {
+  ): Promise<{ allowed: boolean; reason?: string; detectedExt?: string | null }> {
     return this.uploadConfig.isFileTypeAllowed(filename, buffer);
   }
 
@@ -1329,7 +710,7 @@ export class FileService implements OnModuleInit {
     skipTypeCheck?: boolean,
     folderId?: string | null,
     overwriteFileId?: string,
-    options?: { deferCachePrewarm?: boolean },
+    options?: { deferCachePrewarm?: boolean; detectedExtension?: string | null },
   ): Promise<File> {
     if (file.size > this.uploadConfig.maxFileSizeBytes) {
       throw new BadRequestException(`文件大小不能超过 ${this.uploadConfig.maxFileSizeBytes / 1024 / 1024}MB`);
@@ -1339,12 +720,16 @@ export class FileService implements OnModuleInit {
 
     await this.assertUploadFolder(folderId, user.id);
 
+    // 分片路径已自行做过 magic bytes 检查（skipTypeCheck），探测结果由调用方传入，
+    // 否则 detectedExtension 恒为 null，公开直链的 MIME 一致性校验对分片上传形同虚设。
+    let detectedExtension: string | null = options?.detectedExtension ?? null;
     if (!skipTypeCheck) {
       const fileSample = this.uploadConfig.getFileSample(file);
       const typeCheck = await this.uploadConfig.isFileTypeAllowed(fileName, fileSample);
       if (!typeCheck.allowed) {
         throw new BadRequestException(typeCheck.reason || '不允许上传此类型的文件');
       }
+      detectedExtension = typeCheck.detectedExt ?? null;
     }
 
     const tempId = randomUUID();
@@ -1404,6 +789,23 @@ export class FileService implements OnModuleInit {
               gdriveCacheAccountId: locked.gdriveCacheAccountId ?? null,
               gdriveCacheObjectRef: locked.gdriveCacheObjectRef ?? null,
             };
+            // 覆盖前快照：新内容上传失败时据此恢复原引用，否则原文件永久失联（B-02）。
+            // 不含 gdriveCache*：旧缓存对象在事务外即被清理，回滚后由双写状态机重建。
+            locked.overwriteSnapshot = JSON.stringify({
+              filename: locked.filename,
+              telegramFileId: locked.telegramFileId,
+              telegramFilePath: locked.telegramFilePath,
+              storageBackend: locked.storageBackend,
+              storageAccountId: locked.storageAccountId,
+              storageObjectRef: locked.storageObjectRef,
+              size: locked.size,
+              mimeType: locked.mimeType,
+              detectedExtension: locked.detectedExtension ?? null,
+              originalName: locked.originalName,
+              thumbnailPath: locked.thumbnailPath,
+              status: locked.status,
+              uploadStage: locked.uploadStage,
+            });
             // tempId 占位语义与新记录一致，由 FileUploadProcessor 按 fileId 更新为真实远端引用。
             // 覆盖分支保持原存储后端不变（storageBackend 不改写）：异步覆盖的新内容
             // 仍落原后端，避免旧引用后端类型丢失导致提交后无法清理旧对象；
@@ -1415,6 +817,7 @@ export class FileService implements OnModuleInit {
             locked.originalName = fileName;
             locked.size = file.size;
             locked.mimeType = file.mimetype || 'application/octet-stream';
+            locked.detectedExtension = detectedExtension;
             locked.filename = tempId;
             locked.telegramFileId = tempId;
             locked.telegramFilePath = '';
@@ -1430,7 +833,7 @@ export class FileService implements OnModuleInit {
             gdriveCacheObjectRef: string | null;
           } | null;
           if (capturedGDriveRef?.gdriveCacheObjectRef) {
-            void this.cleanupGDriveCacheObject(capturedGDriveRef);
+            void this.objectCleanup.cleanupGDriveCacheObject(capturedGDriveRef);
           }
           // 审计覆盖意图（status=processing，真实引用由 processor 落库后另有流程记录）
           this.auditService.log({
@@ -1454,6 +857,7 @@ export class FileService implements OnModuleInit {
         filename: tempId,
         originalName: fileName,
         mimeType: file.mimetype || 'application/octet-stream',
+        detectedExtension,
         size: file.size,
         telegramFileId: tempId,
         telegramFilePath: '',
@@ -1472,7 +876,7 @@ export class FileService implements OnModuleInit {
         savedFile = await this.fileRepository.manager.transaction(async (manager) => {
           const created = await manager.getRepository(File).save(newFile);
           if (tagIds?.length) {
-            await this.insertFileTags(manager, created.id, tagIds);
+            await this.fileTags.insertFileTags(manager, created.id, tagIds);
           }
           await this.namespaceService.acquire(manager, {
             ownerId: user.id,
@@ -1564,6 +968,8 @@ export class FileService implements OnModuleInit {
   }
 
   async softDeleteProcessingFile(id: string, uploadVersion: number): Promise<void> {
+    // 覆盖上传失败不得软删用户原文件：先尝试回滚旧内容引用（B-02）。
+    if (await this.rollbackOverwriteIfSnapshot(id, uploadVersion)) return;
     await this.fileRepository.manager.transaction(async (manager) => {
       const result = await manager.getRepository(File).update(
         { id, uploadVersion, status: 'processing' },
@@ -1579,6 +985,8 @@ export class FileService implements OnModuleInit {
 
   /** 覆盖上传失败时保留原记录 id 和审计轨迹，只结束 processing 状态，不软删除用户原文件记录。 */
   async markProcessingFileFailed(id: string, uploadVersion: number): Promise<void> {
+    // 有覆盖快照说明这是覆盖上传：恢复原内容引用，而不是把原文件标成 error（B-02）。
+    if (await this.rollbackOverwriteIfSnapshot(id, uploadVersion)) return;
     await this.fileRepository.update(
       { id, uploadVersion, status: 'processing' },
       {
@@ -1587,6 +995,63 @@ export class FileService implements OnModuleInit {
         uploadFailureReason: '上传已取消或未能入队，请重新上传',
       } as Partial<File>,
     );
+  }
+
+  /**
+   * 覆盖上传失败时回滚到覆盖前的内容引用（B-02）。
+   *
+   * 覆盖事务先把 telegramFileId/filename 置为 tempId 占位；若新内容上传失败/取消/重试耗尽
+   * 而不回滚，原文件就永久不可下载（旧远端对象成孤儿，只有审计日志留有旧引用）。
+   *
+   * 守卫 `status='processing'`：一旦置 ready 就不再回滚，避免成功后的迟到失败路径
+   * 把已提交的新内容误回滚成旧内容。uploadVersion 保持递增后的值（缓存键随之变化，
+   * 强制重新回源，不会命中旧版本缓存）。
+   *
+   * @returns 是否确实执行了回滚
+   */
+  async rollbackOverwriteIfSnapshot(id: string, uploadVersion: number): Promise<boolean> {
+    return this.fileRepository.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(File);
+      const row = await repo.findOne({
+        where: { id, uploadVersion, status: 'processing' },
+        ...databasePessimisticWriteLock(),
+      });
+      if (!row?.overwriteSnapshot) return false;
+      let prev: Partial<File>;
+      try {
+        prev = JSON.parse(row.overwriteSnapshot) as Partial<File>;
+      } catch {
+        this.logger.warn(`覆盖快照解析失败，跳过回滚 fileId=${id} v=${uploadVersion}`);
+        return false;
+      }
+      const result = await repo.update(
+        { id, uploadVersion, status: 'processing' },
+        {
+          filename: prev.filename,
+          telegramFileId: prev.telegramFileId,
+          telegramFilePath: prev.telegramFilePath,
+          storageBackend: prev.storageBackend,
+          storageAccountId: prev.storageAccountId,
+          storageObjectRef: prev.storageObjectRef,
+          size: prev.size,
+          mimeType: prev.mimeType,
+          // 魔数探测结果必须与 mimeType 一起回滚：只回退 MIME 会留下新内容的探测值，
+          // 旧 MIME 配新探测值同样会绕过 /files/media/:id 的一致性闸门。
+          detectedExtension: prev.detectedExtension ?? null,
+          originalName: prev.originalName,
+          thumbnailPath: prev.thumbnailPath,
+          status: prev.status,
+          uploadStage: prev.uploadStage,
+          uploadFailureReason: null,
+          overwriteSnapshot: null,
+        } as Partial<File>,
+      );
+      if (!result.affected) return false;
+      this.logger.warn(
+        `覆盖上传失败，已回滚原内容引用 fileId=${id} v=${uploadVersion} status=${prev.status}`,
+      );
+      return true;
+    });
   }
 
   async upload(file: Express.Multer.File, user: User, tagIds?: string[]): Promise<File> {
@@ -1622,6 +1087,7 @@ export class FileService implements OnModuleInit {
       filename: isNonTelegram ? originalName : telegramFile.file_id,
       originalName: originalName,
       mimeType: file.mimetype,
+      detectedExtension: typeCheck.detectedExt ?? null,
       size: file.size,
       telegramFileId: telegramFile.file_id,
       telegramFilePath: telegramFile.file_path || '',
@@ -1638,7 +1104,7 @@ export class FileService implements OnModuleInit {
       // 文件/文件夹重名的实体。记录写入与名称占用纳入同一事务。
       const created = await manager.getRepository(File).save(newFile);
       if (tagIds && tagIds.length > 0) {
-        await this.insertFileTags(manager, created.id, tagIds);
+        await this.fileTags.insertFileTags(manager, created.id, tagIds);
       }
       await this.namespaceService.acquire(manager, {
         ownerId: user.id,
@@ -1683,7 +1149,10 @@ export class FileService implements OnModuleInit {
   async uploadMultiple(files: Express.Multer.File[], user: User, tagIds?: string[]): Promise<BatchUploadResult> {
     // 预验证阶段：先检查所有文件的类型和大小，避免部分上传后因一个文件失败产生垃圾数据
     const preCheckFailed: BatchUploadFailedItem[] = [];
-    const passPreCheck: Express.Multer.File[] = [];
+    // 预检算出的魔数探测结果必须随文件一起带到落库阶段：
+    // createProcessingFile 在 skipTypeCheck=true 时只认 options.detectedExtension，
+    // 丢弃它会让批量上传的 detectedExtension 恒为 null，魔数一致性闸门形同虚设。
+    const passPreCheck: Array<{ file: Express.Multer.File; detectedExt: string | null }> = [];
 
     for (const file of files) {
       if (file.size > this.uploadConfig.maxFileSizeBytes) {
@@ -1703,7 +1172,7 @@ export class FileService implements OnModuleInit {
         });
         continue;
       }
-      passPreCheck.push(file);
+      passPreCheck.push({ file, detectedExt: typeCheck.detectedExt ?? null });
     }
 
     // 全部预检失败 → 直接返回，不上传任何文件
@@ -1715,10 +1184,10 @@ export class FileService implements OnModuleInit {
     const success: File[] = [];
     const failed = [...preCheckFailed];
 
-    for (const file of passPreCheck) {
+    for (const { file, detectedExt } of passPreCheck) {
       try {
         const originalName = fixFilenameEncoding(file.originalname);
-        const savedFile = await this.createProcessingFile(file, originalName, user, tagIds, true);
+        const savedFile = await this.createProcessingFile(file, originalName, user, tagIds, true, undefined, undefined, { detectedExtension: detectedExt });
         // 将文件写入持久化路径供后台 processor 读取
         const pendingDir = pendingUploadDirectory();
         if (!fs.existsSync(pendingDir)) fs.mkdirSync(pendingDir, { recursive: true });
@@ -1731,11 +1200,8 @@ export class FileService implements OnModuleInit {
         await this.fileUploadQueue.add('upload',
           { fileId: savedFile.id, filePath: pendingPath, uploadVersion: savedFile.uploadVersion },
           {
-            jobId: `file-upload:${savedFile.id}:${savedFile.uploadVersion}`,
-            attempts: 3,
-            backoff: { type: 'exponential', delay: 10000 },
-            removeOnComplete: 100,
-            removeOnFail: 50,
+            jobId: fileUploadJobId(savedFile.id, savedFile.uploadVersion),
+            ...FILE_UPLOAD_JOB_OPTIONS,
           },
         );
         success.push(savedFile);
@@ -1750,195 +1216,6 @@ export class FileService implements OnModuleInit {
     return { success, failed };
   }
 
-  async findAll(
-    page = 1,
-    limit = 20,
-    userId?: string,
-    keyword?: string,
-    includeDeleted = false,
-    sortBy?: string,
-    sortOrder?: string,
-    cursor?: string,
-    tagIds?: string[],
-    folderId?: string,
-  ): Promise<{ files: File[]; total: number; nextCursor?: string | null }> {
-    // G2-11：服务层钳制 limit。非法值（非正整数）回退默认 20，
-    // 超大 limit 钳制到上限 100，避免 limit=0 触发除零/空结果 500，
-    // 以及超大 limit 造成内存与查询压力。
-    const rawLimit = Number(limit);
-    if (!Number.isInteger(rawLimit) || rawLimit < 1) {
-      limit = 20;
-    } else if (rawLimit > 100) {
-      limit = 100;
-    }
-    const where: Record<string, unknown> = {};
-    if (!includeDeleted) {
-      where.isDeleted = false;
-    }
-    if (userId) {
-      where.uploaderId = userId;
-    }
-    // 网盘文件夹作用域：
-    // - folderId 未传：不添加过滤（admin 视图与旧逻辑兼容）
-    // - folderId === 'root'：仅返回位于网盘根目录（folderId IS NULL）的文件
-    // - folderId 为 UUID：仅返回该 folder 下的文件
-    if (folderId === 'root') {
-      where.folderId = IsNull();
-    } else if (folderId && folderId.length === 36) {
-      // 简单 UUID 长度校验，避免 'root' 等非 UUID 误入
-      where.folderId = folderId;
-    }
-
-    const qb = this.fileRepository.createQueryBuilder('file')
-      .leftJoinAndSelect('file.uploader', 'uploader')
-      .where(where);
-
-    if (keyword) {
-      // PERF-B-106（已评估，不改 SQL）：`LOWER(originalName) LIKE '%kw%'` 带前导通配符，
-      // 普通 B-tree 索引无法命中；文件名基数受限、搜索为低频操作，无前索引可接受。
-      // 如数据量增长需改 trigram/GIN，仓库已有 `1798100000000-AddFileNameTrigramIndex` 迁移
-      // （pg_trgm + GIN (LOWER("originalName") gin_trgm_ops)）可参考。
-      qb.andWhere('LOWER(file.originalName) LIKE :keyword', { keyword: `%${escapeLike(keyword.toLowerCase())}%` });
-    }
-
-    // 标签筛选：AND 逻辑 —— 文件必须同时拥有所有指定标签
-    if (tagIds && tagIds.length > 0) {
-      qb.innerJoin('file_tags', 'ft_filter', 'ft_filter."fileId" = file.id')
-        .andWhere('ft_filter."tagId" IN (:...tagIds)', { tagIds });
-      // 多标签时使用 GROUP BY + HAVING 确保文件拥有所有指定标签
-      if (tagIds.length > 1) {
-        qb.groupBy('file.id')
-          .addGroupBy('uploader.id')
-          .having('COUNT(DISTINCT ft_filter."tagId") = :tagCount', { tagCount: tagIds.length });
-      }
-    }
-
-    // 游标分页：解析游标并添加 WHERE 条件（使用元组比较，PostgreSQL 可高效利用索引）
-    if (cursor) {
-      const decoded = decodeCursor(cursor);
-      qb.andWhere(
-        '(file.createdAt, file.id) < (:cursorDate, :cursorId)',
-        { cursorDate: new Date(decoded.createdAt), cursorId: decoded.id },
-      );
-    }
-
-    qb.select([
-      'file.id', 'file.filename', 'file.originalName', 'file.mimeType', 'file.size',
-      'file.accessType', 'file.maxAccessCount', 'file.currentAccessCount',
-      'file.expiresIn', 'file.expiresStartAt', 'file.createdAt',
-      'file.isDeleted', 'file.deletedByAdmin', 'file.deleteRequestedAt', 'file.deleteScheduledAt',
-      'file.uploadVersion', 'file.status',
-      'uploader',
-    ])
-      .addSelect('CASE WHEN file.password IS NOT NULL THEN true ELSE false END', 'file_hasPassword');
-
-    // 游标模式：固定按 createdAt DESC, id DESC 排序，只用 take
-    // 传统模式：动态排序 + skip/take
-    if (cursor) {
-      qb.orderBy('file.createdAt', 'DESC').addOrderBy('file.id', 'DESC').take(limit);
-    } else {
-      const allowedSortFields = ['originalName', 'createdAt', 'size', 'uploader.email'];
-      // uploader.email 走 JOIN 的 uploader 别名，其余字段加 file. 前缀，避免拼出 file.uploader.email 非法列名
-      const safeSortBy = !allowedSortFields.includes(sortBy || '')
-        ? 'file.createdAt'
-        : sortBy === 'uploader.email'
-          ? 'uploader.email'
-          : `file.${sortBy}`;
-      const safeSortOrder = (sortOrder || '').toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
-      qb.orderBy(safeSortBy, safeSortOrder as 'ASC' | 'DESC').skip((page - 1) * limit).take(limit);
-    }
-
-    const { entities, raw } = await qb.getRawAndEntities();
-
-    // 使用独立的 count 查询（不受 skip/take 影响）
-    let total: number;
-    if (tagIds && tagIds.length > 0) {
-      // 标签筛选的计数使用原始 SQL，避免 TypeORM query builder 的 getRawMany + JOIN 兼容问题
-      const tagParams: any[] = [];
-      let tagIdx = 1;
-      const tagPlaceholders = tagIds.map(() => `$${tagIdx++}`).join(', ');
-      tagParams.push(...tagIds);
-      const tagWheres: string[] = [`ft."tagId" IN (${tagPlaceholders})`];
-      if (userId) { tagWheres.push(`file."uploaderId" = $${tagIdx++}`); tagParams.push(userId); }
-      if (!includeDeleted) { tagWheres.push('file."isDeleted" = false'); }
-      if (keyword) { tagWheres.push(`LOWER(file."originalName") LIKE $${tagIdx++}`); tagParams.push(`%${escapeLike(keyword.toLowerCase())}%`); }
-      // G2-09：标签计数 SQL 与主查询共用 folderId 条件，避免筛选计数与列表不一致
-      if (folderId === 'root') {
-        tagWheres.push('file."folderId" IS NULL');
-      } else if (folderId && folderId.length === 36) {
-        tagWheres.push(`file."folderId" = $${tagIdx++}`);
-        tagParams.push(folderId);
-      }
-      const tagWhere = tagWheres.join(' AND ');
-
-      if (tagIds.length > 1) {
-        tagParams.push(tagIds.length);
-        const res = await databaseRawQuery(this.fileRepository.manager,
-          `SELECT COUNT(*) AS cnt FROM (
-            SELECT 1 FROM files file
-            INNER JOIN file_tags ft ON ft."fileId" = file.id
-            WHERE ${tagWhere}
-            GROUP BY file.id HAVING COUNT(DISTINCT ft."tagId") = $${tagIdx}
-          ) sub`,
-          tagParams,
-        );
-        total = parseInt(res[0]?.cnt || '0', 10);
-      } else {
-        const res = await databaseRawQuery(this.fileRepository.manager,
-          `SELECT COUNT(*) AS cnt FROM files file
-          INNER JOIN file_tags ft ON ft."fileId" = file.id
-          WHERE ${tagWhere}`,
-          tagParams,
-        );
-        total = parseInt(res[0]?.cnt || '0', 10);
-      }
-    } else {
-      const countQb = this.fileRepository.createQueryBuilder('file').where(where);
-      if (keyword) {
-        countQb.andWhere('LOWER(file.originalName) LIKE :keyword', { keyword: `%${escapeLike(keyword.toLowerCase())}%` });
-      }
-      total = await countQb.getCount();
-    }
-
-    const files = entities.map((entity, i) => ({
-      ...entity,
-      hasPassword: raw[i]?.file_hasPassword === true,
-    } as File & { hasPassword: boolean }));
-
-    // 批量加载所有文件的标签
-    const fileIds = files.map(f => f.id);
-    if (fileIds.length > 0) {
-      const tagRows = await databaseRawQuery(this.fileRepository.manager,
-        `SELECT ft."fileId", t.id, t.name, t.color, t."userId", t."createdAt"
-         FROM file_tags ft
-         INNER JOIN tags t ON t.id = ft."tagId"
-         WHERE ft."fileId" IN (${fileIds.map((_, i) => `$${i + 1}`).join(', ')})`,
-        fileIds,
-      );
-      const tagsMap = new Map<string, { id: string; name: string; color: string }[]>();
-      for (const row of tagRows) {
-        if (!tagsMap.has(row.fileId)) tagsMap.set(row.fileId, []);
-        tagsMap.get(row.fileId)!.push({ id: row.id, name: row.name, color: row.color });
-      }
-      for (const file of files) {
-        (file as any).tags = tagsMap.get(file.id) || [];
-      }
-    }
-
-    // 游标模式下计算 nextCursor（结果数达到 limit 表示可能还有更多）
-    let nextCursor: string | null = null;
-    if (files.length === limit) {
-      const lastFile = files[files.length - 1];
-      nextCursor = encodeCursor(lastFile.createdAt, lastFile.id);
-    }
-
-    return { files, total, nextCursor };
-  }
-
-  /**
-   * 统一权限校验：登录用户只能读取自己的文件，管理员可读取所有文件。
-   * API Key 认证请求一律视为普通用户（owner-only），即使关联账号是管理员。
-   */
   private async assertFileReadable(file: File, user: User): Promise<void> {
     // M6 拆分：判定实现上移到 common/utils/file-permissions（与访问控制服务共用）
     return assertFileReadable(file, user);
@@ -1970,11 +1247,17 @@ export class FileService implements OnModuleInit {
   }
 
   /**
-   * 查询文件是否已有正式本地缓存。
-   * 供前端在视频预览前判断冷资源单连接策略：未缓存时不走动态分片，
-   * 播放期间钳制 seek；缓存完成后恢复 Range 跳转。
+   * 查询文件是否已有可随机读的数据源。
+   * 供前端在视频预览前判断是否走动态分片：未就绪时钳制 seek，就绪后恢复 Range 跳转。
+   *
+   * `remote`：Google 缓存副本已就绪。它同样支持 Range 真随机读（见
+   * `tryOpenGDriveCacheRange`），因此与 `cached` 一样必须解除前端的多段钳制——
+   * 只改后端取流而不改这里，浏览器仍然单连接，收益拿不到。
    */
-  async getCacheStatus(id: string, user: User): Promise<{ status: 'cached' | 'cold'; cached: boolean }> {
+  async getCacheStatus(
+    id: string,
+    user: User,
+  ): Promise<{ status: 'cached' | 'remote' | 'cold'; cached: boolean }> {
     const file = await this.fileRepository.findOne({
       where: { id, isDeleted: false },
     });
@@ -1984,402 +1267,37 @@ export class FileService implements OnModuleInit {
     }
 
     await this.assertFileReadable(file, user);
-    const cached = this.isFileCached(id);
-    return { status: cached ? 'cached' : 'cold', cached };
+    if (await this.isFileCached(id)) return { status: 'cached', cached: true };
+    if (this.isRemoteRangeReady(file)) return { status: 'remote', cached: true };
+    return { status: 'cold', cached: false };
+  }
+
+  /** Google 缓存副本是否可承接真 Range 随机读（判据与 tryOpenGDriveCacheRange 保持一致） */
+  isRemoteRangeReady(file: Pick<File, 'gdriveCacheStatus' | 'gdriveCacheAccountId' | 'gdriveCacheObjectRef'>): boolean {
+    return Boolean(
+      this.storageRouter
+      && file.gdriveCacheStatus === 'ready'
+      && file.gdriveCacheAccountId
+      && file.gdriveCacheObjectRef,
+    );
   }
 
   /** 仅查缓存路径，不做用户权限断言（分享链路复用）。 */
-  isFileCached(fileId: string): boolean {
-    return this.fileCacheService.getCachedPath(fileId) !== null;
+  async isFileCached(fileId: string): Promise<boolean> {
+    return (await this.fileCacheService.getCachedPath(fileId)) !== null;
   }
 
-  /**
-   * 请求删除文件（延迟删除机制）：
-   * 1. 前端立即标记文件为"删除中"并停止访问
-   * 2. 后端将文件标记为已删除，进入 7 天等待期
-   * 3. 等待期内可调用 restoreDelete() 恢复
-   * 4. 请求后 10 分钟内不可重复请求删除（冷却窗口）
-   * 5. 7 天后定时任务执行永久删除
-   */
-  async delete(id: string, user: User): Promise<{ status: string; scheduledAt?: Date }> {
-    // 先查找文件（无论是否已删除）
-    const file = await this.fileRepository.findOne({
-      where: { id },
-    });
-
-    if (!file) {
-      throw new NotFoundException('文件不存在');
-    }
-
-    this.assertFileWritable(file, user);
-
-    const now = new Date();
-
-    // 文件已被管理员删除 → 普通用户/API Key 不可操作
-    if (file.isDeleted && file.deletedByAdmin) {
-      if (!hasAdminPrivileges(user)) {
-        throw new ForbiddenException('该文件由管理员删除，请联系管理员处理');
-      }
-      // 管理员可以直接强制删除
-      await this.forceDelete(id, user);
-      return { status: 'permanently_deleted' };
-    }
-
-    // 文件已处于待删除状态（自主删除）
-    if (file.isDeleted) {
-      return {
-        status: 'already_deleted',
-        scheduledAt: file.deleteScheduledAt || undefined,
-      };
-    }
-
-    // 检查冷却窗口：10 分钟内不可重复请求
-    if (file.deleteCooldownUntil && now < file.deleteCooldownUntil) {
-      const remainingSeconds = Math.ceil((file.deleteCooldownUntil.getTime() - now.getTime()) / 1000);
-      throw new BadRequestException(`删除请求过于频繁，请 ${remainingSeconds} 秒后再试`);
-    }
-
-    // 标记删除状态（用户自主删除，非管理员操作）
-    file.isDeleted = true;
-    file.deletedByAdmin = false;
-    file.deleteRequestedAt = now;
-    file.deleteScheduledAt = new Date(now.getTime() + FILE_DELETE_GRACE_MS);
-    file.deleteCooldownUntil = new Date(now.getTime() + FILE_DELETE_COOLDOWN_MS);
-    // v1.2.6：软删除与统一命名空间名称释放同事务（进入回收站即释放名称）
-    await this.fileRepository.manager.transaction(async (manager) => {
-      await manager.getRepository(File).save(file);
-      await this.namespaceService.release(manager, { entityType: 'file', entityId: id });
-    });
-
-    // 审计日志：文件请求删除
-    this.auditService.log({
-      action: 'file_delete_request',
-      userId: user.id,
-      resourceType: 'file',
-      resourceId: id,
-      metadata: { filename: file.originalName, scheduledAt: file.deleteScheduledAt.toISOString() },
-    });
-
-    return { status: 'pending', scheduledAt: file.deleteScheduledAt };
-  }
-
-  /**
-   * 恢复已请求删除的文件（在 7 天等待期内）
-   */
-  async restoreDelete(id: string, user: User): Promise<void> {
-    const file = await this.fileRepository.findOne({
-      where: { id, isDeleted: true },
-    });
-
-    if (!file) {
-      throw new NotFoundException('文件不存在或未被标记为删除');
-    }
-
-    if (!file.deleteRequestedAt) {
-      throw new BadRequestException('该文件未处于待删除状态');
-    }
-
-    // 管理员删除的文件，普通用户/API Key 不可恢复
-    if (file.deletedByAdmin && !hasAdminPrivileges(user)) {
-      throw new ForbiddenException('该文件由管理员删除，普通用户不可恢复。请联系管理员处理');
-    }
-
-    this.assertFileWritable(file, user);
-
-    const now = new Date();
-    // 如果已过 scheduledAt，文件已被永久删除
-    if (file.deleteScheduledAt && now >= file.deleteScheduledAt) {
-      throw new BadRequestException('删除等待期已过，文件已永久删除');
-    }
-
-    // G2-08：恢复与清扫（sweepPendingDeletions）存在竞态 —— 清扫可能在 restore 的
-    // save 前删除行，导致 save 退化为 INSERT（重新插入一条幽灵记录）。
-    // 改为事务内锁定行 + 条件 UPDATE：仅在记录仍存在且仍为待删除态时更新，
-    // affected=0 表示清扫已删除该行，此时抛出"已永久删除"，绝不再 INSERT。
-    try {
-      await this.fileRepository.manager.transaction(async (manager) => {
-        const locked = await manager.getRepository(File).findOne({
-          where: { id, isDeleted: true },
-          ...databasePessimisticWriteLock(),
-        });
-        if (!locked) {
-          throw new BadRequestException('删除等待期已过，文件已永久删除');
-        }
-        const updated = await manager.getRepository(File)
-          .createQueryBuilder()
-          .update()
-          .set({
-            isDeleted: false,
-            deletedByAdmin: false,
-            deleteRequestedAt: null,
-            deleteScheduledAt: null,
-            deleteCooldownUntil: null,
-          })
-          .where('id = :id', { id })
-          .andWhere('isDeleted = true')
-          .execute();
-        if (!updated.affected) {
-          throw new BadRequestException('删除等待期已过，文件已永久删除');
-        }
-        // v1.2.6：恢复时重新占用统一命名空间名称；与现存文件/文件夹重名即失败回滚。
-        // N3：必须走完整 acquire——升级前已软删的实体没有名称行，仅 reactivateMany
-        // 的 UPDATE 命中 0 行且静默成功，恢复后会出现重名（唯一约束失效）。
-        await this.namespaceService.acquire(manager, {
-          ownerId: file.uploaderId,
-          folderId: file.folderId,
-          name: file.originalName,
-          entityType: 'file',
-          entityId: id,
-        });
-      });
-    } catch (error: unknown) {
-      if (isDatabaseUniqueViolation(error)) {
-        throw new BadRequestException('恢复失败：当前目录已存在同名文件或文件夹，请先处理重名');
-      }
-      throw error;
-    }
-
-    // 审计日志：文件恢复
-    this.auditService.log({
-      action: 'file_restore',
-      userId: user.id,
-      resourceType: 'file',
-      resourceId: id,
-      metadata: { filename: file.originalName },
-    });
-  }
-
-  /**
-   * 强制永久删除本站文件记录，不等待 7 天冷静期。
-   *
-   * 冷静期规则（v1.2.6）：
-   * - 普通用户/API Key：仅可强删自己的、已软删除的文件，且距删除请求（deleteRequestedAt）
-   *   已满 FILE_FORCE_DELETE_WAIT_MS（1 分钟）。未软删、管理员删除的文件、等待未满均拒绝。
-   * - 管理员：沿用两阶段删除语义（先标记删除、再次调用立即强删），不受 1 分钟等待限制。
-   *
-   * 不调用 Telegram deleteMessage：当前仅保存 file_id，且引用副本可能共享远端对象。
-   */
-  async forceDelete(id: string, user: User): Promise<void> {
-    const isAdmin = hasAdminPrivileges(user);
-    const file = await this.fileRepository.manager.transaction(async (manager) => {
-      const repo = manager.getRepository(File);
-      const file = await repo.findOne({ where: { id }, ...databasePessimisticWriteLock() });
-      if (!file) throw new NotFoundException('文件不存在');
-      this.assertFileWritable(file, user);
-      if (isAdmin) {
-        // 管理员强删要求文件已进入待删除状态（两阶段删除第二步）
-        if (!file.isDeleted) {
-          throw new BadRequestException('文件未处于待删除状态，请先执行删除操作');
-        }
-      } else {
-        // 普通用户/API Key：必须已软删且非管理员删除，并等待冷静期满 1 分钟
-        if (!file.isDeleted) {
-          throw new BadRequestException('请先将文件移入回收站，再执行强制删除');
-        }
-        if (file.deletedByAdmin) {
-          throw new ForbiddenException('该文件由管理员删除，请联系管理员处理');
-        }
-        if (file.deleteRequestedAt) {
-          const elapsedMs = Date.now() - file.deleteRequestedAt.getTime();
-          if (elapsedMs < FILE_FORCE_DELETE_WAIT_MS) {
-            const remainingSeconds = Math.ceil((FILE_FORCE_DELETE_WAIT_MS - elapsedMs) / 1000);
-            throw new BadRequestException(
-              `强制删除需等待 ${FILE_FORCE_DELETE_WAIT_MS / MS_PER_SECOND} 秒，请 ${remainingSeconds} 秒后再试`,
-            );
-          }
-        }
-      }
-
-      await manager.getRepository(FileAccessLog).delete({ fileId: id });
-      // v1.2.6：物理删除同时移除统一命名空间名称行（软删时已释放，此处幂等清理）
-      await this.namespaceService.remove(manager, { entityType: 'file', entityId: id });
-      const snapshot = { ...file } as File;
-      await repo.remove(file);
-      return snapshot;
-    });
-
-    // 数据库删除成功后再清理可重建的本地衍生数据。
-    this.deleteLocalThumbnail(file);
-    this.fileCacheService.invalidate(id);
-
-    // 非 TG 后端：DB 删除成功后经共享引用检查 best-effort 清理远端对象（TG 维持不删现状）
-    void this.cleanupNonTelegramObject(file);
-    void this.cleanupGDriveCacheObject(file);
-
-    // 审计日志：按实际操作者区分管理员强删与用户自助强删
-    await this.auditService.logAwait({
-      action: isAdmin ? 'file_delete_by_admin' : 'file_force_delete',
-      userId: user.id,
-      resourceType: 'file',
-      resourceId: id,
-      metadata: { filename: file.originalName, forced: true },
-    });
-  }
-
-  /**
-   * 每小时清理具备完整删除时间链且已到期的软删除文件。
-   * 必须同时满足 isDeleted=true、deleteRequestedAt 非空、
-   * deleteScheduledAt 非空且计划时间已到；异常残缺记录绝不永久删除。
-   */
-  @Cron(CronExpression.EVERY_HOUR)
-  async sweepPendingDeletions(): Promise<number> {
-    const now = new Date();
-
-    const batchSize = 100;
-    let deletedCount = 0;
-    let lastId: string | null = null;
-    let iterations = 0;
-    const maxIterations = 10000; // 安全护栏，防止异常数据导致死循环
-
-    // 分页（按 id 游标推进）拉取待删除文件，避免一次性载入全部软删文件导致 OOM
-    while (iterations++ < maxIterations) {
-      const qb = this.fileRepository
-        .createQueryBuilder('file')
-        .where('file.isDeleted = true')
-        // 永久删除必须具备完整时间链，禁止仅凭 isDeleted/updatedAt 推断。
-        .andWhere('file.deleteRequestedAt IS NOT NULL')
-        .andWhere('file.deleteScheduledAt IS NOT NULL')
-        .andWhere('file.deleteScheduledAt <= :now', { now })
-        .orderBy('file.id', 'ASC')
-        .take(batchSize);
-      if (lastId) {
-        qb.andWhere('file.id > :lastId', { lastId });
-      }
-
-      const batch = await qb.getMany();
-      if (batch.length === 0) break;
-
-      for (const file of batch) {
-        // 在 remove() 前保存标识：TypeORM 成功移除后可能清空传入实体的主键。
-        const fileId = file.id;
-        // 无论成功失败都推进游标：失败的文件留待下次定时任务重试，不阻塞本批后续文件
-        lastId = fileId;
-        try {
-          // 删除前再次确认记录仍处于到期删除状态，避免批次处理期间状态变化后继续误删。
-          const stillPending = await this.fileRepository
-            .createQueryBuilder('pendingFile')
-            .where('pendingFile.id = :fileId', { fileId })
-            .andWhere('pendingFile.isDeleted = true')
-            .andWhere('pendingFile.deleteRequestedAt IS NOT NULL')
-            .andWhere('pendingFile.deleteScheduledAt IS NOT NULL')
-            .andWhere('pendingFile.deleteScheduledAt <= :now', { now })
-            .getOne();
-          if (!stillPending) {
-            this.logger.warn(`跳过状态已变化或不再到期的文件: ${file.originalName} (${fileId})`);
-            continue;
-          }
-
-          // telegramFileId 是 file_id，不是 deleteMessage 所需的 message_id；且引用复制会共享
-          // 同一远端对象。永久删除这里只移除本站元数据，不误删 Telegram 远端消息。
-          const removed = await this.fileRepository.manager.transaction(async (manager) => {
-            const lockedFile = await manager.getRepository(File).findOne({
-              where: { id: fileId },
-              ...databasePessimisticWriteLock(),
-            });
-            if (
-              !lockedFile ||
-              !lockedFile.isDeleted ||
-              !lockedFile.deleteRequestedAt ||
-              !lockedFile.deleteScheduledAt ||
-              lockedFile.deleteScheduledAt > now
-            ) {
-              return false;
-            }
-            await manager.getRepository(FileAccessLog).delete({ fileId });
-            // v1.2.6：物理删除同时移除统一命名空间名称行（软删时已释放，幂等清理）
-            await this.namespaceService.remove(manager, { entityType: 'file', entityId: fileId });
-            await manager.getRepository(File).remove(lockedFile);
-            return true;
-          });
-          if (!removed) {
-            this.logger.warn(`跳过事务复核后不再到期的文件: ${file.originalName} (${fileId})`);
-            continue;
-          }
-          this.deleteLocalThumbnail(file);
-          this.fileCacheService.invalidate(fileId);
-          // 非 TG 后端：经共享引用检查 best-effort 清理远端对象（失败只告警，不影响删除结论）
-          void this.cleanupNonTelegramObject(file);
-          void this.cleanupGDriveCacheObject(file);
-          deletedCount++;
-          await this.auditService.logAwait({
-            action: 'file_delete',
-            userId: file.uploaderId,
-            resourceType: 'file',
-            resourceId: fileId,
-            metadata: {
-              filename: file.originalName,
-              source: 'scheduled_sweep',
-              requestedAt: file.deleteRequestedAt?.toISOString(),
-              scheduledAt: file.deleteScheduledAt?.toISOString(),
-              deletedByAdmin: file.deletedByAdmin,
-            },
-          });
-          this.logger.log(`已永久删除文件数据库记录: ${file.originalName} (${fileId})`);
-        } catch (error: unknown) {
-          const errMsg = error instanceof Error ? error.message : '未知错误';
-          this.logger.warn(
-            `清除文件数据库记录失败，保留记录待下次重试: ${file.originalName} (${fileId}), 错误: ${errMsg}`,
-          );
-        }
-      }
-
-      if (batch.length < batchSize) break; // 已是最后一批
-    }
-
-    return deletedCount;
-  }
-
-  // ---------- 访问策略变更（M6 拆分：实现见 FileAccessControlService） ----------
-
-  async updateAccessType(id: string, accessType: FileAccessType, user: User): Promise<void> {
-    return this.accessControl.updateAccessType(id, accessType, user);
+  /** 按 id 判断远端副本能否承接真 Range（分享链路复用，不重复取实体）。 */
+  async isRemoteRangeReadyById(fileId: string): Promise<boolean> {
+    const file = await this.fileRepository.findOne({ where: { id: fileId, isDeleted: false } });
+    return file ? this.isRemoteRangeReady(file) : false;
   }
 
   async updateAccessCount(id: string, maxAccessCount: number, user: User): Promise<void> {
-    // 次数上限来自本服务的配置热更新（FILE_ACCESS_COUNT_MAX），显式传入以保持单一来源
+    // A-30 复核后刻意保留：这不是纯转发——它把本服务热更新的 FILE_ACCESS_COUNT_MAX
+    // 绑定进调用，accessControl 自身不读配置（见其 updateAccessCount 注释）。
+    // 移到控制器会复制热更新来源，违反单一来源约定。
     return this.accessControl.updateAccessCount(id, maxAccessCount, user, this.accessCountMax);
-  }
-
-  async setPassword(id: string, password: string, user: User): Promise<void> {
-    return this.accessControl.setPassword(id, password, user);
-  }
-
-  async updateExpires(id: string, expiresIn: number | null, user: User): Promise<void> {
-    return this.accessControl.updateExpires(id, expiresIn, user);
-  }
-
-  // ---------- 访问校验与防爆破（M6 拆分：实现见 FileAccessControlService） ----------
-
-  async verifyPassword(id: string, password: string): Promise<boolean> {
-    return this.accessControl.verifyPassword(id, password);
-  }
-
-  /**
-   * 检查文件访问约束并递增计数器，返回是否允许访问
-   */
-  async checkAndIncrementAccess(id: string): Promise<{ allowed: boolean; reason?: string }> {
-    return this.accessControl.checkAndIncrementAccess(id);
-  }
-
-  async hasPassword(id: string): Promise<boolean> {
-    return this.accessControl.hasPassword(id);
-  }
-
-  async isPrivateFile(id: string): Promise<boolean> {
-    return this.accessControl.isPrivateFile(id);
-  }
-
-  async isIPBanned(ip: string): Promise<{ banned: boolean; message?: string }> {
-    return this.accessControl.isIPBanned(ip);
-  }
-
-  /**
-   * 记录失败的密码尝试
-   * 每5次错误 → 封禁1小时
-   * 1小时内被封禁5次 → 升级为封禁6小时
-   */
-  async recordFailedPasswordAttempt(ip: string): Promise<void> {
-    return this.accessControl.recordFailedPasswordAttempt(ip);
   }
 
   /**
@@ -2541,13 +1459,6 @@ export class FileService implements OnModuleInit {
   }
 
   /**
-   * 生成高清视频封面（委托 ThumbnailService，保持公开 API 不变）。
-   */
-  async generateAndSaveHdVideoCover(file: File): Promise<void> {
-    return this.thumbnailService.generateAndSaveHdVideoCover(file);
-  }
-
-  /**
    * 生成图片缩略图（委托 ThumbnailService，保持公开 API 不变）。
    */
   async generateAndSaveThumbnail(
@@ -2558,21 +1469,6 @@ export class FileService implements OnModuleInit {
   }
 
   /**
-   * 启动扫描补齐缺失缩略图（委托 ThumbnailService，保持公开 API 不变）。
-   */
-  async syncMissingThumbnails(): Promise<void> {
-    return this.thumbnailService.syncMissingThumbnails();
-  }
-
-  /**
-   * 删除本地缩略图文件（委托 ThumbnailService，保持公开 API 不变）。
-   */
-  deleteLocalThumbnail(file: File): void {
-    this.thumbnailService.deleteLocalThumbnail(file);
-  }
-
-
-  /**
    * R5：已 error 文件在所有读取入口统一抛 410，避免各自复制错误文本与状态判定。
    * 判定点必须在提交响应头之前（各流式入口在组装响应前调用）。
    */
@@ -2580,6 +1476,32 @@ export class FileService implements OnModuleInit {
     if (file.status === 'error') {
       throw new GoneException('文件已不可用');
     }
+  }
+
+  /**
+   * A-16：Range 入口共用的「取文件 + 版本 ETag + If-Range 判定」。
+   *
+   * 返回 null 表示 If-Range 不匹配，调用方应回退全量 200。
+   * **刻意不含授权与 processing 判定**：各入口的授权顺序与 processing 语义不同
+   * （公开媒体允许「processing 但已有热缓存」），把它们塞进公共 helper 会改变
+   * 416/403/400 的优先级与可服务集合。此处只收敛逐字重复的机械部分。
+   */
+  private async loadRangeTarget(
+    id: string,
+    ifRange?: string,
+  ): Promise<{ file: File; etag: string } | null> {
+    const file = await this.fileRepository.findOne({ where: { id, isDeleted: false } });
+    if (!file) throw new NotFoundException('文件不存在');
+    const etag = buildFileVersionETag(file);
+    if (ifRange && !matchesIfRange(ifRange, etag)) return null;
+    return { file, etag };
+  }
+
+  /** A-16：Range 解析共用出口——非法/越界统一 416，不静默回退 200 */
+  private parseRangeOr416(rangeHeader: string, total: number): { start: number; end: number } {
+    const parsed = parseByteRange(rangeHeader, total);
+    if (!parsed.ok) throw new RangeNotSatisfiableException(total);
+    return parsed.range;
   }
 
   /**
@@ -2616,7 +1538,7 @@ export class FileService implements OnModuleInit {
       throw new BadRequestException('文件大小无效');
     }
     this.assertFileUsable(file);
-    if (file.status === 'processing' && !this.fileCacheService.getCachedPath(file.id)) {
+    if (file.status === 'processing' && !(await this.fileCacheService.getCachedPath(file.id))) {
       throw new BadRequestException('文件正在处理中，请稍后刷新重试');
     }
 
@@ -2653,8 +1575,10 @@ export class FileService implements OnModuleInit {
       // 否则动态跟随全局配置（默认构建缓存路径不带头，容量准备期间翻转进入无缓存早退分支则带头）。
       const forceNoCache = noCache && !this.fileCacheService.isNoCacheMode();
       const fetch = async () => {
-        const result = await this.openSourceStream(file, expectedSize, {
+        const result = await this.sourceRouter.openSourceStream(file, expectedSize, {
           noCache: this.fileCacheService.isNoCacheMode() || forceNoCache,
+          // 协调器已持有同权重租约：禁止 user 路径重复申请（见 openSourceStream 的租约契约）
+          upstreamLeaseHeld: true,
         });
         recoveredInfo = result.info;
         return result;
@@ -2777,19 +1701,13 @@ export class FileService implements OnModuleInit {
 
     await this.assertFileReadable(file, user);
 
-    // 原子递增访问计数（先扣次数，再拉取文件，避免拉取成功但计数失败）
-    const updateResult = await this.fileRepository
-      .createQueryBuilder()
-      .update(File)
-      .set({ currentAccessCount: () => 'currentAccessCount + 1' })
-      .where('id = :id', { id })
-      .andWhere('(maxAccessCount <= 0 OR currentAccessCount < maxAccessCount)')
-      .andWhere('isDeleted = false')
-      .execute();
-
-    if (updateResult.affected === 0) {
-      throw new ForbiddenException('访问次数已用尽或文件不存在');
+    // A-01：配额执行以 ShareLink 为唯一权威，File.currentAccessCount 降级为统计镜像。
+    // 先扣次数再拉取文件，避免拉取成功但计数失败。
+    const access = await this.accessControl.enforceAccessConstraints(file);
+    if (!access.allowed) {
+      throw new ForbiddenException(access.reason || '访问次数已用尽或文件不存在');
     }
+    await this.accessControl.bumpAccessStats(id);
 
     const { stream } = await this.getDownloadStream(file, opts);
 
@@ -2814,6 +1732,46 @@ export class FileService implements OnModuleInit {
     return { stream, contentType: mimeType, filename, size: Number(file.size), accessLogId };
   }
 
+  /**
+   * Google 缓存副本的 Range 直链中转（免本地磁盘缓存）。
+   *
+   * 四个 Range 入口（下载 / 公开媒体 / 预览 / 分享预览）共用：远端驱动原生支持
+   * Range 真随机读，命中时**不需要**先顺序回源整个文件。取流失败一律返回 null
+   * 交由调用方平滑降级到本地缓存/Telegram 回源，绝不因此拒绝请求。
+   *
+   * 命中与降级都必须计数——降级是静默的，否则无法区分「没接通」与「接通了但
+   * 账号繁忙」。
+   */
+  private async tryOpenGDriveCacheRange(file: File, start: number, end: number): Promise<Readable | null> {
+    if (
+      !this.storageRouter
+      || file.gdriveCacheStatus !== 'ready'
+      || !file.gdriveCacheAccountId
+      || !file.gdriveCacheObjectRef
+    ) {
+      return null;
+    }
+    try {
+      const opened = await this.storageRouter.openDownloadStream({
+        backendType: 'gdrive',
+        accountId: file.gdriveCacheAccountId,
+        objectRef: file.gdriveCacheObjectRef,
+        range: { start, end },
+        expectedSize: Number(file.size),
+      });
+      this.gdriveRangeHits += 1;
+      // 成功取得免本地缓存的远端 Range 流：立即释放可能由两阶段下载任务票据交接给本会话的磁盘预约
+      this.fileCacheService.releaseHandedOffDownloadReservation(file.id, file.uploadVersion);
+      return opened.stream;
+    } catch (err) {
+      this.gdriveRangeFallbacks += 1;
+      this.logger.warn(
+        `文件 ${file.id} 命中 Google 缓存但 Range 取流失败，平滑降级至本地回源: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+  }
+
   /** 为 Range 提供统一的 Telegram 回源函数：无缓存走 spool，正式缓存走 build。 */
   private async getRangeDownloadStream(
     file: File,
@@ -2824,33 +1782,14 @@ export class FileService implements OnModuleInit {
     const expectedSize = Number(file.size);
 
     // Google 缓存模式 Range 直链中转：若持有 ready 的 GDrive 缓存副本，直接中转 Range 流，免本地磁盘缓存
-    if (
-      this.storageRouter
-      && file.gdriveCacheStatus === 'ready'
-      && file.gdriveCacheAccountId
-      && file.gdriveCacheObjectRef
-    ) {
-      try {
-        const opened = await this.storageRouter.openDownloadStream({
-          backendType: 'gdrive',
-          accountId: file.gdriveCacheAccountId,
-          objectRef: file.gdriveCacheObjectRef,
-          range: { start, end },
-          expectedSize,
-        });
-        // 成功取得免本地缓存的远端 Range 流：立即释放可能由两阶段下载任务票据交接给本会话的磁盘预约
-        this.fileCacheService.releaseHandedOffDownloadReservation(file.id, file.uploadVersion);
-        return opened.stream;
-      } catch (err) {
-        this.logger.warn(
-          `文件 ${file.id} 命中 Google 缓存但 Range 取流失败，平滑降级至本地回源: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
+    const gdrive = await this.tryOpenGDriveCacheRange(file, start, end);
+    if (gdrive) return gdrive;
 
     const forceNoCache = noCache && !this.fileCacheService.isNoCacheMode();
-    const fetchFn = async () => this.openSourceStream(file, expectedSize, {
+    const fetchFn = async () => this.sourceRouter.openSourceStream(file, expectedSize, {
       noCache: this.fileCacheService.isNoCacheMode() || forceNoCache,
+      // 协调器已持有同权重租约：禁止 user 路径重复申请（见 openSourceStream 的租约契约）
+      upstreamLeaseHeld: true,
     });
     const stream = await this.fileCacheService.getOrCacheRangeStream(
       file.id, expectedSize, start, end, fetchFn,
@@ -2877,13 +1816,10 @@ export class FileService implements OnModuleInit {
     accessLogId?: string;
     etag?: string;
   } | null> {
-    const file = await this.fileRepository.findOne({
-      where: { id, isDeleted: false },
-    });
-    if (!file) throw new NotFoundException('文件不存在');
+    const target = await this.loadRangeTarget(id, opts?.ifRange);
+    if (!target) return null;
+    const { file } = target;
 
-    const etag = buildFileVersionETag(file);
-    if (opts?.ifRange && !matchesIfRange(opts.ifRange, etag)) return null;
     await this.assertFileReadable(file, user);
 
     this.assertFileUsable(file);
@@ -2895,12 +1831,7 @@ export class FileService implements OnModuleInit {
     const total = Number(file.size);
     // 严格单 Range 解析：closed/open-ended/suffix；非法/越界统一 416，
     // 不再静默回退 200，避免垃圾 Range 与错误 Content-Length 组合的解析问题。
-    const parsed = parseByteRange(rangeHeader, total);
-    if (!parsed.ok) {
-      throw new RangeNotSatisfiableException(total);
-    }
-    const start = parsed.range.start;
-    const actualEnd = parsed.range.end;
+    const { start, end: actualEnd } = this.parseRangeOr416(rangeHeader, total);
 
     // 缓存命中走本地文件；冷资源/无缓存走 spool/build，均保持 Range。
     const chunkSize = actualEnd - start + 1;
@@ -2916,21 +1847,14 @@ export class FileService implements OnModuleInit {
     const lastDedup = this.rangeQuotaDedup.get(dedupKey);
     const shouldConsume = !lastDedup || now - lastDedup >= FileService.RANGE_QUOTA_DEDUP_MS;
     if (shouldConsume) {
-      // 原子访问计数：与完整下载路径一致，强制 maxAccessCount 上限并校验 affected，
-      // 防止受限文件被无限次范围下载绕过。
-      const updateResult = await this.fileRepository
-        .createQueryBuilder()
-        .update(File)
-        .set({ currentAccessCount: () => '"currentAccessCount" + 1' })
-        .where('id = :id', { id })
-        .andWhere('("maxAccessCount" <= 0 OR "currentAccessCount" < "maxAccessCount")')
-        .andWhere('"isDeleted" = false')
-        .execute();
-
-      if (updateResult.affected === 0) {
+      // A-01：与全量下载同一权威（ShareLink）。File 侧只递增统计镜像，
+      // 不再参与上限判定，防止受限文件被无限次范围下载绕过。
+      const access = await this.accessControl.enforceAccessConstraints(file);
+      if (!access.allowed) {
         readStream.destroy();
-        throw new ForbiddenException('访问次数已用尽或文件不存在');
+        throw new ForbiddenException(access.reason || '访问次数已用尽或文件不存在');
       }
+      await this.accessControl.bumpAccessStats(id);
       // 记录本次扣次时间；Map 有界，超出容量即整体清空（低频操作，可接受）
       if (this.rangeQuotaDedup.size > 10_000) this.rangeQuotaDedup.clear();
       this.rangeQuotaDedup.set(dedupKey, now);
@@ -3035,19 +1959,13 @@ export class FileService implements OnModuleInit {
     if (mode === 'permanent') {
       // 公开链接承诺「任何人可访问」：文件遗留的密码/访问次数/时效约束会被
       // 旧公开链路（ensureLegacyPublicShare / checkAndIncrementAccess）继承或
-      // 拦截访客，转公开时一并显式清除（deprecated 字段语义：maxAccessCount<=0 不限）。
-      const hasLegacyConstraints = !!file.password
-        || (file.maxAccessCount ?? -1) > 0
-        || (file.expiresIn !== null && file.expiresIn !== undefined);
-      if (file.accessType !== FileAccessType.PUBLIC || hasLegacyConstraints) {
-        await this.fileRepository.update(id, {
-          accessType: FileAccessType.PUBLIC,
-          password: null,
-          maxAccessCount: -1,
-          currentAccessCount: 0,
-          expiresIn: null,
-          expiresStartAt: null,
-        });
+      // 拦截访客，转公开时一并显式清除。
+      //
+      // 必须走 accessControl：约束的执行点（assertShareUsable /
+      // enforceAccessConstraints）只读 legacy ShareLink，只改 File 表会让
+      // 永久链接继续索要密码或报「次数已用尽」。
+      const { clearedConstraints } = await this.accessControl.makePublicWithClearedConstraints(id, user);
+      if (clearedConstraints) {
         this.auditService.log({
           action: 'file_access_change',
           userId: user.id,
@@ -3055,7 +1973,7 @@ export class FileService implements OnModuleInit {
           resourceId: id,
           metadata: {
             accessType: FileAccessType.PUBLIC,
-            clearedLegacyConstraints: hasLegacyConstraints,
+            clearedLegacyConstraints: true,
             via: 'download-link',
           },
         });
@@ -3239,6 +2157,10 @@ export class FileService implements OnModuleInit {
       }
     }
 
+    // 约束权威在 legacy ShareLink：File 镜像可能因历史写入路径失真，
+    // 只读镜像会让「已设密码」的文件经公开直链零凭据访问。
+    await this.accessControl.rejectIfConstrainedForDirectAccess(file);
+
     const { stream, actualSize } = await this.getDownloadStream(file);
 
     let accessLogId: string | undefined;
@@ -3296,8 +2218,12 @@ export class FileService implements OnModuleInit {
     }
 
     // 3. 懒创建 ShareLink（如果不存在）——复制文件的遗留约束字段
+    // token 唯一索引覆盖软删行：转私有会软删该 legacy 行，token 仍被占用。
+    // 只查 isDeleted=false 会误判不存在 → INSERT 撞唯一键 → 回查仍空 → 404。
+    // 与 FileAccessControlService.ensureLegacyShare 同口径：按 token 查全量并复用。
+    // 这里能走到说明文件已是 PUBLIC（上方已校验），复用软删行不构成私有文件外泄。
     let shareLink = await this.shareLinkRepository.findOne({
-      where: { token: id, isDeleted: false },
+      where: { token: id },
     });
     if (!shareLink) {
       shareLink = this.shareLinkRepository.create({
@@ -3317,7 +2243,7 @@ export class FileService implements OnModuleInit {
       } catch {
         // 并发创建时可能触发唯一约束冲突，忽略——另一个请求已创建
         shareLink = await this.shareLinkRepository.findOne({
-          where: { token: id, isDeleted: false },
+          where: { token: id },
         });
       }
     }
@@ -3325,6 +2251,19 @@ export class FileService implements OnModuleInit {
     // 重校：并发创建/即时取消等边界下 shareLink 仍可能为空，避免带着空链接重定向
     if (!shareLink) {
       throw new NotFoundException('分享不存在或已被取消');
+    }
+
+    // 软删行必须真正恢复：本方法只在文件已校验为 PUBLIC 后走到这里，
+    // 而调用方随后 302 到 /s/<id>，那一跳查的是 isDeleted=false。
+    // 只查不恢复等于把「查不到」变成「查到了但下一跳 404」，行为一样是坏的。
+    // 与 ensureLegacyShare 的「刻意不复活」不冲突：那里文件可能是私有，这里必为公开。
+    if (shareLink.isDeleted || shareLink.status !== ShareLinkStatus.ACTIVE) {
+      await this.shareLinkRepository.update(
+        { id: shareLink.id },
+        { isDeleted: false, status: ShareLinkStatus.ACTIVE },
+      );
+      shareLink.isDeleted = false;
+      shareLink.status = ShareLinkStatus.ACTIVE;
     }
 
     return { file, shareLink };
@@ -3371,17 +2310,31 @@ export class FileService implements OnModuleInit {
     const total = Number(file.size);
     const etag = buildFileVersionETag(file);
     if (ifRange && !matchesIfRange(ifRange, etag)) return null;
-    const parsed = parseByteRange(rangeHeader, total);
     // 非法/越界统一 416（含正确 Content-Range）；语法性错误同样按不可满足处理，
     // 避免把垃圾 Range 悄悄回退为 200 造成客户端按完整长度解析出错。
-    if (!parsed.ok) {
-      throw new RangeNotSatisfiableException(total);
+    const { start, end } = this.parseRangeOr416(rangeHeader, total);
+
+    // Google 缓存副本优先：远端驱动原生支持 Range 随机读，无需先顺序回源整个文件
+    const gdrive = await this.tryOpenGDriveCacheRange(file, start, end);
+    if (gdrive) {
+      return {
+        stream: gdrive,
+        contentType: file.mimeType,
+        filename: ensureFileExtension(file.originalName, file.mimeType),
+        size: end - start + 1,
+        start,
+        end,
+        total,
+        accessLogId: await this.createPublicMediaAccessLog(file, ip),
+        etag,
+      };
     }
-    const { start, end } = parsed.range;
 
     const expectedSize = Number(file.size);
-    const fetchFn = () => this.openSourceStream(file, expectedSize, {
+    const fetchFn = () => this.sourceRouter.openSourceStream(file, expectedSize, {
       noCache: this.fileCacheService.isNoCacheMode(),
+      // 协调器已持有同权重租约：禁止 user 路径重复申请（见 openSourceStream 的租约契约）
+      upstreamLeaseHeld: true,
     });
     const stream = await this.fileCacheService.getOrCacheRangeStream(file.id, expectedSize, start, end, fetchFn, {
       contentVersion: file.uploadVersion,
@@ -3417,13 +2370,15 @@ export class FileService implements OnModuleInit {
   private async getPublicMediaFile(id: string): Promise<File> {
     const file = await this.fileRepository.findOne({ where: { id, isDeleted: false } });
     if (!file) throw new NotFoundException('媒体文件不存在');
+    // 终态优先于约束判定：已 error 的文件无论有无约束都应是 410，而不是 403。
+    this.assertFileUsable(file);
     if (file.accessType !== FileAccessType.PUBLIC) {
       throw new ForbiddenException('此文件为私有文件，不提供媒体直链');
     }
     // C-01 修复：公开 /media 直链只允许白名单内的安全位图与受支持音视频。
     // SVG、XML、HTML、脚本型内容及任何 MIME/魔数不一致的类型一律拒绝 inline，
     // 杜绝同源持久型 XSS 面。此阻断不可通过功能开关关闭。
-    if (!isSafePublicInlineContentType(file.mimeType || '')) {
+    if (!isSafePublicInlineContentType(file.mimeType || '', file.detectedExtension)) {
       throw new BadRequestException('该类型不支持媒体直链');
     }
     // G5-12：访问次数限制语义统一为 maxAccessCount > 0 表示「有限制」。
@@ -3433,6 +2388,9 @@ export class FileService implements OnModuleInit {
     if (file.password || file.maxAccessCount > 0) {
       throw new ForbiddenException('受密码或访问次数保护的文件不能使用媒体直链');
     }
+    // 约束权威在 legacy ShareLink：File 镜像可能滞后（例如用户经 PATCH /shares/:id
+    // 给该文件的 legacy 行设了密码），只读镜像会让媒体直链零凭据绕过密码。
+    await this.accessControl.rejectIfConstrainedForDirectAccess(file);
     // G5-12：清理冗余的过期判断死代码。
     // 原实现中一旦 expiresIn 非空，无论是否已过期最终都会抛异常（要么「已过期」，
     // 要么「限时不能直链」），即所有限时文件一律禁止永久媒体直链。
@@ -3440,8 +2398,7 @@ export class FileService implements OnModuleInit {
     if (file.expiresIn !== null && file.expiresIn !== undefined) {
       throw new ForbiddenException('限时文件不能使用永久媒体直链');
     }
-    this.assertFileUsable(file);
-    if (file.status === 'processing' && !this.fileCacheService.getCachedPath(file.id)) {
+    if (file.status === 'processing' && !(await this.fileCacheService.getCachedPath(file.id))) {
       throw new BadRequestException('文件正在处理中，请稍后刷新重试');
     }
     return file;
@@ -3550,11 +2507,9 @@ export class FileService implements OnModuleInit {
 
     // 文件已由 Multer 完整接收后，后台任务与原 HTTP 连接解耦；
     // 正常响应结束也会触发 request close，不能据此取消仍在进行的 Telegram 上传。
-    const abortController = new AbortController();
-    const cleanup = () => {};
 
     // 后台处理：不阻塞响应
-    this.processAsyncUpload(job.jobId, file, user, originalName, abortController.signal, cleanup, tagIds, folderId, overwriteFileId);
+    this.processAsyncUpload(job.jobId, file, user, originalName, tagIds, folderId, overwriteFileId, typeCheck.detectedExt ?? null);
     return { jobId: job.jobId, warning: '任务在内存中处理，进程重启会丢失' };
   }
 
@@ -3564,8 +2519,10 @@ export class FileService implements OnModuleInit {
    * @warning 任务存于内存（UploadJobService Map），进程崩溃或重启会丢失进行中的任务。
    *          如需持久化请迁移至 Bull 队列（项目已集成 @nestjs/bull）。
    *
-   * @param req Express Request，用于监听客户端连接关闭事件，
-   *            客户端断开后 30 秒未恢复则放弃 Telegram 上传任务
+   * @param _req 保留入参以兼容控制器调用位置。**不用于取消任务**：文件已由 Multer
+   *             完整接收，后台上传与 HTTP 连接解耦；正常响应结束同样会触发 request
+   *             close，据此取消会误杀合法上传。历史上此处曾承诺「客户端断开 30 秒
+   *             未恢复则放弃上传」，该行为从未实现，已删除该描述。
    */
   async uploadMultipleAsync(
     files: Express.Multer.File[],
@@ -3577,8 +2534,6 @@ export class FileService implements OnModuleInit {
 
     // 文件已由 Multer 完整接收后，后台任务与原 HTTP 连接解耦；
     // 正常响应结束也会触发 request close，不能据此取消仍在进行的 Telegram 上传。
-    const abortController = new AbortController();
-    const cleanup = () => {};
 
     setImmediate(async () => {
       const success: File[] = [];
@@ -3588,10 +2543,6 @@ export class FileService implements OnModuleInit {
         const file = files[i];
         const originalName = fixFilenameEncoding(file.originalname);
         try {
-          // 每个文件上传前检查是否已被放弃
-          if (abortController.signal.aborted) {
-            throw new Error('任务已被放弃（客户端连接断开）');
-          }
           const fileSample = this.uploadConfig.getFileSample(file);
           const typeCheck = await this.uploadConfig.isFileTypeAllowed(originalName, fileSample);
           if (!typeCheck.allowed) {
@@ -3604,15 +2555,11 @@ export class FileService implements OnModuleInit {
           }
           // M2/N1：tagIds 与文件行写入同事务，标签失败即整体回滚，不再产生幽灵失败。
           const uploadedFile = await this.uploadToTelegram(
-            file, user, originalName, abortController.signal, null, undefined, tagIds,
+            file, user, originalName, null, undefined, tagIds,
+            typeCheck.detectedExt ?? null,
           );
           success.push(uploadedFile);
         } catch (error: unknown) {
-          // 任务被放弃时直接退出循环
-          if (abortController.signal.aborted) {
-            this.logger.warn(`批量上传任务 ${job.jobId} 已被放弃，剩余 ${files.length - i} 个文件未处理`);
-            break;
-          }
           failed.push({
             name: originalName,
             reason: error instanceof Error ? error.message : '上传失败',
@@ -3624,58 +2571,40 @@ export class FileService implements OnModuleInit {
         });
       }
 
-      // 若任务已被放弃，processAsyncUpload 的清理逻辑会标记 failed，此处不覆盖
-      if (!abortController.signal.aborted) {
-        this.uploadJobService.updateJob(job.jobId, {
-          status: 'completed',
-          progress: 100,
-          result: { success, failed },
-        });
-      }
-      cleanup();
+      this.uploadJobService.updateJob(job.jobId, {
+        status: 'completed',
+        progress: 100,
+        result: { success, failed },
+      });
     });
 
     return { jobId: job.jobId, total: files.length, warning: '任务在内存中处理，进程重启会丢失' };
   }
 
-  getUploadJob(jobId: string): UploadJob | undefined {
-    return this.uploadJobService.getJob(jobId);
-  }
-
   /**
    * 后台处理单个文件上传到 Telegram
    *
-   * @param abortSignal 客户端连接断开 30 秒后触发 abort，中止上传
-   * @param cleanup 任务完成/失败时调用，清理 req 监听器和 timer
+   * A-11：原「断开 30s 放弃上传」管线从未接线（controller 永不 abort、cleanup 为空），
+   * 已整体移除；此处不再保留不可达的 signal/cleanup 形参。
    */
   private async processAsyncUpload(
     jobId: string,
     file: Express.Multer.File,
     user: User,
     originalName: string,
-    abortSignal?: AbortSignal,
-    cleanup: () => void = () => {},
     tagIds?: string[],
     folderId?: string | null,
     overwriteFileId?: string,
+    detectedExtension?: string | null,
   ): Promise<void> {
     try {
       this.uploadJobService.updateJob(jobId, { status: 'uploading' });
 
-      // 任务开始前检查是否已被放弃
-      if (abortSignal?.aborted) {
-        throw new Error('任务已被放弃');
-      }
-
       // M2/N1：tagIds 直接传入 uploadToTelegram，与文件行写入同事务，杜绝幽灵失败。
       const savedFile = await this.uploadToTelegram(
-        file, user, originalName, abortSignal, folderId, overwriteFileId, tagIds,
+        file, user, originalName, folderId, overwriteFileId, tagIds,
+        detectedExtension,
       );
-
-      // 完成前再次检查，避免连接断开后仍写入成功结果
-      if (abortSignal?.aborted) {
-        throw new Error('任务已被放弃');
-      }
 
       this.uploadJobService.updateJob(jobId, {
         status: 'completed',
@@ -3683,7 +2612,7 @@ export class FileService implements OnModuleInit {
         result: savedFile,
       });
     } catch (error: unknown) {
-      // 若任务已被放弃，setupAbortOnDisconnect 已标记 failed，此处不覆盖
+      // 任务已被其它路径标记 failed 时不覆盖（A-11：断开取消管线已移除，此处只防并发终态）
       const job = this.uploadJobService.getJob(jobId);
       if (job && job.status !== 'failed') {
         this.uploadJobService.updateJob(jobId, {
@@ -3691,24 +2620,21 @@ export class FileService implements OnModuleInit {
           error: error instanceof Error ? error.message : '上传失败',
         });
       }
-    } finally {
-      cleanup();
     }
   }
 
   /**
    * 上传文件到 Telegram 并保存数据库记录
    *
-   * @param abortSignal 透传到 Telegram axios 请求，支持中途取消
    */
   private async uploadToTelegram(
     file: Express.Multer.File,
     user: User,
     originalName: string,
-    abortSignal?: AbortSignal,
     folderId?: string | null,
     overwriteFileId?: string,
     tagIds?: string[],
+    detectedExtension?: string | null,
   ): Promise<File> {
     // GIF 文件加 .bin 后缀防止 Telegram 转码为 MP4（仅 TG 后端需要；非 TG 用 displayName 保留原名）
     const uploadName = file.mimetype === 'image/gif' ? originalName + '.bin' : originalName;
@@ -3720,7 +2646,6 @@ export class FileService implements OnModuleInit {
       openPoolStream: () => (useStream ? createReadStream(file.path) : Readable.from([file.buffer])),
       openLegacySource: () => (useStream ? createReadStream(file.path) : file.buffer),
       legacyKnownLength: useStream ? file.size : undefined,
-      signal: abortSignal,
     });
     const isNonTelegram = isRemoteStorageBackend(telegramFile.backendType);
     
@@ -3744,6 +2669,7 @@ export class FileService implements OnModuleInit {
           originalName,
           size: file.size,
           mimeType: file.mimetype,
+          detectedExtension: detectedExtension ?? null,
           user,
         }),
         'uploadToTelegram',
@@ -3756,7 +2682,7 @@ export class FileService implements OnModuleInit {
         // 失败只告警：副本清理绝不能阻断上传主流程（残留旧行由 purgeStale 兜底收敛）。
         // 跨后端覆盖（TG→非 TG）时旧 TG 副本同样必须作废，故无条件执行。
         try {
-          await this.fileCopies?.invalidateByOwner('file', overwritten.id, this.copyAccountIdOf(telegramFile.accountId));
+          await this.fileCopies?.invalidateByOwner('file', overwritten.id, copyAccountIdOf(telegramFile.accountId, this.configService));
         } catch (error) {
           this.logger.warn(
             `覆盖上传旧副本失效失败（file=${overwritten.id}，不影响上传结果）：${error instanceof Error ? error.message : String(error)}`,
@@ -3778,6 +2704,7 @@ export class FileService implements OnModuleInit {
       filename: isNonTelegram ? originalName : telegramFile.file_id,
       originalName: originalName,
       mimeType: file.mimetype,
+      detectedExtension: detectedExtension ?? null,
       size: file.size,
       telegramFileId: telegramFile.file_id,
       telegramFilePath: telegramFile.file_path || '',
@@ -3797,7 +2724,7 @@ export class FileService implements OnModuleInit {
       // 一旦失败会在文件已落库后抛出普通「上传失败」，形成「前端失败但文件真实存在」
       // 的幽灵失败（用户重复上传产生重复文件）。
       if (tagIds && tagIds.length > 0) {
-        await this.insertFileTags(manager, created.id, tagIds);
+        await this.fileTags.insertFileTags(manager, created.id, tagIds);
       }
       await this.namespaceService.acquire(manager, {
         ownerId: user.id,
@@ -3840,111 +2767,6 @@ export class FileService implements OnModuleInit {
     } else if (savedFile.mimeType?.startsWith('image/')) {
       await this.generateAndSaveThumbnail(savedFile);
     }
-  }
-
-  /**
-   * 设置文件标签（全量替换模式，事务内执行）
-   */
-  async setFileTags(fileId: string, user: User, tagIds: string[]): Promise<void> {
-    const file = await this.fileRepository.findOne({ where: { id: fileId } });
-    if (!file) {
-      throw new NotFoundException('文件不存在');
-    }
-
-    // 权限校验：文件所有者或管理员（API Key 一律按普通用户处理）
-    if (file.uploaderId !== user.id && !hasAdminPrivileges(user)) {
-      throw new ForbiddenException('无权操作此文件');
-    }
-
-    const uniqueTagIds = [...new Set(tagIds)].sort();
-
-    // 固定锁顺序：files → 排序后的 tags → file_tags，避免与父表级联删除形成环形等待。
-    await this.fileRepository.manager.transaction(async (manager) => {
-      const dbType = getDatabaseType();
-      const lockedFiles = await databaseQuery<Array<{ id: string }>>(manager, `SELECT id FROM files WHERE id = $1${databaseForUpdate(manager.dataSource.options.type)}`, [fileId], dbType);
-      if (lockedFiles.length === 0) {
-        throw new NotFoundException('文件不存在');
-      }
-      if (uniqueTagIds.length > 0) {
-        const tagPlaceholders = uniqueTagIds.map((_, index) => `$${index + 1}`).join(', ');
-        await databaseQuery(manager, `SELECT id FROM tags WHERE id IN (${tagPlaceholders}) ORDER BY id${databaseForUpdate(manager.dataSource.options.type, 'key-share')}`, uniqueTagIds, dbType);
-      }
-      await databaseRawQuery(manager, 'DELETE FROM file_tags WHERE "fileId" = $1', [fileId]);
-      if (uniqueTagIds.length > 0) {
-        await this.insertFileTags(manager, fileId, uniqueTagIds);
-      }
-    });
-
-    this.auditService.log({
-      action: 'tag_set_file',
-      userId: user.id,
-      resourceType: 'file',
-      resourceId: fileId,
-      metadata: { tagIds },
-    });
-  }
-
-  /**
-   * 移除文件单个标签
-   */
-  async removeFileTag(fileId: string, user: User, tagId: string): Promise<void> {
-    const file = await this.fileRepository.findOne({ where: { id: fileId } });
-    if (!file) {
-      throw new NotFoundException('文件不存在');
-    }
-
-    if (file.uploaderId !== user.id && !hasAdminPrivileges(user)) {
-      throw new ForbiddenException('无权操作此文件');
-    }
-
-    // PERF-B-101：必须经 databaseQuery + RETURNING 判定删除是否命中：
-    // PG 的 DELETE 返回 [rows, count] 元组，affected 归一化后被丢弃；SQLite 下 result[1] 恒为
-    // undefined（旧写法判定恒假 → 「关联不存在」永不抛出，假成功）。两方言统一按返回行数判定。
-    const deletedRows = await databaseQuery<Array<{ tagId: string }>>(
-      this.fileRepository.manager,
-      'DELETE FROM file_tags WHERE "fileId" = $1 AND "tagId" = $2 RETURNING "tagId"',
-      [fileId, tagId],
-      getDatabaseType(),
-    );
-
-    if (deletedRows.length === 0) {
-      throw new NotFoundException('标签关联不存在');
-    }
-
-    this.auditService.log({
-      action: 'tag_set_file',
-      userId: user.id,
-      resourceType: 'file',
-      resourceId: fileId,
-      metadata: { removedTagId: tagId },
-    });
-  }
-
-  /**
-   * 参数化插入 file_tags 关联，防止 SQL 注入
-   * tagIds 必须先通过 UUID 格式校验后才调用此方法
-   */
-  private async insertFileTags(
-    manager: EntityManager,
-    fileId: string,
-    tagIds: string[],
-  ): Promise<void> {
-    if (!tagIds || tagIds.length === 0) return;
-    // UUID 格式防御性校验
-    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    for (const tagId of tagIds) {
-      if (!uuidRegex.test(tagId)) {
-        throw new BadRequestException(`无效的 tagId 格式: ${tagId}`);
-      }
-    }
-    // 参数化批量 INSERT，避免 SQL 注入
-    const placeholders = tagIds.map((_, i) => `($${i * 2 + 1}, $${i * 2 + 2})`).join(', ');
-    const params: any[] = [];
-    tagIds.forEach((tagId) => { params.push(fileId, tagId); });
-    await databaseRawQuery(manager,
-      `INSERT INTO file_tags ("fileId", "tagId") VALUES ${placeholders}`,
-      params,
-    );
   }
 
   /**
@@ -4018,7 +2840,15 @@ export class FileService implements OnModuleInit {
     return { stream, contentType: mimeType, filename, size: actualSize, isInline, accessLogId, etag: buildFileVersionETag(file) };
   }
 
-  /** 分享下载单区间：始终使用无缓存 spool，避免冷资源静默退化为 200。 */
+  /**
+   * 分享下载单区间。
+   *
+   * 走与站内下载相同的 build follower，不再强制无缓存 spool：
+   * 历史实现硬编码 `noCache=true`，会经 `getNoCacheStream` → `abortBuildSession`
+   * 把同文件在途 build 已写的 tmp 直接 unlink 再从 0 重建，一次分享请求就能
+   * 摧毁所有共享该回源进度的客户端。冷资源保持 206 由 build follower 自身保证，
+   * 不会静默退化为 200（见 FileCacheService.getOrCacheRangeStream 的契约注释）。
+   */
   async getShareDownloadStreamWithRange(
     id: string,
     rangeHeader: string,
@@ -4036,16 +2866,13 @@ export class FileService implements OnModuleInit {
     accessLogId?: string;
     etag: string;
   } | null> {
-    const file = await this.fileRepository.findOne({ where: { id, isDeleted: false } });
-    if (!file) throw new NotFoundException('文件不存在');
-    const etag = buildFileVersionETag(file);
-    if (ifRange && !matchesIfRange(ifRange, etag)) return null;
+    const target = await this.loadRangeTarget(id, ifRange);
+    if (!target) return null;
+    const { file, etag } = target;
     this.assertFileUsable(file);
     const total = Number(file.size);
-    const parsed = parseByteRange(rangeHeader, total);
-    if (!parsed.ok) throw new RangeNotSatisfiableException(total);
-    const { start, end } = parsed.range;
-    const stream = await this.getRangeDownloadStream(file, start, end, true);
+    const { start, end } = this.parseRangeOr416(rangeHeader, total);
+    const stream = await this.getRangeDownloadStream(file, start, end);
     if (!stream) throw new BadRequestException('文件暂不可提供范围下载');
     let accessLogId: string | undefined;
     try {
@@ -4170,18 +2997,45 @@ export class FileService implements OnModuleInit {
     // If-Range 不匹配时返回 null，由控制器按 HTTP 语义发送完整 200；其余有效 Range 必须保持 206。
     if (ifRange && !matchesIfRange(ifRange, etag)) return null;
     // 严格单 Range 解析：支持 closed/open-ended/suffix；非法/越界统一 416
-    const parsed = parseByteRange(rangeHeader, total);
-    if (!parsed.ok) {
-      throw new RangeNotSatisfiableException(total);
-    }
-    const start = parsed.range.start;
-    const actualEnd = parsed.range.end;
+    const { start, end: actualEnd } = this.parseRangeOr416(rangeHeader, total);
     const chunkSize = actualEnd - start + 1;
+    // Google 缓存副本优先：视频播放走的就是这条路径，远端驱动原生支持 Range 随机读，
+    // 这是「多线程分段下载」在后端唯一能拿到真并行的入口。
+    const gdrive = await this.tryOpenGDriveCacheRange(file, start, actualEnd);
+    if (gdrive) {
+      let accessLogId: string | undefined;
+      try {
+        const saved = await this.accessLogRepository.save({
+          fileId: id,
+          ip: ip || '',
+          action: 'preview',
+          uploaderId: file.uploaderId,
+          responseSize: 0,
+        });
+        accessLogId = saved.id;
+      } catch {
+        // 日志记录失败不影响主流程
+      }
+      return {
+        stream: gdrive,
+        contentType: file.mimeType || 'application/octet-stream',
+        filename: ensureFileExtension(file.originalName, file.mimeType),
+        size: chunkSize,
+        start,
+        end: actualEnd,
+        total,
+        accessLogId,
+        etag,
+      };
+    }
+
     // 冷资源（无正式缓存）不支持真实分片：返回 null 交由控制器回退全量预览，
     // 由 getPreviewStream → getOrCacheStream 复用同一缓存构建会话，保证单连接加载；
     // 前端在冷资源阶段钳制 seek，拖动进度条不再触发新的动态分段回源。
-    const fetchFn = () => this.openSourceStream(file, total, {
+    const fetchFn = () => this.sourceRouter.openSourceStream(file, total, {
       noCache: this.fileCacheService.isNoCacheMode(),
+      // 协调器已持有同权重租约：禁止 user 路径重复申请（见 openSourceStream 的租约契约）
+      upstreamLeaseHeld: true,
     });
     const readStream = await this.fileCacheService.getOrCacheRangeStream(file.id, total, start, actualEnd, fetchFn, {
       contentVersion: file.uploadVersion,
@@ -4254,15 +3108,30 @@ export class FileService implements OnModuleInit {
     const etag = buildFileVersionETag(file);
     if (ifRange && !matchesIfRange(ifRange, etag)) return null;
     // 严格单 Range 解析：支持 closed/open-ended/suffix；非法/越界统一 416
-    const parsed = parseByteRange(rangeHeader, total);
-    if (!parsed.ok) {
-      throw new RangeNotSatisfiableException(total);
-    }
-    const start = parsed.range.start;
-    const end = parsed.range.end;
+    const { start, end } = this.parseRangeOr416(rangeHeader, total);
 
-    const fetchFn = () => this.openSourceStream(file, total, {
+    // Google 缓存副本优先：与站内预览同一口径，避免分享页从 Telegram 顺序回源
+    const gdrive = await this.tryOpenGDriveCacheRange(file, start, end);
+    if (gdrive) {
+      const mimeType = file.mimeType || 'application/octet-stream';
+      return {
+        stream: gdrive,
+        contentType: mimeType,
+        filename: ensureFileExtension(file.originalName, mimeType),
+        size: end - start + 1,
+        isInline: /^(image|video|audio)\//.test(mimeType),
+        start,
+        end,
+        total,
+        accessLogId: await this.createSharePreviewAccessLog(file, ip),
+        etag,
+      };
+    }
+
+    const fetchFn = () => this.sourceRouter.openSourceStream(file, total, {
       noCache: this.fileCacheService.isNoCacheMode(),
+      // 协调器已持有同权重租约：禁止 user 路径重复申请（见 openSourceStream 的租约契约）
+      upstreamLeaseHeld: true,
     });
     const stream = await this.fileCacheService.getOrCacheRangeStream(file.id, total, start, end, fetchFn, {
       contentVersion: file.uploadVersion,

@@ -131,7 +131,7 @@
               </div>
             </div>
 
-            <!-- 视频：自定义播放器（MSE 优先，不支持时原生回退） -->
+            <!-- 视频：自定义播放器（原生媒体元素按需发起 Range） -->
             <div
               v-else-if="snap.kind === 'video' && snap.src && !mediaError"
               class="fpv-video-wrap"
@@ -784,7 +784,7 @@ const {
 
 /* 缩放 / 旋转 / 适应 / 边界钳制 / 滚轮与拖拽交互已随 useImageViewer 下沉 */
 
-// ============ 视频预览（MSE 优先 + 原生回退） ============
+// ============ 视频预览（原生媒体元素 + 冷缓存 seek 解锁） ============
 const videoRef = ref<HTMLVideoElement | null>(null);
 const videoPlayerRef = ref<InstanceType<typeof CustomVideoPlayer> | null>(null);
 
@@ -840,10 +840,8 @@ function onVideoTimeUpdate(forcePersist = false) {
   }
 }
 
-/** 当前 <video> 实际 src：MSE 模式为 MediaSource 对象 URL，回退模式为原始地址 */
+/** 当前 <video> 实际 src（原始地址，由媒体元素按需发起 Range） */
 const videoSrc = ref<string | null>(null);
-/** 是否处于 MSE 模式 */
-const videoUseMse = ref(false);
 /** 缓冲中提示 */
 const videoBuffering = ref(false);
 /** 已缓冲百分比（buffered 最大 end / duration 估算） */
@@ -853,29 +851,7 @@ let coldCachePollTimer: ReturnType<typeof setInterval> | null = null;
 /** 冷资源缓存状态轮询间隔 */
 const COLD_CACHE_POLL_INTERVAL = 3000;
 
-/** MSE 会话状态（非响应式，每次打开预览建立一个） */
-interface MseSession {
-  ms: MediaSource;
-  objectUrl: string;
-  sb: SourceBuffer | null;
-  abort: AbortController | null;
-  queue: ArrayBuffer[];
-  appending: boolean;
-  streamDone: boolean;
-  evictRetried: boolean;
-  onSourceOpen: (() => void) | null;
-  onUpdateEnd: (() => void) | null;
-  onSbError: (() => void) | null;
-}
-let mseSession: MseSession | null = null;
 
-/** MediaSource 能力检测（存在性 + 指定 MIME 是否可解码） */
-function mseTypeSupported(mime: string): boolean {
-  if (typeof MediaSource === 'undefined' || typeof MediaSource.isTypeSupported !== 'function') {
-    return false;
-  }
-  try { return MediaSource.isTypeSupported(mime); } catch { return false; }
-}
 
 /**
  * 用户首次明确播放后才激活真实媒体源。
@@ -889,20 +865,12 @@ async function activateVideo() {
   if (sourceUrl) setupVideo(sourceUrl);
 }
 
-/** 激活视频预览：MSE 优先，不支持时原生回退 */
+/** 激活视频预览：交给原生媒体元素按需发起 Range，冷资源另起缓存轮询解锁 seek */
 function setupVideo(sourceUrl = mediaStreamSrc.value) {
   const url = sourceUrl;
   if (!url) return;
   videoBuffering.value = true;
   videoBufferedRatio.value = 0;
-  const mime = snap.mimeType || 'video/mp4';
-  // 默认统一交给原生媒体元素按需发起 Range。保留旧 MSE 实现仅用于后续分段化改造。
-  const enableLegacyMse = false;
-  if (enableLegacyMse && mseTypeSupported(mime)) {
-    startMseVideo(url, mime);
-    return;
-  }
-  videoUseMse.value = false;
   videoSrc.value = url;
   startColdCachePoll();
 }
@@ -930,162 +898,9 @@ function stopColdCachePoll() {
   }
 }
 
-function startMseVideo(url: string, mime: string) {
-  const ms = new MediaSource();
-  const s: MseSession = {
-    ms,
-    objectUrl: URL.createObjectURL(ms),
-    sb: null,
-    abort: null,
-    queue: [],
-    appending: false,
-    streamDone: false,
-    evictRetried: false,
-    onSourceOpen: null,
-    onUpdateEnd: null,
-    onSbError: null,
-  };
-  mseSession = s;
-  videoUseMse.value = true;
-  videoSrc.value = s.objectUrl;
-
-  s.onSourceOpen = () => {
-    ms.removeEventListener('sourceopen', s.onSourceOpen as EventListener);
-    if (mseSession !== s) return;
-    try {
-      const sb = ms.addSourceBuffer(mime);
-      s.sb = sb;
-      s.onUpdateEnd = () => {
-        if (mseSession !== s) return;
-        s.appending = false;
-        s.evictRetried = false;
-        pumpAppendQueue();
-        maybeEndOfStream();
-      };
-      s.onSbError = () => {
-        if (mseSession !== s) return;
-        fallbackToNative();
-      };
-      sb.addEventListener('updateend', s.onUpdateEnd);
-      sb.addEventListener('error', s.onSbError);
-      void pumpMseStream(url);
-    } catch {
-      fallbackToNative();
-    }
-  };
-  ms.addEventListener('sourceopen', s.onSourceOpen);
-}
-
-async function pumpMseStream(url: string) {
-  const s = mseSession;
-  if (!s) return;
-  const ctrl = new AbortController();
-  s.abort = ctrl;
-  try {
-    const res = await fetch(url, { credentials: 'same-origin', signal: ctrl.signal });
-    if (mseSession !== s) return;
-    if (!res.ok) {
-      teardownVideo();
-      mediaError.value = true;
-      return;
-    }
-    const body = res.body;
-    if (!body) {
-      fallbackToNative();
-      return;
-    }
-    const reader = body.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (mseSession !== s) return;
-      if (done) break;
-      s.queue.push(new Uint8Array(value).buffer);
-      pumpAppendQueue();
-    }
-    s.streamDone = true;
-    maybeEndOfStream();
-  } catch {
-    if (ctrl.signal.aborted || mseSession !== s) return;
-    fallbackToNative();
-  }
-}
-
-/** appendBuffer 串行队列：同一时刻只允许一次 append，updateend 后继续 */
-function pumpAppendQueue() {
-  const s = mseSession;
-  if (!s || !s.sb || s.appending || s.queue.length === 0) return;
-  if (s.sb.updating) return;
-  const chunk = s.queue.shift()!;
-  s.appending = true;
-  try {
-    s.sb.appendBuffer(chunk);
-  } catch (e) {
-    s.appending = false;
-    onAppendError(e, chunk);
-  }
-}
-
-function onAppendError(e: unknown, chunk: ArrayBuffer) {
-  const s = mseSession;
-  if (!s || !s.sb) return;
-  const isQuota = e instanceof DOMException && e.name === 'QuotaExceededError';
-  if (isQuota && !s.evictRetried && evictOldestBuffered(s.sb)) {
-    s.evictRetried = true;
-    s.queue.unshift(chunk);
-    return;
-  }
-  fallbackToNative();
-}
-
-function evictOldestBuffered(sb: SourceBuffer): boolean {
-  const v = videoRef.value;
-  if (sb.updating || sb.buffered.length === 0) return false;
-  const start = sb.buffered.start(0);
-  let end = sb.buffered.end(0);
-  if (v && v.currentTime > start) end = Math.min(end, Math.max(start, v.currentTime - 1));
-  if (end <= start) return false;
-  try { sb.remove(start, end); return true; } catch { return false; }
-}
-
-function maybeEndOfStream() {
-  const s = mseSession;
-  if (!s || !s.streamDone || !s.sb) return;
-  if (s.sb.updating || s.queue.length > 0) return;
-  if (s.ms.readyState === 'open') {
-    try { s.ms.endOfStream(); } catch { /* 已关闭则忽略 */ }
-  }
-}
-
-/** MSE 失败/不支持时降级：<video> 直接吃原始地址（preload=auto） */
-function fallbackToNative() {
-  teardownMse();
-  videoUseMse.value = false;
-  videoSrc.value = mediaStreamSrc.value;
-  videoBuffering.value = true;
-  nextTick(() => videoRef.value?.load());
-}
-
-/** 清理 MSE 会话：abort fetch、解绑事件、释放对象 URL */
-function teardownMse() {
-  const s = mseSession;
-  mseSession = null;
-  if (!s) return;
-  s.abort?.abort();
-  if (s.onSourceOpen) s.ms.removeEventListener('sourceopen', s.onSourceOpen as EventListener);
-  if (s.sb) {
-    if (s.onUpdateEnd) s.sb.removeEventListener('updateend', s.onUpdateEnd);
-    if (s.onSbError) s.sb.removeEventListener('error', s.onSbError);
-    if (s.ms.readyState === 'open' && !s.sb.updating) {
-      try { s.ms.endOfStream(); } catch { /* 忽略 */ }
-    }
-  }
-  s.queue.length = 0;
-  URL.revokeObjectURL(s.objectUrl);
-}
 
 /** 切换媒体 / 真正停止 / 组件卸载：终止视频流并清理 */
 function teardownVideo() {
-  teardownMse();
   const v = videoRef.value;
   if (v) {
     v.removeEventListener('progress', updateBufferedRatio);
@@ -1097,18 +912,13 @@ function teardownVideo() {
   }
   videoRef.value = null;
   videoSrc.value = null;
-  videoUseMse.value = false;
   videoBuffering.value = false;
   videoBufferedRatio.value = 0;
   stopColdCachePoll();
 }
 
-/** video error：MSE 模式先降级原生；原生模式再失败则进错误态并分类提示 */
+/** video error：进错误态并按 MediaError.code 分类提示 */
 function onVideoError() {
-  if (videoUseMse.value) {
-    fallbackToNative();
-    return;
-  }
   mediaError.value = true;
   mediaErrorText.value = classifyMediaErrorCode(videoRef.value?.error?.code);
 }
@@ -1265,10 +1075,10 @@ async function handleDownload() {
   inset: 0;
   z-index: 9998;
   display: flex;
-  align-items: center;
+  align-items: stretch;
   justify-content: center;
-  padding: 24px;
-  background: color-mix(in srgb, var(--seed-bg, #0b0d12) 72%, transparent);
+  padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+  background: color-mix(in srgb, var(--media-backdrop) 72%, transparent);
   backdrop-filter: blur(8px);
   transition: opacity var(--duration-normal) var(--ease-out-expo);
 }
@@ -1290,38 +1100,30 @@ async function handleDownload() {
   position: relative;
   display: flex;
   flex-direction: column;
-  width: min(960px, calc(100vw - 48px));
-  height: min(88dvh, 860px);
-  max-height: calc(100dvh - 48px);
+  width: min(100%, 640px);
+  height: auto;
+  max-height: calc(100dvh - 16px);
   background: var(--color-bg-overlay);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-lg), var(--shadow-glow);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-lg);
   backdrop-filter: blur(12px);
   overflow: hidden;
 }
 
 /* 不同媒体类型使用不同画布比例，减少小媒体留白并扩大文档可视区域 */
-.fpv-dialog--video {
-  width: min(1120px, calc(100vw - 48px));
-  height: min(86dvh, 760px);
-}
-
+.fpv-dialog--video,
 .fpv-dialog--image {
-  width: min(1040px, calc(100vw - 48px));
-  height: min(88dvh, 900px);
+  height: min(72dvh, 560px);
 }
 
 .fpv-dialog--pdf,
 .fpv-dialog--text {
-  width: min(1180px, calc(100vw - 48px));
-  height: min(92dvh, 960px);
+  height: min(82dvh, 680px);
 }
 
 .fpv-dialog--audio {
-  width: min(640px, calc(100vw - 48px));
-  height: auto;
-  max-height: calc(100dvh - 48px);
+  width: min(100%, 520px);
 }
 
 /* 头部（.fpv-header / .fpv-name / .fpv-close）样式已迁移至 PreviewHeader.vue（M6 拆分） */
@@ -1334,7 +1136,11 @@ async function handleDownload() {
   justify-content: center;
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 16px;
+  padding: 8px;
+}
+
+.fpv-dialog--audio .fpv-body {
+  min-height: 160px;
 }
 
 /* ─── 图片查看器：舞台 + 变换 + 工具栏 ─── */
@@ -1349,8 +1155,8 @@ async function handleDownload() {
   overflow: hidden;
   background:
     radial-gradient(circle at 50% 40%, color-mix(in srgb, var(--seed-surface) 18%, transparent), transparent 70%),
-    var(--seed-bg, #0b0d12);
-  border-radius: var(--radius-sm, 6px);
+    var(--media-backdrop);
+  border-radius: var(--radius-sm);
   cursor: grab;
   touch-action: none;
   user-select: none;
@@ -1365,7 +1171,7 @@ async function handleDownload() {
   max-width: none;
   max-height: none;
   object-fit: contain;
-  border-radius: var(--radius-sm, 6px);
+  border-radius: var(--radius-sm);
   box-shadow: var(--shadow-md);
   will-change: transform;
   pointer-events: none;
@@ -1384,7 +1190,7 @@ async function handleDownload() {
   align-items: center;
   justify-content: center;
   z-index: 3;
-  background: color-mix(in srgb, var(--seed-bg, #0b0d12) 30%, transparent);
+  background: color-mix(in srgb, var(--media-backdrop) 30%, transparent);
 }
 
 /* 图片工具栏：深色悬浮条（与视频控制栏同语言） */
@@ -1397,9 +1203,9 @@ async function handleDownload() {
   align-items: center;
   gap: 2px;
   padding: 6px;
-  background: color-mix(in srgb, var(--seed-bg, #0b0d12) 82%, transparent);
+  background: var(--media-surface-elevated);
   backdrop-filter: blur(8px);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--media-border);
   border-radius: 999px;
   box-shadow: var(--shadow-md);
   z-index: 2;
@@ -1415,15 +1221,15 @@ async function handleDownload() {
   border: none;
   border-radius: 50%;
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--media-text-secondary);
   cursor: pointer;
   touch-action: manipulation;
   transition: background var(--duration-fast) ease, color var(--duration-fast) ease, transform 0.1s ease;
 }
 
 .fpv-image-tool:hover:not(:disabled) {
-  background: var(--color-accent-soft);
-  color: var(--text-accent);
+  background: var(--media-hover);
+  color: var(--media-text);
 }
 
 .fpv-image-tool:active:not(:disabled) {
@@ -1441,7 +1247,7 @@ async function handleDownload() {
   font-family: var(--font-mono);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  color: var(--text-secondary);
+  color: var(--media-text-primary);
   cursor: default;
   user-select: none;
 }
@@ -1450,7 +1256,7 @@ async function handleDownload() {
   width: 1px;
   height: 18px;
   margin: 0 4px;
-  background: var(--border-default);
+  background: var(--media-border);
 }
 
 .fpv-video-wrap {
@@ -1461,8 +1267,8 @@ async function handleDownload() {
   display: grid;
   place-items: center;
   overflow: hidden;
-  background: #000;
-  border-radius: var(--radius-sm, 6px);
+  background: var(--media-stage-bg);
+  border-radius: var(--radius-sm);
 }
 
 /* CustomVideoPlayer 填满可用画布，内部 object-fit: contain 保持任意视频比例 */
@@ -1480,12 +1286,12 @@ async function handleDownload() {
   left: 50%;
   transform: translateX(-50%);
   padding: 6px 14px;
-  background: color-mix(in srgb, var(--seed-bg, #0b0d12) 72%, transparent);
-  border: 1px solid var(--border-default);
+  background: var(--media-surface-tooltip);
+  border: 1px solid var(--media-border);
   border-radius: var(--radius-md);
   pointer-events: none;
   font-size: 12px;
-  color: var(--text-secondary);
+  color: var(--media-text-primary);
   white-space: nowrap;
 }
 
@@ -1771,100 +1577,91 @@ async function handleDownload() {
 /* 头部右侧操作区与导航按钮样式已迁移至 PreviewHeader.vue（M6 拆分）；
    播放列表面板样式已迁移至 PreviewPlaylistPanel.vue。 */
 
-@media (max-width: 720px) {
+/* 移动端基准位于下方与基础规则对齐，桌面端（>=769px）恢复宽松弹窗与控件尺度 */
+@media (min-width: 769px) {
   .fpv-overlay {
-    align-items: stretch;
-    padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+    align-items: center;
+    padding: 24px;
   }
 
-  .fpv-dialog,
-  .fpv-dialog--video,
-  .fpv-dialog--image,
-  .fpv-dialog--pdf,
-  .fpv-dialog--text,
-  .fpv-dialog--audio {
-    width: min(100%, 640px);
-    height: auto;
-    max-height: calc(100dvh - 16px);
-    border-radius: var(--radius-sm, 6px);
+  .fpv-dialog {
+    width: min(960px, calc(100vw - 48px));
+    height: min(88dvh, 860px);
+    max-height: calc(100dvh - 48px);
+    border-radius: var(--radius-md);
   }
 
-  .fpv-dialog--video,
+  .fpv-dialog--video {
+    width: min(1120px, calc(100vw - 48px));
+    height: min(86dvh, 760px);
+  }
+
   .fpv-dialog--image {
-    height: min(72dvh, 560px);
+    width: min(1040px, calc(100vw - 48px));
+    height: min(88dvh, 900px);
   }
 
   .fpv-dialog--pdf,
   .fpv-dialog--text {
-    height: min(82dvh, 680px);
+    width: min(1180px, calc(100vw - 48px));
+    height: min(92dvh, 960px);
   }
 
   .fpv-dialog--audio {
-    width: min(100%, 520px);
+    width: min(640px, calc(100vw - 48px));
+    height: auto;
+    max-height: calc(100dvh - 48px);
   }
 
   .fpv-body {
-    padding: 8px;
+    padding: 16px;
   }
 
   .fpv-dialog--audio .fpv-body {
-    min-height: 160px;
+    min-height: 0;
   }
 
   .fpv-audio-player {
-    padding: 16px 14px 14px;
-    gap: 12px;
+    padding: 24px 24px 20px;
+    gap: 18px;
   }
 
   .fpv-audio-icon {
-    width: 52px;
-    height: 52px;
-    font-size: 26px;
+    width: 64px;
+    height: 64px;
+    font-size: 30px;
   }
 
   .fpv-audio-name {
-    font-size: 14px;
+    font-size: 15px;
   }
 
   .fpv-audio-wave {
-    height: 28px;
-    gap: 2px;
+    height: 36px;
+    gap: 3px;
   }
 
   .fpv-audio-wave span {
-    width: 2px;
+    width: 3px;
   }
 
-  /* 移动端：隐藏音量滑块，保留静音按钮（避免窄屏误触） */
   .fpv-audio-volume {
-    display: none;
+    display: flex;
   }
 
   .fpv-audio-btn {
-    width: 40px;
-    height: 40px;
+    width: 36px;
+    height: 36px;
   }
 
   .fpv-audio-btn--play {
-    width: 46px;
-    height: 46px;
-  }
-
-  .fpv-text {
-    padding: 12px;
-    font-size: 12px;
-  }
-
-  .fpv-text-toolbar {
-    padding: 6px 10px;
-    flex-wrap: wrap;
+    width: 44px;
+    height: 44px;
   }
 
   .fpv-footer {
-    padding: 8px 10px;
+    padding: 12px 20px;
   }
-
-  /* 播放列表面板的窄屏覆盖已随组件迁移至 PreviewPlaylistPanel.vue */
 }
 
 @media (max-height: 560px) and (orientation: landscape) {

@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { User } from '../common/entities/user.entity';
 import { File } from '../common/entities/file.entity';
 import { UploadTask } from '../common/entities/upload-task.entity';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
 
 /** 单文件上传成功结果 */
 export type SingleUploadResult = File;
@@ -36,11 +37,12 @@ export class UploadJobService implements OnModuleInit, OnModuleDestroy {
   private jobs = new Map<string, UploadJob>();
   /** 每个 job 的串行持久化链，保证同一 job 的写入按调用顺序落库，避免并发乱序导致状态回退 */
   private writeChains = new Map<string, Promise<void>>();
-  private cleanupTimer: ReturnType<typeof setInterval> | null = null;
+  private stopPeriodic: (() => void) | null = null;
 
   constructor(
     @InjectRepository(UploadTask)
     private uploadTaskRepo: Repository<UploadTask>,
+    private readonly periodic: PeriodicTaskRegistry,
   ) {}
 
   /**
@@ -79,14 +81,12 @@ export class UploadJobService implements OnModuleInit, OnModuleDestroy {
     this.logger.log(`已从数据库恢复 ${recentTasks.length} 个近期任务记录`);
 
     // 每 5 分钟清理一次过期任务
-    this.cleanupTimer = setInterval(() => this.cleanup(), 5 * 60 * 1000);
+    this.stopPeriodic = this.periodic.register('upload-job-cleanup', 5 * 60 * 1000, () => this.cleanup());
   }
 
   onModuleDestroy() {
-    if (this.cleanupTimer) {
-      clearInterval(this.cleanupTimer);
-      this.cleanupTimer = null;
-    }
+    this.stopPeriodic?.();
+    this.stopPeriodic = null;
   }
 
   createJob(user: User, filename: string, fileCount: number = 1): UploadJob {
@@ -198,12 +198,16 @@ export class UploadJobService implements OnModuleInit, OnModuleDestroy {
         ),
       )
       .then(() => undefined);
-    // 链空闲时清理引用，避免 Map 泄漏
-    void next.finally(() => {
+    // 链空闲时清理引用，避免 Map 泄漏。
+    // 必须用 then(onFulfilled, onRejected) 而非 finally：finally 会派生一个同样拒绝的
+    // promise，无人处理即成 unhandled rejection（Node 可能据此终止进程），
+    // 与「持久化失败只告警、不阻断上传主流程」的设计相悖。
+    const releaseChain = () => {
       if (this.writeChains.get(job.jobId) === next) {
         this.writeChains.delete(job.jobId);
       }
-    });
+    };
+    void next.then(releaseChain, releaseChain);
     this.writeChains.set(job.jobId, next);
     return next;
   }

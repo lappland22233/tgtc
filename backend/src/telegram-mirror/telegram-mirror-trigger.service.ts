@@ -14,6 +14,8 @@ import { TelegramMirrorConfigService } from './telegram-mirror-config.service';
 import { TelegramMirrorTaskService } from './telegram-mirror-task.service';
 import { TelegramMirrorMetricsService } from './telegram-mirror-metrics.service';
 import { TelegramMirrorSourceService } from './telegram-mirror-source.service';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
+import { OnEvent } from '@nestjs/event-emitter';
 
 /** 对账与告警周期（毫秒） */
 const RECONCILE_INTERVAL_MS = 60_000;
@@ -48,7 +50,7 @@ export interface MirrorTriggerInput {
 @Injectable()
 export class TelegramMirrorTriggerService implements OnModuleInit, OnApplicationShutdown {
   private readonly logger = new Logger(TelegramMirrorTriggerService.name);
-  private timer: NodeJS.Timeout | null = null;
+  private stopPeriodic: (() => void) | null = null;
 
   constructor(
     private readonly tasks: TelegramMirrorTaskService,
@@ -56,6 +58,7 @@ export class TelegramMirrorTriggerService implements OnModuleInit, OnApplication
     private readonly feature: TelegramAccountFeatureService,
     private readonly metrics: TelegramMirrorMetricsService,
     private readonly source: TelegramMirrorSourceService,
+    private readonly periodic: PeriodicTaskRegistry,
     // 可选依赖：账号模块未装配时（极简部署）不阻断镜像链路的启动
     @Optional() @Inject(TelegramReplicationAuditService)
     private readonly replicationAudit: TelegramReplicationAuditService | null = null,
@@ -71,19 +74,23 @@ export class TelegramMirrorTriggerService implements OnModuleInit, OnApplication
     } catch (error) {
       this.logger.warn(`中断任务恢复失败（忽略）：${error instanceof Error ? error.message : String(error)}`);
     }
-    this.timer = setInterval(() => void this.reconcile(), RECONCILE_INTERVAL_MS);
-    this.timer.unref?.();
+    this.stopPeriodic = this.periodic.register('mirror-trigger-reconcile', RECONCILE_INTERVAL_MS, () => this.reconcile());
   }
 
   onApplicationShutdown(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    this.stopPeriodic?.();
+    this.stopPeriodic = null;
   }
 
   /**
    * 主文件提交成功后触发镜像（**不抛出**：镜像失败绝不影响主业务链路）。
    * @returns 是否创建了新任务
    */
+  /** A-06：file 域改发事件，本域订阅——两侧不再互相持有服务实例 */
+  @OnEvent('file.committed')
+  async onFileCommittedEvent(payload: { input: MirrorTriggerInput; trigger: MirrorTrigger }): Promise<void> {
+    await this.onFileCommitted(payload.input, payload.trigger);
+  }
   async onFileCommitted(input: MirrorTriggerInput, trigger: MirrorTrigger): Promise<boolean> {
     try {
       if (!(await this.feature.isMirrorEnabled())) return false;

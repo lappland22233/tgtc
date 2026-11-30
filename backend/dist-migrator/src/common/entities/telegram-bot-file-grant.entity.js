@@ -108,6 +108,18 @@ __decorate([
     __metadata("design:type", String)
 ], TelegramBotFileGrant.prototype, "gdriveCacheStatus", void 0);
 __decorate([
+    (0, typeorm_1.Column)({ type: 'int', default: 0, comment: 'Google 缓存同步尝试次数' }),
+    __metadata("design:type", Number)
+], TelegramBotFileGrant.prototype, "gdriveCacheAttempts", void 0);
+__decorate([
+    (0, typeorm_1.Column)({ type: 'varchar', length: 500, nullable: true, comment: 'Google 缓存最近失败原因' }),
+    __metadata("design:type", String)
+], TelegramBotFileGrant.prototype, "gdriveCacheLastError", void 0);
+__decorate([
+    (0, typeorm_1.Column)({ type: (0, database_types_1.databaseColumnType)('timestamptz'), nullable: true, comment: 'Google 缓存下次重试时间' }),
+    __metadata("design:type", Date)
+], TelegramBotFileGrant.prototype, "gdriveCacheNextRetryAt", void 0);
+__decorate([
     (0, typeorm_1.Column)({ type: 'varchar', length: 64, comment: 'SHA-256(token)' }),
     __metadata("design:type", String)
 ], TelegramBotFileGrant.prototype, "tokenHash", void 0);
@@ -156,5 +168,6 @@ exports.TelegramBotFileGrant = TelegramBotFileGrant = __decorate([
     (0, typeorm_1.Index)('uq_tg_bot_grants_legacy_message', ['telegramUserId', 'chatId', 'messageId'], { unique: true, where: '"receiverBotId" IS NULL' }),
     (0, typeorm_1.Index)('idx_tg_bot_grants_fileUniqueId', ['fileUniqueId']),
     (0, typeorm_1.Index)('idx_tg_bot_grants_purge_sweep', ['storageBackend', 'storagePurgedAt', 'expiresAt']),
-    (0, typeorm_1.Index)('idx_tg_bot_grants_gdrive_cache_ref', ['gdriveCacheAccountId', 'gdriveCacheObjectRef'])
+    (0, typeorm_1.Index)('idx_tg_bot_grants_gdrive_cache_ref', ['gdriveCacheAccountId', 'gdriveCacheObjectRef']),
+    (0, typeorm_1.Index)('idx_tg_bot_grants_gdrive_cache_sweep', ['gdriveCacheStatus', 'gdriveCacheNextRetryAt'])
 ], TelegramBotFileGrant);

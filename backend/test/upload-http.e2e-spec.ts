@@ -10,6 +10,7 @@ import { FileController } from '../src/file/file.controller';
 import { FileService } from '../src/file/file.service';
 import { JwtOrApiKeyAuthGuard } from '../src/api-key/jwt-or-api-key.guard';
 import { StrictUploadModeGuard } from '../src/file/strict-upload-mode.guard';
+import { UploadConcurrencyService } from '../src/file/upload-concurrency.service';
 
 // 真实 Nest 路由与 Multer diskStorage；仅认证和 Telegram/数据库边界使用替身。
 describe('HTTP multipart upload regression', () => {
@@ -29,10 +30,11 @@ describe('HTTP multipart upload regression', () => {
   beforeAll(async () => {
     const providers = (Reflect.getMetadata('design:paramtypes', FileController) as any[]).map((token) => ({
       provide: token,
+      // 并发准入是纯内存计数、无外部边界，用真实实现而非空替身
       useValue: token === FileService ? {
         upload: consume,
         uploadMultiple: (files: Express.Multer.File[]) => Promise.all(files.map(consume)),
-      } : {},
+      } : token === UploadConcurrencyService ? new UploadConcurrencyService() : {},
     }));
     const module = await Test.createTestingModule({ controllers: [FileController], providers })
       .overrideGuard(JwtOrApiKeyAuthGuard).useValue({ canActivate(context: any) {

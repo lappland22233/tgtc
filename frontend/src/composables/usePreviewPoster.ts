@@ -20,6 +20,7 @@ import {
   buildShareHdThumbnailUrl,
   fetchFileCacheStatus,
   fetchShareCacheStatus,
+  isRangeReadyStatus,
 } from '../utils/preview';
 import {
   getThumbnailUrl,
@@ -108,8 +109,8 @@ export function usePreviewPoster(options: PreviewPosterOptions) {
       ? await fetchShareCacheStatus(ctx.token, fid)
       : await fetchFileCacheStatus(fid);
     if (snap.kind !== 'video' || currentPosterFileId.value !== fid || epoch.value !== stateToken) return;
-    // cold/unknown 均钳制 seek；仅 cached 允许 Range 跳转
-    coldLoad.value = status !== 'cached';
+    // cold/unknown 均钳制 seek；cached/remote（远端副本可随机读）允许 Range 跳转
+    coldLoad.value = !isRangeReadyStatus(status);
   }
 
   /**

@@ -110,18 +110,32 @@ export function isMediaDirectLinkKind(kind: PreviewKind | null): kind is 'image'
   return kind === 'image' || kind === 'video' || kind === 'audio';
 }
 
-/** 缓存状态三态：cached=已有正式缓存；cold=需冷回源；unknown=无法确定 */
-export type CacheStatus = 'cached' | 'cold' | 'unknown';
+/**
+ * 缓存状态：cached=已有本地正式缓存；remote=远端副本可随机读；cold=需冷回源；unknown=无法确定
+ *
+ * `remote` 与 `cached` 等价可随机读：Google 缓存副本支持真 Range，若把它当 cold
+ * 处理，浏览器会一直单连接并钳制 seek，后端接通的真并行分段等于白做。
+ */
+export type CacheStatus = 'cached' | 'remote' | 'cold' | 'unknown';
+
+/** 可随机读的状态集合（唯一判定源，避免两处各写一遍） */
+const RANGE_READY_STATUSES: ReadonlySet<CacheStatus> = new Set(['cached', 'remote']);
+
+export function isRangeReadyStatus(status: CacheStatus): boolean {
+  return RANGE_READY_STATUSES.has(status);
+}
 
 /**
  * 登录态查询文件缓存状态。
- * 供视频预览判断冷资源单连接策略：cold/unknown 时保守钳制 seek，cached 时恢复 Range 跳转。
+ * 供视频预览判断冷资源单连接策略：cold/unknown 时保守钳制 seek，可随机读时恢复 Range 跳转。
  * 查询失败返回 unknown（保守限制 seek，避免对未缓存文件发起动态分段回源）。
  */
 export async function fetchFileCacheStatus(fileId: string): Promise<CacheStatus> {
   try {
     const res = await api.get(`/files/${encodeURIComponent(fileId)}/cache-status`);
-    return res.data?.data?.status === 'cached' ? 'cached' : 'cold';
+    const status = res.data?.data?.status;
+    if (status === 'cached' || status === 'remote') return status;
+    return 'cold';
   } catch {
     return 'unknown';
   }
@@ -131,7 +145,9 @@ export async function fetchFileCacheStatus(fileId: string): Promise<CacheStatus>
 export async function fetchShareCacheStatus(token: string, fileId: string): Promise<CacheStatus> {
   try {
     const res = await api.get(`/s/${encodeURIComponent(token)}/cache-status/${encodeURIComponent(fileId)}`);
-    return res.data?.data?.status === 'cached' ? 'cached' : 'cold';
+    const status = res.data?.data?.status;
+    if (status === 'cached' || status === 'remote') return status;
+    return 'cold';
   } catch {
     return 'unknown';
   }

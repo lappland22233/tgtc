@@ -14,6 +14,11 @@ import { validate } from 'class-validator';
 import { FileService } from './file.service';
 import { FileAccessControlService } from './file-access-control.service';
 import { FileUploadConfigService } from './file-upload-config.service';
+import { FolderService } from '../folder/folder.service';
+import { FileTagService } from './file-tag.service';
+import { FileObjectCleanupService } from './file-object-cleanup.service';
+import { FileSourceRouterService } from './file-source-router.service';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { ChunkUploadService } from './chunk-upload.service';
 import { InitChunkUploadDto } from './chunk-upload.dto';
 import { File } from '../common/entities/file.entity';
@@ -116,6 +121,12 @@ describe('FileService - assertOverwriteTarget', () => {
         FileService,
         // M6 拆分：上传配置 / 类型校验域（用真实实现；其依赖 ConfigService / ConfigCacheService 已在下方提供）
         FileUploadConfigService,
+        { provide: FileTagService, useValue: { insertFileTags: jest.fn(async () => undefined) } },
+        { provide: FileUploadConfigService, useValue: { getMaxFileSize: jest.fn(async () => 100 * 1024 * 1024), getFileSampleFromPath: jest.fn() } },
+        { provide: EventEmitter2, useValue: { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue([]) } },
+        { provide: FileSourceRouterService, useValue: { openSourceStream: jest.fn(async () => null) } },
+        { provide: FileObjectCleanupService, useValue: { cleanupNonTelegramObject: jest.fn(async () => undefined), cleanupGDriveCacheObject: jest.fn(async () => undefined) } },
+        { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；
         // 这些套件只覆盖上传与覆盖逻辑，注入空桩即可（调用其方法会显式报错，避免静默通过）。
         { provide: FileAccessControlService, useValue: {} },
@@ -221,6 +232,12 @@ describe('FileService - createProcessingFile 覆盖分支', () => {
         FileService,
         // M6 拆分：上传配置 / 类型校验域（用真实实现；其依赖 ConfigService / ConfigCacheService 已在下方提供）
         FileUploadConfigService,
+        { provide: FileTagService, useValue: { insertFileTags: jest.fn(async () => undefined) } },
+        { provide: FileUploadConfigService, useValue: { getMaxFileSize: jest.fn(async () => 100 * 1024 * 1024), getFileSampleFromPath: jest.fn() } },
+        { provide: EventEmitter2, useValue: { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue([]) } },
+        { provide: FileSourceRouterService, useValue: { openSourceStream: jest.fn(async () => null) } },
+        { provide: FileObjectCleanupService, useValue: { cleanupNonTelegramObject: jest.fn(async () => undefined), cleanupGDriveCacheObject: jest.fn(async () => undefined) } },
+        { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；
         // 这些套件只覆盖上传与覆盖逻辑，注入空桩即可（调用其方法会显式报错，避免静默通过）。
         { provide: FileAccessControlService, useValue: {} },
@@ -402,6 +419,12 @@ describe('FileService - applyOverwrite', () => {
         FileService,
         // M6 拆分：上传配置 / 类型校验域（用真实实现；其依赖 ConfigService / ConfigCacheService 已在下方提供）
         FileUploadConfigService,
+        { provide: FileTagService, useValue: { insertFileTags: jest.fn(async () => undefined) } },
+        { provide: FileUploadConfigService, useValue: { getMaxFileSize: jest.fn(async () => 100 * 1024 * 1024), getFileSampleFromPath: jest.fn() } },
+        { provide: EventEmitter2, useValue: { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue([]) } },
+        { provide: FileSourceRouterService, useValue: { openSourceStream: jest.fn(async () => null) } },
+        { provide: FileObjectCleanupService, useValue: { cleanupNonTelegramObject: jest.fn(async () => undefined), cleanupGDriveCacheObject: jest.fn(async () => undefined) } },
+        { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；
         // 这些套件只覆盖上传与覆盖逻辑，注入空桩即可（调用其方法会显式报错，避免静默通过）。
         { provide: FileAccessControlService, useValue: {} },
@@ -513,6 +536,7 @@ describe('FileService - applyOverwrite', () => {
 });
 
 describe('FileService - access policy branches', () => {
+  let accessControl: FileAccessControlService;
   let service: FileService;
   let fileRepo: any;
   let bannedRepo: any;
@@ -538,12 +562,29 @@ describe('FileService - access policy branches', () => {
       },
     };
     bannedRepo = { createQueryBuilder: jest.fn(), upsert: jest.fn() };
+    // A-01：约束权威已迁到 ShareLink。harness 按实体分派仓库，并让权威行复用
+    // 最近一次 File 查询结果（包装而非二次调用，避免重复消费 mockResolvedValueOnce 序列），
+    // 使本节原有断言继续覆盖真实实现而非桩。
+    const rawFindOne = fileRepo.findOne;
+    let lastFileRow: any = null;
+    fileRepo.findOne = jest.fn(async (...args: any[]) => {
+      lastFileRow = await rawFindOne(...args);
+      return lastFileRow;
+    });
+    const shareRepo = {
+      findOne: jest.fn(async () => (lastFileRow ? { id: 'share-1', ...lastFileRow } : null)),
+      create: jest.fn((x: any) => ({ id: 'share-1', ...x })),
+      save: jest.fn(async (x: any) => ({ id: 'share-1', ...x })),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+      createQueryBuilder: jest.fn(() => fileRepo.createQueryBuilder()),
+    };
+    fileRepo.manager.getRepository = (entity: any) => (entity === ShareLink ? shareRepo : fileRepo);
     rateLimit = { incrementCounter: jest.fn(), reset: jest.fn() };
     audit = { log: jest.fn() };
     const configCache = { get: jest.fn(async (_key: string, fallback: string) => fallback) };
     // M6 拆分：访问策略 / 密码 / IP 封禁实现已下沉到 FileAccessControlService，
     // 此处注入**真实实例**（依赖仍为 mock），使本节断言依旧覆盖真实实现而非桩。
-    const accessControl = new FileAccessControlService(
+    accessControl = new FileAccessControlService(
       fileRepo, bannedRepo, audit as any, configCache as any, rateLimit,
     );
     service = new FileService(
@@ -556,23 +597,27 @@ describe('FileService - access policy branches', () => {
       accessControl,
       // 本 describe 只覆盖访问策略分支，不上传文件，上传配置域注入空桩即可
       {} as any,
+      {} as any, // fileTags（标签域已下沉）
+      {} as any, // objectCleanup（远端对象回收已下沉）
+      {} as any, // sourceRouter（回源路由已下沉）
+      { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue([]) } as any, // events
     );
   });
 
   it('updates access policy only for existing writable owner files', async () => {
     fileRepo.findOne.mockResolvedValue(null);
-    await expect(service.updateAccessType('f', 'public' as any, makeUser(ownerId))).rejects.toThrow(NotFoundException);
+    await expect(accessControl.updateAccessType('f', 'public' as any, makeUser(ownerId))).rejects.toThrow(NotFoundException);
     await expect(service.updateAccessCount('f', 1, makeUser(ownerId))).rejects.toThrow(NotFoundException);
-    await expect(service.setPassword('f', 'x', makeUser(ownerId))).rejects.toThrow(NotFoundException);
-    await expect(service.updateExpires('f', 1, makeUser(ownerId))).rejects.toThrow(NotFoundException);
+    await expect(accessControl.setPassword('f', 'x', makeUser(ownerId))).rejects.toThrow(NotFoundException);
+    await expect(accessControl.updateExpires('f', 1, makeUser(ownerId))).rejects.toThrow(NotFoundException);
 
     fileRepo.findOne.mockResolvedValue(makeTargetFile());
-    await service.updateAccessType('f', 'public' as any, makeUser(ownerId));
+    await accessControl.updateAccessType('f', 'public' as any, makeUser(ownerId));
     await service.updateAccessCount('f', -1, makeUser(ownerId));
-    await service.setPassword('f', '', makeUser(ownerId));
-    await service.setPassword('f', 'secret', makeUser(ownerId));
-    await service.updateExpires('f', null, makeUser(ownerId));
-    await service.updateExpires('f', 2, makeUser(ownerId));
+    await accessControl.setPassword('f', '', makeUser(ownerId));
+    await accessControl.setPassword('f', 'secret', makeUser(ownerId));
+    await accessControl.updateExpires('f', null, makeUser(ownerId));
+    await accessControl.updateExpires('f', 2, makeUser(ownerId));
     expect(fileRepo.update).toHaveBeenCalledTimes(6);
 
     (service as any).accessCountMax = 5;
@@ -583,53 +628,53 @@ describe('FileService - access policy branches', () => {
 
   it('checks passwords, privacy and access limits across all outcomes', async () => {
     fileRepo.findOne.mockResolvedValueOnce(null).mockResolvedValueOnce({ password: null });
-    await expect(service.verifyPassword('f', 'x')).resolves.toBe(true);
-    await expect(service.verifyPassword('f', 'x')).resolves.toBe(true);
+    await expect(accessControl.verifyPassword('f', 'x')).resolves.toBe(true);
+    await expect(accessControl.verifyPassword('f', 'x')).resolves.toBe(true);
     fileRepo.findOne.mockResolvedValueOnce({ password: await require('bcryptjs').hash('ok', 4) });
-    await expect(service.verifyPassword('f', 'ok')).resolves.toBe(true);
+    await expect(accessControl.verifyPassword('f', 'ok')).resolves.toBe(true);
 
     fileRepo.findOne.mockResolvedValueOnce(null).mockResolvedValueOnce({ password: 'x' });
-    await expect(service.hasPassword('f')).resolves.toBe(false);
-    await expect(service.hasPassword('f')).resolves.toBe(true);
+    await expect(accessControl.hasPassword('f')).resolves.toBe(false);
+    await expect(accessControl.hasPassword('f')).resolves.toBe(true);
     fileRepo.findOne.mockResolvedValueOnce(null).mockResolvedValueOnce({ accessType: 'private' }).mockResolvedValueOnce({ accessType: 'public' });
-    await expect(service.isPrivateFile('f')).resolves.toBe(false);
-    await expect(service.isPrivateFile('f')).resolves.toBe(true);
-    await expect(service.isPrivateFile('f')).resolves.toBe(false);
+    await expect(accessControl.isPrivateFile('f')).resolves.toBe(false);
+    await expect(accessControl.isPrivateFile('f')).resolves.toBe(true);
+    await expect(accessControl.isPrivateFile('f')).resolves.toBe(false);
 
     fileRepo.findOne.mockResolvedValueOnce(null);
-    await expect(service.checkAndIncrementAccess('f')).resolves.toEqual({ allowed: false, reason: '文件不存在' });
+    await expect(accessControl.checkAndIncrementAccess('f')).resolves.toEqual({ allowed: false, reason: '文件不存在' });
     fileRepo.findOne.mockResolvedValueOnce({ expiresIn: 1, expiresStartAt: new Date(Date.now() - 7200000), maxAccessCount: -1 });
-    await expect(service.checkAndIncrementAccess('f')).resolves.toEqual({ allowed: false, reason: '文件分享已过期' });
+    await expect(accessControl.checkAndIncrementAccess('f')).resolves.toEqual({ allowed: false, reason: '文件分享已过期' });
     fileRepo.findOne.mockResolvedValueOnce({ expiresIn: null, expiresStartAt: null, maxAccessCount: -1 });
-    await expect(service.checkAndIncrementAccess('f')).resolves.toEqual({ allowed: true });
+    await expect(accessControl.checkAndIncrementAccess('f')).resolves.toEqual({ allowed: true });
     fileRepo.findOne.mockResolvedValueOnce({ expiresIn: 1, expiresStartAt: new Date(), maxAccessCount: 2 });
     fileRepo.createQueryBuilder.mockReturnValue(qb({ affected: 0 }));
-    await expect(service.checkAndIncrementAccess('f')).resolves.toEqual({ allowed: false, reason: '文件访问次数已用尽' });
+    await expect(accessControl.checkAndIncrementAccess('f')).resolves.toEqual({ allowed: false, reason: '文件访问次数已用尽' });
     fileRepo.findOne.mockResolvedValueOnce({ maxAccessCount: 2 });
     fileRepo.createQueryBuilder.mockReturnValue(qb({ affected: 1 }));
-    await expect(service.checkAndIncrementAccess('f')).resolves.toEqual({ allowed: true });
+    await expect(accessControl.checkAndIncrementAccess('f')).resolves.toEqual({ allowed: true });
   });
 
   it('returns permanent, temporary and absent IP ban states', async () => {
     bannedRepo.createQueryBuilder.mockReturnValue(qb(null));
-    await expect(service.isIPBanned('ip')).resolves.toEqual({ banned: false });
+    await expect(accessControl.isIPBanned('ip')).resolves.toEqual({ banned: false });
     bannedRepo.createQueryBuilder.mockReturnValue(qb({ isPermanent: true }));
-    await expect(service.isIPBanned('ip')).resolves.toEqual(expect.objectContaining({ banned: true, message: expect.stringContaining('永久') }));
+    await expect(accessControl.isIPBanned('ip')).resolves.toEqual(expect.objectContaining({ banned: true, message: expect.stringContaining('永久') }));
     bannedRepo.createQueryBuilder.mockReturnValue(qb({ isPermanent: false, expiresAt: new Date(Date.now() + 60000) }));
-    await expect(service.isIPBanned('ip')).resolves.toEqual(expect.objectContaining({ banned: true, message: expect.stringContaining('分钟') }));
+    await expect(accessControl.isIPBanned('ip')).resolves.toEqual(expect.objectContaining({ banned: true, message: expect.stringContaining('分钟') }));
   });
 
   it('records password attempts below threshold, initial ban and escalated ban', async () => {
     rateLimit.incrementCounter.mockResolvedValueOnce({ count: 1, thresholdReached: false });
-    await service.recordFailedPasswordAttempt('ip');
+    await accessControl.recordFailedPasswordAttempt('ip');
     expect(bannedRepo.upsert).not.toHaveBeenCalled();
 
     rateLimit.incrementCounter.mockResolvedValueOnce({ count: 5, thresholdReached: true }).mockResolvedValueOnce({ count: 1, thresholdReached: false });
-    await service.recordFailedPasswordAttempt('ip');
+    await accessControl.recordFailedPasswordAttempt('ip');
     expect(bannedRepo.upsert).toHaveBeenLastCalledWith(expect.objectContaining({ reason: expect.stringContaining('第1次') }), ['ip']);
 
     rateLimit.incrementCounter.mockResolvedValueOnce({ count: 5, thresholdReached: true }).mockResolvedValueOnce({ count: 5, thresholdReached: true });
-    await service.recordFailedPasswordAttempt('ip');
+    await accessControl.recordFailedPasswordAttempt('ip');
     expect(bannedRepo.upsert).toHaveBeenLastCalledWith(expect.objectContaining({ reason: expect.stringContaining('升级为6小时') }), ['ip']);
     expect(rateLimit.reset).toHaveBeenCalledWith('ban:ip');
   });
@@ -677,6 +722,7 @@ describe('ChunkUploadService - init 覆盖目标预校验', () => {
     const moduleRef: TestingModule = await Test.createTestingModule({
       providers: [
         ChunkUploadService,
+        { provide: FileUploadConfigService, useValue: { getMaxFileSize: jest.fn(async () => 100 * 1024 * 1024), getFileSampleFromPath: jest.fn() } },
         { provide: FileService, useValue: fileServiceMock },
         { provide: getQueueToken(QUEUE_NAMES.FILE_UPLOAD), useValue: { add: jest.fn() } },
         { provide: ConfigService, useValue: { get: jest.fn() } },
@@ -774,6 +820,12 @@ describe('FileService - G2-05 覆盖上传 uploadVersion 原子化（事务+悲�
         FileService,
         // M6 拆分：上传配置 / 类型校验域（用真实实现；其依赖 ConfigService / ConfigCacheService 已在下方提供）
         FileUploadConfigService,
+        { provide: FileTagService, useValue: { insertFileTags: jest.fn(async () => undefined) } },
+        { provide: FileUploadConfigService, useValue: { getMaxFileSize: jest.fn(async () => 100 * 1024 * 1024), getFileSampleFromPath: jest.fn() } },
+        { provide: EventEmitter2, useValue: { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue([]) } },
+        { provide: FileSourceRouterService, useValue: { openSourceStream: jest.fn(async () => null) } },
+        { provide: FileObjectCleanupService, useValue: { cleanupNonTelegramObject: jest.fn(async () => undefined), cleanupGDriveCacheObject: jest.fn(async () => undefined) } },
+        { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；
         // 这些套件只覆盖上传与覆盖逻辑，注入空桩即可（调用其方法会显式报错，避免静默通过）。
         { provide: FileAccessControlService, useValue: {} },
@@ -897,6 +949,12 @@ describe('FileService - 缓存预热不写状态（原 G2-06 条件更新已移�
         FileService,
         // M6 拆分：上传配置 / 类型校验域（用真实实现；其依赖 ConfigService / ConfigCacheService 已在下方提供）
         FileUploadConfigService,
+        { provide: FileTagService, useValue: { insertFileTags: jest.fn(async () => undefined) } },
+        { provide: FileUploadConfigService, useValue: { getMaxFileSize: jest.fn(async () => 100 * 1024 * 1024), getFileSampleFromPath: jest.fn() } },
+        { provide: EventEmitter2, useValue: { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue([]) } },
+        { provide: FileSourceRouterService, useValue: { openSourceStream: jest.fn(async () => null) } },
+        { provide: FileObjectCleanupService, useValue: { cleanupNonTelegramObject: jest.fn(async () => undefined), cleanupGDriveCacheObject: jest.fn(async () => undefined) } },
+        { provide: FolderService, useValue: { sweepDeletedFolders: jest.fn(async () => 0) } },
         // M6 拆分：访问策略 / 密码 / 封禁域已下沉到 FileAccessControlService；
         // 这些套件只覆盖上传与覆盖逻辑，注入空桩即可（调用其方法会显式报错，避免静默通过）。
         { provide: FileAccessControlService, useValue: {} },

@@ -32,6 +32,8 @@ import { TelegramBotPollingService } from './telegram-bot-polling.service';
 import { TelegramBotPublicController } from './telegram-bot-public.controller';
 import { TelegramBotQuotaService } from './telegram-bot-quota.service';
 import { TelegramBotTokenCryptoService } from './telegram-bot-token-crypto.service';
+import { BotMessageDeliveryService } from './bot-message-delivery.service';
+import { BotCommandHandlerService } from './bot-command-handler.service';
 
 /**
  * Bot 账号池副本链的**依赖装配**回归门禁（容器级）。
@@ -87,6 +89,8 @@ describe('Bot 账号池副本链：可选依赖的真实装配（容器级）', 
 
     const moduleRef = await compile([
       TelegramBotDispatchService,
+      BotMessageDeliveryService,
+      BotCommandHandlerService,
       { provide: TelegramService, useValue: deps.telegramService },
       { provide: TelegramBotConfigService, useValue: deps.botConfigService },
       { provide: TelegramBotQuotaService, useValue: deps.quotaService },
@@ -253,6 +257,8 @@ describe('Bot 账号池副本链：依赖确实未注册时仍降级（单账号
   it('TelegramBotDispatchService：账号池/镜像依赖缺失时全部为 null', async () => {
     const moduleRef = await compile([
       TelegramBotDispatchService,
+      BotMessageDeliveryService,
+      BotCommandHandlerService,
       { provide: TelegramService, useValue: depMock('TelegramService') },
       { provide: TelegramBotConfigService, useValue: depMock('TelegramBotConfigService') },
       { provide: TelegramBotQuotaService, useValue: depMock('TelegramBotQuotaService') },

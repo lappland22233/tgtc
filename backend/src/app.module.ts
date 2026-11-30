@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { Module, OnApplicationShutdown } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ScheduleModule } from '@nestjs/schedule';
@@ -18,6 +18,9 @@ import { DirectoryNamespaceModule } from './common/services/directory-namespace.
 import { StreamResponderModule } from './common/services/stream-responder.module';
 import { AccessLogModule } from './common/access-log.module';
 import { JobsModule } from './jobs/jobs.module';
+import { PeriodicTaskModule } from './jobs/periodic-task.module';
+import { AccountPoolCoreModule } from './telegram-account-pool/account-pool-core.module';
+import { shutdownBcryptPool } from './common/utils/bcrypt-pool';
 import { AlertModule } from './alert/alert.module';
 import { TelegramModule } from './telegram/telegram.module';
 import { SecurityModule } from './security/security.module';
@@ -53,6 +56,8 @@ import { StorageModule } from './storage/storage.module';
     DirectoryNamespaceModule,
     StreamResponderModule,
     AccessLogModule,
+    PeriodicTaskModule,
+    AccountPoolCoreModule,
     JobsModule,
     AlertModule,
     SecurityModule,
@@ -70,4 +75,9 @@ import { StorageModule } from './storage/storage.module';
     StorageModule,
   ],
 })
-export class AppModule {}
+export class AppModule implements OnApplicationShutdown {
+  onApplicationShutdown(): void {
+    // bcrypt worker 池是模块单例（非 provider），在此显式收尾
+    shutdownBcryptPool();
+  }
+}

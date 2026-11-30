@@ -119,3 +119,62 @@ describe('useFileListQuery 搜索快照（下载与搜索修复 A 阶段）', ()
     scope.stop();
   });
 });
+
+/**
+ * C-09：目录浏览必须走**有界分页**，不能因为目录里有一万个文件就整目录拉取。
+ * 后端 /folders/contents 已支持 page/limit，而浏览路径实际走 /files?folderId=
+ * 的游标分页；这里锁定「带 folderId + 每页有界」这条契约。
+ * （conflict-detector 仍取全量 contents 是刻意的：重名检测需要完整集合。）
+ */
+describe('useFileListQuery 目录浏览分页（C-09）', () => {
+  it('进入目录后按 folderId 请求，且每页 limit 有界', async () => {
+    const scope = effectScope();
+    const stores = createStores();
+    stores.folderStore.currentFolderId = 'fd-1';
+    const q = scope.run(() => useFileListQuery({
+      fileStore: stores.fileStore as any,
+      folderStore: stores.folderStore as any,
+      route: createRouteQuery() as any,
+      router: { replace: vi.fn() } as any,
+    }))!;
+
+    await nextTick();
+    await q.loadMoreFiles();
+    await nextTick();
+
+    expect(lastArg(stores, 6)).toBe('fd-1');
+    const limit = lastArg(stores, 1) as number;
+    expect(Number.isFinite(limit)).toBe(true);
+    expect(limit).toBeGreaterThan(0);
+    expect(limit).toBeLessThanOrEqual(100);
+    scope.stop();
+  });
+
+  it('翻页只递增页码，limit 与 folderId 保持不变（不整目录拉取）', async () => {
+    const scope = effectScope();
+    const stores = createStores();
+    stores.folderStore.currentFolderId = 'fd-2';
+    // 返回满页，令 hasMore 为真，翻页才会真的发第二次请求
+    stores.fileStore.fetchFilesPage = vi.fn(async (_page: number, limit: number) => ({
+      files: Array.from({ length: limit }, (_, i) => ({ id: 'f-' + _page + '-' + i, originalName: i + '.txt' })),
+      total: 10000,
+    }));
+    const q = scope.run(() => useFileListQuery({
+      fileStore: stores.fileStore as any,
+      folderStore: stores.folderStore as any,
+      route: createRouteQuery() as any,
+      router: { replace: vi.fn() } as any,
+    }))!;
+
+    await nextTick();
+    await q.loadMoreFiles();
+    const firstLimit = lastArg(stores, 1);
+    await q.loadMoreFiles();
+    await nextTick();
+
+    expect(lastArg(stores, 1)).toBe(firstLimit);
+    expect(lastArg(stores, 6)).toBe('fd-2');
+    expect(lastArg(stores, 0)).toBeGreaterThan(1);
+    scope.stop();
+  });
+});

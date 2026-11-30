@@ -3,6 +3,7 @@ import { JwtService } from '@nestjs/jwt';
 import { InjectRepository, InjectDataSource } from '@nestjs/typeorm';
 import { Repository, DataSource } from 'typeorm';
 import * as bcrypt from 'bcryptjs';
+import { hashPassword, comparePassword } from '../common/utils/bcrypt-pool';
 import * as crypto from 'crypto';
 import { User, UserRole } from '../common/entities/user.entity';
 import { VerificationCode } from '../common/entities/verification-code.entity';
@@ -13,6 +14,7 @@ import { ConfigCacheService } from '../common/services/config-cache.service';
 import { AuditService } from '../common/services/audit.service';
 import { AuditStatus } from '../common/entities/audit-log.entity';
 import { RegisterDto, LoginDto, VerifyEmailDto, SendCodeDto, ResetPasswordDto } from './auth.dto';
+import { isDatabaseUniqueViolation } from '../database/database-types';
 import { RateLimitService } from '../common/services/rate-limit.service';
 import { BCRYPT_ROUNDS } from '../common/constants/bcrypt';
 import { TurnstileService } from '../common/services/turnstile.service';
@@ -23,10 +25,9 @@ import { databaseQuery, getDatabaseType } from '../database/database-types';
  * 使"用户不存在"与"用户存在"路径耗时一致，消除时序侧信道（防邮箱枚举）。
  * 模块加载时用固定密码按 BCRYPT_ROUNDS 生成一次，保证哈希结构有效且轮数与真实校验一致。
  *
- * G9-16(P2)：bcryptjs 为纯 JS 实现。此处 hashSync 是唯一真正同步阻塞事件循环的调用
- * （仅在进程启动时执行一次，成本可接受）；其余均为 async API（内部 setImmediate 让出，
- * 但 CPU 仍占用主线程）。TODO: 登录/注册高峰如需彻底避免主线程 CPU 阻塞，评估将
- * bcrypt 哈希/比对迁移至 worker_threads，或切换原生 bcrypt（需 node-gyp，未确认不擅自改）。
+ * C-12：此处 hashSync 只在进程启动时执行一次，成本可接受；
+ * 运行期的哈希/比对已全部走 worker_threads 池（common/utils/bcrypt-pool），
+ * 不再占用主线程 CPU。dummy compare 与真实校验走同一个池，耗时对齐口径不变。
  */
 const DUMMY_PASSWORD_HASH = bcrypt.hashSync('timing-equalization-dummy', BCRYPT_ROUNDS);
 
@@ -114,7 +115,7 @@ export class AuthService {
       await this.validateVerificationCode(email, registerDto.code, 'register');
     }
 
-    const hashedPassword = await bcrypt.hash(registerDto.password, BCRYPT_ROUNDS);
+    const hashedPassword = await hashPassword(registerDto.password, BCRYPT_ROUNDS);
 
     // 使用事务 + 行锁确保超管角色的唯一性
     const queryRunner = this.dataSource.createQueryRunner();
@@ -184,9 +185,9 @@ export class AuthService {
       if (queryRunner.isTransactionActive) {
         await queryRunner.rollbackTransaction();
       }
-      // 处理唯一约束冲突（含邮箱唯一和 super_admin 角色唯一索引）
-      const code = (error as { code?: string }).code;
-      if (error instanceof Error && code === '23505') {
+      // 处理唯一约束冲突（含邮箱唯一和 super_admin 角色唯一索引）。
+      // 必须用跨方言判定：只看 '23505' 会把 SQLite 的并发注册透传成 500。
+      if (isDatabaseUniqueViolation(error)) {
         throw new BadRequestException('该邮箱已被注册');
       }
       throw error;
@@ -199,6 +200,15 @@ export class AuthService {
 
   async login(loginDto: LoginDto, ip: string): Promise<{ accessToken: string; user: Partial<User> }> {
     const now = new Date();
+    const normalizedEmail = loginDto.email.toLowerCase().trim();
+
+    // 预检必须**先于**封禁查询与 dummy bcrypt：被封禁的 IP 走 dummy compare 分支时
+    // 同样要执行纯 JS 的 bcrypt（~250ms 主线程 CPU），若仍排在预检之前，
+    // 高频请求就能绕过短窗口预算持续打满事件循环，使封禁本身成为 DoS 入口。
+    const preflight = await this.rateLimitService.checkLoginPreflight(ip, normalizedEmail);
+    if (!preflight.allowed) {
+      throw new UnauthorizedException(`登录请求过于频繁，请 ${preflight.waitMinutes ?? 1} 分钟后重试`);
+    }
 
     // 检查 IP 维度的封禁（G1-01：追加 unbannedAt IS NULL，软解封后不再判封禁）
     const bannedIP = await this.bannedIPRepository
@@ -214,7 +224,7 @@ export class AuthService {
     if (bannedIP) {
       // G1-03：封禁 IP 分支在 bcrypt 前执行 dummy compare 对齐耗时，
       // 并返回与"用户不存在/密码错误"一致的文案，消除枚举 oracle。
-      await bcrypt.compare(loginDto.password, DUMMY_PASSWORD_HASH);
+      await comparePassword(loginDto.password, DUMMY_PASSWORD_HASH);
       this.auditService.log({
         action: 'login_failed',
         userId: null,
@@ -226,14 +236,6 @@ export class AuthService {
         status: AuditStatus.FAILURE,
       });
       throw new UnauthorizedException('邮箱或密码错误');
-    }
-
-    // 在查用户及执行 bcrypt 前先施加数据库共享的 IP 与 IP+email 短窗口预算，
-    // 防止轮换邮箱绕过细粒度失败锁时仍可无限消耗纯 JS bcrypt CPU。
-    const normalizedEmail = loginDto.email.toLowerCase().trim();
-    const preflight = await this.rateLimitService.checkLoginPreflight(ip, normalizedEmail);
-    if (!preflight.allowed) {
-      throw new UnauthorizedException(`登录请求过于频繁，请 ${preflight.waitMinutes ?? 1} 分钟后重试`);
     }
 
     // 登录失败锁使用 IP + email 维度；成功登录时只重置此失败锁，预校验窗口自然过期。
@@ -248,7 +250,7 @@ export class AuthService {
     if (!user) {
       // 用户不存在时执行一次 dummy bcrypt.compare，使本路径耗时与"用户存在"路径一致，
       // 消除时序侧信道（不存在 ~1ms vs 存在执行 bcrypt ~250ms），防止邮箱枚举
-      await bcrypt.compare(loginDto.password, DUMMY_PASSWORD_HASH);
+      await comparePassword(loginDto.password, DUMMY_PASSWORD_HASH);
 
       const loginMaxFailures = await this.getLoginMaxFailures();
       const loginLockDuration = await this.getLoginLockDuration();
@@ -273,7 +275,7 @@ export class AuthService {
     // G1-03：封禁 / 未验证邮箱在 bcrypt 前快速返回差异化文案会构成枚举 oracle。
     // 统一先执行 dummy bcrypt.compare 对齐耗时，再返回与"密码错误"一致的文案。
     if (user.isBanned) {
-      await bcrypt.compare(loginDto.password, DUMMY_PASSWORD_HASH);
+      await comparePassword(loginDto.password, DUMMY_PASSWORD_HASH);
       this.auditService.log({
         action: 'login_failed',
         userId: user.id,
@@ -287,7 +289,7 @@ export class AuthService {
     // 邮箱验证开启时，未验证用户不允许登录
     const emailVerificationEnabled = await this.getConfigValue('EMAIL_VERIFICATION_ENABLED', 'false');
     if (!user.emailVerified && emailVerificationEnabled === 'true') {
-      await bcrypt.compare(loginDto.password, DUMMY_PASSWORD_HASH);
+      await comparePassword(loginDto.password, DUMMY_PASSWORD_HASH);
       this.auditService.log({
         action: 'login_failed',
         userId: user.id,
@@ -298,7 +300,7 @@ export class AuthService {
       throw new UnauthorizedException('邮箱或密码错误');
     }
 
-    const isPasswordValid = await bcrypt.compare(loginDto.password, user.password);
+    const isPasswordValid = await comparePassword(loginDto.password, user.password);
 
     if (!isPasswordValid) {
       const loginMaxFailures2 = await this.getLoginMaxFailures();
@@ -307,12 +309,17 @@ export class AuthService {
         loginLimitKey, 'login_failure',
         loginMaxFailures2, loginLockDuration2, loginLockDuration2,
       );
-      // 审计日志：登录失败（密码错误）
+      // 审计日志：登录失败（密码错误）。attempts 必须是**实际**失败次数，
+      // 写配置上限会让审计无法区分「首次失败」与「即将被锁」。
       this.auditService.log({
         action: 'login_failed',
         userId: user.id,
         ip,
-        metadata: { reason: '密码错误', attempts: loginMaxFailures2 },
+        metadata: {
+          reason: '密码错误',
+          attempts: result.attemptCount ?? undefined,
+          maxAttempts: loginMaxFailures2,
+        },
         status: AuditStatus.FAILURE,
       });
       if (!result.allowed) {
@@ -473,7 +480,7 @@ export class AuthService {
     const email = dto.email.toLowerCase().trim();
     await this.validateVerificationCode(email, dto.code, 'reset_password');
 
-    const hashedPassword = await bcrypt.hash(dto.newPassword, BCRYPT_ROUNDS);
+    const hashedPassword = await hashPassword(dto.newPassword, BCRYPT_ROUNDS);
     await this.userRepository.update(
       { email },
       { password: hashedPassword, passwordUpdatedAt: new Date() },

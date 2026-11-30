@@ -39,6 +39,10 @@ __decorate([
     __metadata("design:type", String)
 ], File.prototype, "mimeType", void 0);
 __decorate([
+    (0, typeorm_1.Column)({ type: 'varchar', length: 16, nullable: true }),
+    __metadata("design:type", String)
+], File.prototype, "detectedExtension", void 0);
+__decorate([
     (0, typeorm_1.Column)('bigint'),
     __metadata("design:type", Number)
 ], File.prototype, "size", void 0);
@@ -90,6 +94,18 @@ __decorate([
     (0, typeorm_1.Column)({ type: 'varchar', length: 16, nullable: true, default: 'none', comment: 'Google 缓存状态' }),
     __metadata("design:type", String)
 ], File.prototype, "gdriveCacheStatus", void 0);
+__decorate([
+    (0, typeorm_1.Column)({ type: 'int', default: 0, comment: 'Google 缓存同步尝试次数' }),
+    __metadata("design:type", Number)
+], File.prototype, "gdriveCacheAttempts", void 0);
+__decorate([
+    (0, typeorm_1.Column)({ type: 'varchar', length: 500, nullable: true, comment: 'Google 缓存最近失败原因' }),
+    __metadata("design:type", String)
+], File.prototype, "gdriveCacheLastError", void 0);
+__decorate([
+    (0, typeorm_1.Column)({ type: (0, database_types_1.databaseColumnType)('timestamptz'), nullable: true, comment: 'Google 缓存下次重试时间' }),
+    __metadata("design:type", Date)
+], File.prototype, "gdriveCacheNextRetryAt", void 0);
 __decorate([
     (0, typeorm_1.Column)({ type: 'varchar', length: 512, nullable: true, default: null }),
     __metadata("design:type", String)
@@ -174,6 +190,10 @@ __decorate([
     __metadata("design:type", String)
 ], File.prototype, "uploadFailureReason", void 0);
 __decorate([
+    (0, typeorm_1.Column)({ type: 'text', nullable: true }),
+    __metadata("design:type", String)
+], File.prototype, "overwriteSnapshot", void 0);
+__decorate([
     (0, typeorm_1.CreateDateColumn)(),
     __metadata("design:type", Date)
 ], File.prototype, "createdAt", void 0);
@@ -183,6 +203,7 @@ __decorate([
 ], File.prototype, "updatedAt", void 0);
 exports.File = File = __decorate([
     (0, typeorm_1.Entity)('files'),
+    (0, typeorm_1.Index)('idx_files_gdrive_cache_sweep', ['gdriveCacheStatus', 'gdriveCacheNextRetryAt']),
     (0, typeorm_1.Index)('idx_files_uploader_folder_deleted', ['uploaderId', 'folderId', 'isDeleted']),
     (0, typeorm_1.Index)('idx_files_gdrive_cache_ref', ['gdriveCacheAccountId', 'gdriveCacheObjectRef'])
 ], File);
