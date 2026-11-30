@@ -2157,6 +2157,10 @@ export class FileService implements OnModuleInit {
       }
     }
 
+    // 约束权威在 legacy ShareLink：File 镜像可能因历史写入路径失真，
+    // 只读镜像会让「已设密码」的文件经公开直链零凭据访问。
+    await this.accessControl.rejectIfConstrainedForDirectAccess(file);
+
     const { stream, actualSize } = await this.getDownloadStream(file);
 
     let accessLogId: string | undefined;
@@ -2366,6 +2370,8 @@ export class FileService implements OnModuleInit {
   private async getPublicMediaFile(id: string): Promise<File> {
     const file = await this.fileRepository.findOne({ where: { id, isDeleted: false } });
     if (!file) throw new NotFoundException('媒体文件不存在');
+    // 终态优先于约束判定：已 error 的文件无论有无约束都应是 410，而不是 403。
+    this.assertFileUsable(file);
     if (file.accessType !== FileAccessType.PUBLIC) {
       throw new ForbiddenException('此文件为私有文件，不提供媒体直链');
     }
@@ -2382,6 +2388,9 @@ export class FileService implements OnModuleInit {
     if (file.password || file.maxAccessCount > 0) {
       throw new ForbiddenException('受密码或访问次数保护的文件不能使用媒体直链');
     }
+    // 约束权威在 legacy ShareLink：File 镜像可能滞后（例如用户经 PATCH /shares/:id
+    // 给该文件的 legacy 行设了密码），只读镜像会让媒体直链零凭据绕过密码。
+    await this.accessControl.rejectIfConstrainedForDirectAccess(file);
     // G5-12：清理冗余的过期判断死代码。
     // 原实现中一旦 expiresIn 非空，无论是否已过期最终都会抛异常（要么「已过期」，
     // 要么「限时不能直链」），即所有限时文件一律禁止永久媒体直链。
@@ -2389,7 +2398,6 @@ export class FileService implements OnModuleInit {
     if (file.expiresIn !== null && file.expiresIn !== undefined) {
       throw new ForbiddenException('限时文件不能使用永久媒体直链');
     }
-    this.assertFileUsable(file);
     if (file.status === 'processing' && !(await this.fileCacheService.getCachedPath(file.id))) {
       throw new BadRequestException('文件正在处理中，请稍后刷新重试');
     }

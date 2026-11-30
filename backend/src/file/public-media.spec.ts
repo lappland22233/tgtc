@@ -25,6 +25,8 @@ function createService(file: Record<string, unknown>) {
       isNoCacheMode: jest.fn().mockReturnValue(false),
       getOrCacheRangeStream: jest.fn().mockResolvedValue(null),
     },
+    // 约束判定委托给权威侧（本文件聚焦媒体校验，默认无约束）
+    accessControl: { rejectIfConstrainedForDirectAccess: jest.fn(async () => undefined) },
   });
   return service;
 }
@@ -48,6 +50,16 @@ describe('FileService public media validation', () => {
   it('accepts an unrestricted public image', async () => {
     const service = createService(publicImage);
     await expect((service as any).getPublicMediaFile(publicImage.id)).resolves.toEqual(publicImage);
+  });
+
+  it('权威侧设了约束时媒体直链必须拒绝（File 镜像干净也不得绕过）', async () => {
+    const service = createService(publicImage);
+    (service as any).accessControl.rejectIfConstrainedForDirectAccess = jest.fn(async () => {
+      throw new ForbiddenException('受密码保护的文件不能使用公开直链');
+    });
+    await expect((service as any).getPublicMediaFile(publicImage.id)).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
   });
 
   it('公开媒体 metadata 预检复用授权校验并只返回合法 size', async () => {
@@ -392,6 +404,22 @@ describe('FileService R4 恢复成功路径回写', () => {
 });
 
 describe('FileService R5 已 error 文件全入口 410', () => {
+  it('error 状态优先于约束判定：权威侧有约束也必须是 410 而非 403', async () => {
+    const service = bareFileService();
+    Object.assign(service, {
+      fileRepository: { findOne: jest.fn().mockResolvedValue({ ...publicImage, status: 'error' }) },
+      fileCacheService: { getCachedPath: jest.fn().mockReturnValue(null) },
+      logger: { warn: jest.fn() },
+      accessControl: {
+        rejectIfConstrainedForDirectAccess: jest.fn(async () => {
+          throw new ForbiddenException('受密码保护的文件不能使用公开直链');
+        }),
+      },
+    });
+    await expect((service as any).getPublicMediaFile(publicImage.id)).rejects.toBeInstanceOf(GoneException);
+    expect((service as any).accessControl.rejectIfConstrainedForDirectAccess).not.toHaveBeenCalled();
+  });
+
   it('getPublicMediaStream 对已 error 文件抛 GoneException', async () => {
     const service = bareFileService();
     Object.assign(service, {

@@ -648,6 +648,7 @@ export class ShareService {
 
     if (Object.keys(patch).length > 0) {
       await this.shareLinkRepo.update({ id, creatorId, isDeleted: false }, patch);
+      await this.mirrorLegacyConstraintsToFile(link, patch);
     }
 
     // 审计 metadata 剔除明文密码，仅记录是否设置密码
@@ -665,6 +666,25 @@ export class ShareService {
     // 并去除 bcrypt 哈希，避免泄漏密码哈希。
     const updated = await this.getShareByIdRaw(id, creatorId);
     return this.sanitizeShareLink(updated);
+  }
+
+  /**
+   * legacy 行（token = 文件 ID）是文件约束的权威载体，但 File 上的 5 个
+   * `@deprecated` 列仍是若干公开直链入口的快速拒绝依据。若这里只写权威侧，
+   * File 镜像会失真，公开媒体直链可能绕过刚设置的密码。
+   *
+   * 随机 token 的独立分享不镜像：它不承载文件级约束，也不该污染 File。
+   * 只透传真正出现在 patch 里的字段，避免用读快照覆盖并发写入。
+   */
+  private async mirrorLegacyConstraintsToFile(link: ShareLink, patch: Partial<ShareLink>): Promise<void> {
+    if (link.targetType !== ShareTargetType.FILE || link.token !== link.targetId) return;
+    const mirrored: Partial<File> = {};
+    if (patch.password !== undefined) mirrored.password = patch.password;
+    if (patch.maxAccessCount !== undefined) mirrored.maxAccessCount = patch.maxAccessCount;
+    if (patch.expiresIn !== undefined) mirrored.expiresIn = patch.expiresIn;
+    if (patch.expiresStartAt !== undefined) mirrored.expiresStartAt = patch.expiresStartAt;
+    if (Object.keys(mirrored).length === 0) return;
+    await this.fileRepo.update({ id: link.targetId }, mirrored);
   }
 
   async cancelShare(id: string, creatorId: string): Promise<void> {

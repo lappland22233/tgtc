@@ -81,7 +81,7 @@ describe('ShareService（L6/N2）', () => {
       update: jest.fn(async () => ({ affected: 1 })),
       createQueryBuilder: jest.fn(() => makeQueryBuilder(qbAffected)),
     };
-    fileRepo = { findOne: jest.fn() };
+    fileRepo = { findOne: jest.fn(), update: jest.fn(async () => ({ affected: 1 })) };
     folderRepo = { findOne: jest.fn() };
     audit = { log: jest.fn(), logAwait: jest.fn() };
     passwordService = {
@@ -469,9 +469,40 @@ describe('ShareService（L6/N2）', () => {
       const patch = (shareLinkRepo.update as jest.Mock).mock.calls[0][1];
       expect(patch).not.toHaveProperty('status');
     });
+
+    /**
+     * legacy 行（token = targetId）是文件约束的权威载体，但公开直链入口仍会读
+     * File 镜像做快速拒绝。只写权威侧会让镜像失真，从而绕过刚设置的密码。
+     */
+    it('legacy 行变更时同步镜像到 File（否则公开直链可绕过密码）', async () => {
+      const link = makeLink({ token: fileId, targetId: fileId, maxAccessCount: 10 });
+      shareLinkRepo.findOne.mockResolvedValue(link);
+      (fileRepo.update as jest.Mock).mockClear();
+
+      await service.updateShare(link.id, link.creatorId, { password: 'new-secret', maxAccessCount: 3 });
+
+      expect(fileRepo.update).toHaveBeenCalledTimes(1);
+      const [criteria, patch] = (fileRepo.update as jest.Mock).mock.calls[0];
+      expect(criteria).toEqual({ id: fileId });
+      expect(patch).toMatchObject({ maxAccessCount: 3 });
+      // 密码必须落的是哈希，不能是明文
+      expect(patch.password).toBeTruthy();
+      expect(patch.password).not.toBe('new-secret');
+    });
+
+    it('正向对照：随机 token 的独立分享不写 File 镜像', async () => {
+      const link = makeLink({ token: 'tok123456789', targetId: fileId });
+      shareLinkRepo.findOne.mockResolvedValue(link);
+      (fileRepo.update as jest.Mock).mockClear();
+
+      await service.updateShare(link.id, link.creatorId, { maxAccessCount: 5 });
+
+      expect(fileRepo.update).not.toHaveBeenCalled();
+    });
   });
 
-  describe('createShare', () => {    it('目标不属于创建者时拒绝（越权分享负向用例）', async () => {
+  describe('createShare', () => {
+    it('目标不属于创建者时拒绝（越权分享负向用例）', async () => {
       fileRepo.findOne.mockResolvedValue(null);
 
       await expect(service.createShare(otherUserId, {

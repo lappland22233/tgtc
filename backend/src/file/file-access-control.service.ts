@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -178,6 +179,31 @@ export class FileAccessControlService {
     });
 
     return { clearedConstraints: fileHasConstraints || legacyHasConstraints };
+  }
+
+  /**
+   * 公开直链/公开媒体入口的约束判定。
+   *
+   * 这两个入口历史上只读 File 镜像（`file.password` / `maxAccessCount` / `expiresIn`），
+   * 而权威侧是 legacy ShareLink —— 一旦用户经 `PATCH /shares/:id` 给该文件的 legacy 行
+   * 设了密码或次数，`/s/<id>` 会要求密码、而公开媒体直链仍可零凭据访问。
+   *
+   * 这里统一按权威侧判定：无约束直接放行（不为无约束文件物化分享行），
+   * 有约束则一律拒绝直链——公开直链本就不该承载密码/次数/时效语义。
+   */
+  async rejectIfConstrainedForDirectAccess(file: File): Promise<void> {
+    const share = await this.legacyShareRepo().findOne({ where: { token: file.id } });
+    // 与 enforceAccessConstraints 同口径：>0 才算次数限制；作品镜像可能滞后于权威侧
+    const hasConstraints = !!share && (
+      !!share.password
+      || (share.maxAccessCount ?? -1) > 0
+      || (share.expiresIn !== null && share.expiresIn !== undefined)
+    );
+    if (!hasConstraints) return;
+    if (share!.password) {
+      throw new ForbiddenException('受密码保护的文件不能使用公开直链');
+    }
+    throw new ForbiddenException('受访问次数或有效期限制的文件不能使用公开直链');
   }
 
   /** 把约束变更同步到权威侧；legacy 行不存在时按当前 File 镜像一次性创建 */
