@@ -107,6 +107,79 @@ export class FileAccessControlService {
     }
   }
 
+  /**
+   * 把文件转为公开，并**在权威侧**（legacy ShareLink）与镜像侧（File）同时清空
+   * 全部访问约束：密码、访问次数、有效期。
+   *
+   * `createDownloadLink('permanent')` 的承诺是「任何人可访问」。历史实现只更新 File 表，
+   * 而密码/次数/时效的执行点（`assertShareUsable`、`enforceAccessConstraints`）只读
+   * ShareLink —— 于是曾设过约束的文件生成的永久链接仍会索要密码或报「次数已用尽」。
+   *
+   * 判定条件必须两侧取并集：只看 File 会漏掉「File 已被清空、legacy 行仍带约束」的
+   * 历史脏数据，那种状态下连写回都会被跳过，缺陷自我维持。
+   *
+   * 返回值用于审计（是否真的清过约束），不决定是否写库。
+   */
+  async makePublicWithClearedConstraints(
+    id: string,
+    user: User,
+  ): Promise<{ clearedConstraints: boolean }> {
+    const file = await this.fileRepository.findOne({ where: { id, isDeleted: false } });
+    if (!file) {
+      throw new NotFoundException('文件不存在');
+    }
+    assertFileWritable(file, user);
+
+    // token 唯一索引覆盖软删行：转私有会软删该行，约束仍在其中，必须按 token 查全量
+    const legacy = await this.legacyShareRepo().findOne({ where: { token: id } });
+    const fileHasConstraints = !!file.password
+      || (file.maxAccessCount ?? -1) > 0
+      || (file.expiresIn !== null && file.expiresIn !== undefined);
+    const legacyHasConstraints = Boolean(legacy) && (
+      !!legacy!.password
+      || (legacy!.maxAccessCount ?? -1) > 0
+      || (legacy!.expiresIn !== null && legacy!.expiresIn !== undefined)
+    );
+    const legacyNeedsRestore = Boolean(legacy)
+      && (legacy!.isDeleted || legacy!.status !== ShareLinkStatus.ACTIVE);
+    if (
+      file.accessType === FileAccessType.PUBLIC
+      && !fileHasConstraints
+      && !legacyHasConstraints
+      && !legacyNeedsRestore
+    ) {
+      return { clearedConstraints: false };
+    }
+
+    // 同一事务：File 镜像与 ShareLink 权威必须一起翻转，否则会留下
+    // 「文件已公开但分享仍要密码」的中间态。
+    await this.fileRepository.manager.transaction(async (manager) => {
+      await manager.getRepository(File).update(id, {
+        accessType: FileAccessType.PUBLIC,
+        password: null,
+        maxAccessCount: -1,
+        currentAccessCount: 0,
+        expiresIn: null,
+        expiresStartAt: null,
+      });
+
+      if (!legacy) return;
+      // 只恢复既有行，不在此凭空物化：无约束的公开文件首次访问时由
+      // ensureLegacyPublicShare 懒创建，避免每次生成链接都写一行。
+      await manager.getRepository(ShareLink).update({ id: legacy.id }, {
+        password: null,
+        maxAccessCount: -1,
+        currentAccessCount: 0,
+        expiresIn: null,
+        expiresStartAt: null,
+        status: ShareLinkStatus.ACTIVE,
+        isDeleted: false,
+      });
+    });
+
+    return { clearedConstraints: fileHasConstraints || legacyHasConstraints };
+  }
+
   /** 把约束变更同步到权威侧；legacy 行不存在时按当前 File 镜像一次性创建 */
   private async mirrorConstraints(id: string, patch: Partial<ShareLink>): Promise<void> {
     const file = await this.fileRepository.findOne({ where: { id, isDeleted: false } });

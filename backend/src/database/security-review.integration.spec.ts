@@ -537,8 +537,10 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     await access.updateAccessType(file.id, 'private', owner);
     expect((await shareRepo.findOneByOrFail({ token: file.id })).isDeleted).toBe(true);
 
-    // 转回公开：createDownloadLink 会清空 File 侧遗留约束
+    // 转回公开：约束权威在 ShareLink，必须两侧一起清（见 makePublicWithClearedConstraints）
     await repo.update(file.id, { accessType: 'public', password: null, maxAccessCount: -1,
+      currentAccessCount: 0, expiresIn: null, expiresStartAt: null });
+    await shareRepo.update({ token: file.id }, { password: null, maxAccessCount: -1,
       currentAccessCount: 0, expiresIn: null, expiresStartAt: null });
 
     const downloader = Object.create(services.FileService.prototype);

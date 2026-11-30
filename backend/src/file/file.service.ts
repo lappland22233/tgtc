@@ -1959,19 +1959,13 @@ export class FileService implements OnModuleInit {
     if (mode === 'permanent') {
       // 公开链接承诺「任何人可访问」：文件遗留的密码/访问次数/时效约束会被
       // 旧公开链路（ensureLegacyPublicShare / checkAndIncrementAccess）继承或
-      // 拦截访客，转公开时一并显式清除（deprecated 字段语义：maxAccessCount<=0 不限）。
-      const hasLegacyConstraints = !!file.password
-        || (file.maxAccessCount ?? -1) > 0
-        || (file.expiresIn !== null && file.expiresIn !== undefined);
-      if (file.accessType !== FileAccessType.PUBLIC || hasLegacyConstraints) {
-        await this.fileRepository.update(id, {
-          accessType: FileAccessType.PUBLIC,
-          password: null,
-          maxAccessCount: -1,
-          currentAccessCount: 0,
-          expiresIn: null,
-          expiresStartAt: null,
-        });
+      // 拦截访客，转公开时一并显式清除。
+      //
+      // 必须走 accessControl：约束的执行点（assertShareUsable /
+      // enforceAccessConstraints）只读 legacy ShareLink，只改 File 表会让
+      // 永久链接继续索要密码或报「次数已用尽」。
+      const { clearedConstraints } = await this.accessControl.makePublicWithClearedConstraints(id, user);
+      if (clearedConstraints) {
         this.auditService.log({
           action: 'file_access_change',
           userId: user.id,
@@ -1979,7 +1973,7 @@ export class FileService implements OnModuleInit {
           resourceId: id,
           metadata: {
             accessType: FileAccessType.PUBLIC,
-            clearedLegacyConstraints: hasLegacyConstraints,
+            clearedLegacyConstraints: true,
             via: 'download-link',
           },
         });
