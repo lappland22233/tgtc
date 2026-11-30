@@ -135,6 +135,51 @@ describe('CacheSessionCoordinator follower 读取器', () => {
     expect((await collected).equals(payload)).toBe(true);
   });
 
+  /**
+   * 句柄复用路径的回归（仅 POSIX 生效，Windows 走每轮 open/close）。
+   *
+   * 生产事故：follower 在构建期间打开 tmp 并缓存句柄，构建完成后 tmp 被 rename
+   * 成正式缓存路径，下一轮仍用旧句柄 → 越过旧 inode 的 EOF 只读到 0 字节 →
+   * `offset < readLimit` 成立而 `isTerminal` 不成立 → pump 在 ready 恒真的
+   * waitForChange 上无限忙循环，下载永久挂住。
+   *
+   * 这里直接断言「读到 0 字节但还没结束」这种状态会终止而不是空转——用超时兜底，
+   * 缺陷存在时用例会超时失败，修复后正常结束。
+   */
+  it('句柄指向的路径已变（tmp 发布为正式缓存）时必须重开，不得空转挂住', async () => {
+    // 句柄复用只在 POSIX 启用；强制打开，否则 Windows 上根本覆盖不到这条缺陷路径
+    const reuseCoordinator = Object.create(coordinator) as CacheSessionCoordinator;
+    (reuseCoordinator as unknown as { shouldReuseFollowerHandle: () => boolean })
+      .shouldReuseFollowerHandle = () => true;
+
+    const payload = makePayload(CHUNK + 4096);
+    const tmpPath = path.join(dir, `${FILE_ID}.tmp`);
+    const cachePath = path.join(dir, FILE_ID);
+    await writeFile(tmpPath, payload.subarray(0, CHUNK));
+
+    const session = buildSession(tmpPath, payload.length);
+    session.bytesWritten = CHUNK;
+
+    const stream = reuseCoordinator.createFollowerStream(session);
+    // 先读到 tmp 的末尾：此轮之后句柄缓存里已存着 tmp 的句柄
+    const collected = readAll(stream);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    // 发布：内容落到正式缓存路径，tmp 仍是半块（旧句柄越过 EOF 只会读到 0 字节）
+    await writeFile(cachePath, payload);
+    session.bytesWritten = payload.length;
+    session.completed = true;
+    session.events.emit('progress');
+
+    const bytes = await Promise.race([
+      collected,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('follower 在路径切换后空转挂住')), 3000)),
+    ]);
+
+    expect(bytes.equals(payload)).toBe(true);
+  });
+
   it('读取完成后不再释放会话引用（fileAccessMap 更新）', async () => {
     const payload = makePayload(CHUNK);
     const tmpPath = path.join(dir, `${FILE_ID}.tmp`);

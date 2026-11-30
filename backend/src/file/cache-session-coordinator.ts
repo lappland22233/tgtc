@@ -178,8 +178,24 @@ type DirectReleaseReason = 'relay_completed' | 'upstream_error' | 'stream_closed
  */
 interface FollowerHandleCache {
   handle?: FileHandle;
+  /**
+   * 句柄打开时的路径。
+   *
+   * build 会话完成时 tmp 会被 rename 成正式缓存路径，`primaryPath()` 随之改变；
+   * 而已打开句柄仍指向 rename 前的 inode，读到旧文件末尾只会返回 0 字节。
+   * 那种情况下 `offset < readLimit` 仍成立、`isTerminal` 又不满足，pump 会在
+   * waitForChange（ready 恒为真）上无限忙循环，下载永久挂住。
+   * 因此每轮都必须核对路径身份，不一致就丢弃重开。
+   */
+  path?: string;
 }
 
+/**
+ * 句柄复用是否启用（见 `shouldReuseFollowerHandle`）。
+ *
+ * Windows 上活动读句柄会让 leader 的 `rename` 抛 EPERM/EBUSY，必须每轮开关；
+ * POSIX 下 rename 与活动句柄无关，可以长期持有。
+ */
 const FOLLOWER_REUSE_HANDLE = process.platform !== 'win32';
 
 /**
@@ -1270,7 +1286,7 @@ export class CacheSessionCoordinator {
       clearTimeout(session.teardownTimer);
       session.teardownTimer = undefined;
     }
-    const handleCache: FollowerHandleCache | undefined = FOLLOWER_REUSE_HANDLE ? {} : undefined;
+    const handleCache: FollowerHandleCache | undefined = coordinator.shouldReuseFollowerHandle() ? {} : undefined;
     const stream = coordinator.createFollowerReadable(session.fileId, {
       start,
       end,
@@ -1532,6 +1548,7 @@ export class CacheSessionCoordinator {
       if (cache) {
         const cached = cache.handle;
         cache.handle = undefined;
+        cache.path = undefined;
         void cached?.close().catch(() => {});
       }
     });
@@ -1555,7 +1572,7 @@ export class CacheSessionCoordinator {
    *
    * `handleCache` 非空时复用同一个读句柄（见 `createFollowerReadable` 的平台说明）：
    * 每轮 open/read/close 是全链路最贵的一段——libuv 线程池默认只有 4 个线程，
-   * 41 路并发下读盘往返本身就排队。句柄失效（读抛错）时丢弃并交由下一轮重开。
+   * 41 路并发下读盘往返本身就排队。句柄失效（读抛错、或目标路径已变）时丢弃并重开。
    */
   private async readFollowerBytes(
     primaryPath: () => string,
@@ -1566,20 +1583,30 @@ export class CacheSessionCoordinator {
     handleCache?: FollowerHandleCache,
   ): Promise<number> {
     if (handleCache?.handle) {
-      try {
-        const { bytesRead } = await handleCache.handle.read(buffer, 0, bytes, fileOffset);
-        return bytesRead;
-      } catch (error) {
-        const stale = handleCache.handle;
-        handleCache.handle = undefined;
-        await stale.close().catch(() => {});
-        throw error;
+      // 路径可能因会话发布（tmp → 正式缓存）而改变；旧句柄只持有 rename 前的 inode，
+      // 越过其 EOF 会稳定返回 0 字节，进而让 pump 无限忙循环。必须在用之前核对身份。
+      if (handleCache.path === primaryPath()) {
+        try {
+          const { bytesRead } = await handleCache.handle.read(buffer, 0, bytes, fileOffset);
+          return bytesRead;
+        } catch (error) {
+          const stale = handleCache.handle;
+          handleCache.handle = undefined;
+          handleCache.path = undefined;
+          await stale.close().catch(() => {});
+          throw error;
+        }
       }
+      const replaced = handleCache.handle;
+      handleCache.handle = undefined;
+      handleCache.path = undefined;
+      await replaced.close().catch(() => {});
     }
 
     let handle: FileHandle;
+    const openedPath = primaryPath();
     try {
-      handle = await fsp.open(primaryPath(), 'r');
+      handle = await fsp.open(openedPath, 'r');
     } catch (error) {
       const fallback = fallbackPath();
       if (!fallback) throw error;
@@ -1587,11 +1614,13 @@ export class CacheSessionCoordinator {
     }
     if (handleCache) {
       handleCache.handle = handle;
+      handleCache.path = openedPath;
       try {
         const { bytesRead } = await handle.read(buffer, 0, bytes, fileOffset);
         return bytesRead;
       } catch (error) {
         handleCache.handle = undefined;
+        handleCache.path = undefined;
         await handle.close().catch(() => {});
         throw error;
       }
@@ -1604,9 +1633,19 @@ export class CacheSessionCoordinator {
     }
   }
 
+  /**
+   * follower 读句柄是否可长期复用。
+   *
+   * 独立成方法而非直接用常量：这条分支在 Windows 开发机上永远走不到，
+   * 而「句柄指向的路径已变」正是只能在 POSIX 复现的缺陷，测试需要强制打开它。
+   */
+  protected shouldReuseFollowerHandle(): boolean {
+    return FOLLOWER_REUSE_HANDLE;
+  }
+
   createFollowerStream(session: CacheBuildSession, start = 0, end = session.expectedSize - 1): Readable {
     const coordinator = this;
-    const handleCache: FollowerHandleCache | undefined = FOLLOWER_REUSE_HANDLE ? {} : undefined;
+    const handleCache: FollowerHandleCache | undefined = coordinator.shouldReuseFollowerHandle() ? {} : undefined;
     return coordinator.createFollowerReadable(session.fileId, {
       start,
       end,
