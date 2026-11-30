@@ -18,6 +18,42 @@
 import { Logger, ServiceUnavailableException } from '@nestjs/common';
 import { Readable } from 'stream';
 import { createWriteStream } from 'fs';
+import {
+  DOWNLOAD_ERROR_CODES,
+  DOWNLOAD_RESOURCE_DEFAULTS,
+  DownloadResourceException,
+} from './download-resource-coordinator.service';
+
+/**
+ * 回源超时/中止必须带结构化错误码。
+ *
+ * 裸 Error 经 extractStructuredStreamError 得到 null，客户端只会收到无
+ * X-Tgtc-Error-Code 的 500，既无法区分「回源超时」与「服务端 bug」，
+ * 也无法自动退避重试。首字节到达前（头部未发出）时该码会写进响应头。
+ */
+function upstreamTimeoutError(message: string): DownloadResourceException {
+  return new DownloadResourceException({
+    status: 503,
+    errorCode: DOWNLOAD_ERROR_CODES.SERVER_BUSY,
+    message,
+    scope: 'upstream',
+    queueReason: 'upstream',
+    retryAfterMs: DOWNLOAD_RESOURCE_DEFAULTS.RETRY_AFTER_MS,
+  });
+}
+
+/**
+ * 停用/无缓存模式导致的中止不是「回源拥堵」，用可区分的错误码，
+ * 避免客户端把配置切换当成可重试故障风暴。
+ */
+function upstreamAbortedError(message: string): DownloadResourceException {
+  return new DownloadResourceException({
+    status: 503,
+    errorCode: DOWNLOAD_ERROR_CODES.SHUTTING_DOWN,
+    message,
+    scope: 'system',
+  });
+}
 
 /**
  * A-14：传输循环所需的最小会话结构。build 与 spool 会话都满足它，
@@ -112,12 +148,13 @@ export interface SessionResourceLease {
 }
 
 /**
- * follower 读块大小（字节）。
+ * follower 读块大小（字节），同时兼作 follower 流的 `highWaterMark`。
  *
- * 与历史实现一致（256KiB），同时兼作 follower 流的 `highWaterMark`：
- * 水位线等于单块大小时，流内最多只有一块数据，缓冲复用的判定条件才成立。
+ * 每个读块都是一次 libuv 线程池往返（open/read/close 或复用句柄后的 read），
+ * 线程池默认只有 4 个线程；41 路并发下 256KiB 的块会让读盘本身成为瓶颈。
+ * 1MiB 把往返次数降到 1/4，且单块仍是可接受的瞬时内存（每路最多两块在飞）。
  */
-const FOLLOWER_READ_CHUNK_BYTES = 256 * 1024;
+const FOLLOWER_READ_CHUNK_BYTES = 1024 * 1024;
 
 /** direct（有界滚动直通）窗口下限（字节） */
 const DIRECT_WINDOW_MIN_BYTES = 1 * 1024 * 1024;
@@ -131,6 +168,30 @@ const DIRECT_WINDOW_MAX_BYTES = 4 * 1024 * 1024;
 
 /** direct 流释放原因（首个生效者被记录，用于解释租约何时归还） */
 type DirectReleaseReason = 'relay_completed' | 'upstream_error' | 'stream_closed' | 'caller';
+
+/**
+ * follower 读句柄缓存。
+ *
+ * Windows 上活动读句柄会让 leader 的 `rename` 抛 EPERM/EBUSY，历史实现因此每轮
+ * open/read/close。POSIX 下 rename 与活动句柄无关，可以长期持有——而每轮三次
+ * 线程池往返在 41 路并发下会成为读盘瓶颈。平台差异收敛在这个常量里。
+ */
+interface FollowerHandleCache {
+  handle?: FileHandle;
+}
+
+const FOLLOWER_REUSE_HANDLE = process.platform !== 'win32';
+
+/**
+ * `progress` 事件的最小间隔（毫秒）与最小新增字节。
+ *
+ * 上游是 axios 流（约 16–64 KiB 一块），历史实现每块 emit 一次，等于每秒
+ * 数千次唤醒该会话上**全部** follower（每个都是 Promise 微任务 + 重新读盘）。
+ * 两个阈值取「先到者生效」：短窗口内靠时间兜底，快速上传时靠字节兜底，
+ * 二者都保证 follower 不会被饿住。
+ */
+const PROGRESS_EMIT_MIN_INTERVAL_MS = 20;
+const PROGRESS_EMIT_MIN_BYTES = 1024 * 1024;
 
 /**
  * follower 数据源（spool / build 两种会话的差异全部收敛于此）。
@@ -151,6 +212,8 @@ interface FollowerReadSource {
   isTerminal: (offset: number) => boolean;
   /** 读取 `bytes` 字节到 `buffer` 的 `fileOffset` 位置，返回实际读取字节数 */
   readInto: (buffer: Buffer, fileOffset: number, bytes: number) => Promise<number>;
+  /** 读句柄缓存（仅 POSIX 提供；Windows 保持每轮开关句柄） */
+  handleCache?: FollowerHandleCache;
   /**
    * 等待会话产生新数据（progress / complete / failed），禁止忙轮询。
    *
@@ -682,7 +745,7 @@ export class CacheSessionCoordinator {
     // 先挂 rejection 处理器再 abort：abort 同步 emit 'failed' 会使 completion reject，
     // 若放到 Promise.race 内才挂载会晚一个微任务，产生 unhandled rejection
     const completionSettled = session.completion.catch(() => {});
-    session.abort(new Error('无缓存模式已启用，缓存构建已中止'));
+    session.abort(upstreamAbortedError('无缓存模式已启用，缓存构建已中止'));
     await Promise.race([
       completionSettled,
       new Promise<void>(resolve => {
@@ -697,7 +760,7 @@ export class CacheSessionCoordinator {
     const count = this.buildSessions.size;
     if (count === 0) return;
     for (const session of this.buildSessions.values()) {
-      session.abort(new Error('无缓存模式已启用，缓存构建已中止'));
+      session.abort(upstreamAbortedError('无缓存模式已启用，缓存构建已中止'));
       // 防 unhandled rejection：构建收尾会 reject，这里显式吞掉
       session.completion.catch(() => {});
     }
@@ -725,6 +788,25 @@ export class CacheSessionCoordinator {
     const output = createWriteStream(outputPath, { flags: 'r+' });
     session.output = output;
     let outputError: Error | undefined;
+    /**
+     * progress 节流状态。
+     *
+     * 不能只靠「距上次 emit 的字节数」：写完最后一块后若不再有事件，等待者会
+     * 看不到尾部进度，只能等 complete 兜底（终态仍有即时 emit，见各调用方）。
+     * 也不能只靠时间：上游极慢时时间阈值虽满足，但没有新数据也没意义。
+     */
+    let lastEmitAt = 0;
+    let bytesSinceEmit = 0;
+    const emitProgress = (): void => {
+      const now = Date.now();
+      if (bytesSinceEmit < PROGRESS_EMIT_MIN_BYTES
+        && now - lastEmitAt < PROGRESS_EMIT_MIN_INTERVAL_MS) {
+        return;
+      }
+      lastEmitAt = now;
+      bytesSinceEmit = 0;
+      session.events.emit('progress');
+    };
     // 必须在首次 write 前监听；destroy() 期间的异步写回调可能晚于 error 事件。
     output.on('error', error => {
       outputError = error;
@@ -748,7 +830,8 @@ export class CacheSessionCoordinator {
         session.bytesWritten += chunk.length;
         // 已写入字节由 statfs 反映，同步核销逻辑预约（避免物理/逻辑双重扣减）
         lease.reservation.consume(chunk.length);
-        session.events.emit('progress');
+        bytesSinceEmit += chunk.length;
+        emitProgress();
         timers.resetIdle();
       }
       timers.stopIdle();
@@ -786,7 +869,7 @@ export class CacheSessionCoordinator {
     const firstByteDeadline = new Promise<never>((_, reject) => {
       if (this.buildFirstByteTimeoutMs <= 0) return;
       firstByteTimer = setTimeout(() => {
-        const error = new Error(`缓存构建首字节超时（${this.buildFirstByteTimeoutMs}ms）`);
+        const error = upstreamTimeoutError(`缓存构建首字节超时（${this.buildFirstByteTimeoutMs}ms）`);
         session.abort(error);
         reject(error);
       }, this.buildFirstByteTimeoutMs);
@@ -795,13 +878,13 @@ export class CacheSessionCoordinator {
     const resetIdleDeadline = () => {
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
-        session.abort(new Error(`缓存构建空闲超时（${this.buildIdleTimeoutMs}ms）`));
+        session.abort(upstreamTimeoutError(`缓存构建空闲超时（${this.buildIdleTimeoutMs}ms）`));
       }, this.buildIdleTimeoutMs);
       idleTimer.unref?.();
     };
     if (this.buildTotalTimeoutMs > 0) {
       totalTimer = setTimeout(() => {
-        const error = new Error(`缓存构建总超时（${this.buildTotalTimeoutMs}ms）`);
+        const error = upstreamTimeoutError(`缓存构建总超时（${this.buildTotalTimeoutMs}ms）`);
         session.abort(error);
         rejectTotal?.(error);
       }, this.buildTotalTimeoutMs);
@@ -981,7 +1064,7 @@ export class CacheSessionCoordinator {
     const resetIdleDeadline = () => {
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
-        session.abort(new Error(`spool 写入空闲超时（${this.buildIdleTimeoutMs}ms）`));
+        session.abort(upstreamTimeoutError(`spool 写入空闲超时（${this.buildIdleTimeoutMs}ms）`));
       }, this.buildIdleTimeoutMs);
       idleTimer.unref?.();
     };
@@ -991,7 +1074,7 @@ export class CacheSessionCoordinator {
     const firstByteDeadline = new Promise<never>((_, reject) => {
       if (this.buildFirstByteTimeoutMs <= 0) return;
       firstByteTimer = setTimeout(() => {
-        const error = new Error(`spool 首字节超时（${this.buildFirstByteTimeoutMs}ms）`);
+        const error = upstreamTimeoutError(`spool 首字节超时（${this.buildFirstByteTimeoutMs}ms）`);
         session.abort(error);
         reject(error);
       }, this.buildFirstByteTimeoutMs);
@@ -999,7 +1082,7 @@ export class CacheSessionCoordinator {
     });
     if (this.buildTotalTimeoutMs > 0) {
       totalTimer = setTimeout(() => {
-        const error = new Error(`spool 写入总超时（${this.buildTotalTimeoutMs}ms）`);
+        const error = upstreamTimeoutError(`spool 写入总超时（${this.buildTotalTimeoutMs}ms）`);
         session.abort(error);
         rejectTotal?.(error);
       }, this.buildTotalTimeoutMs);
@@ -1187,12 +1270,14 @@ export class CacheSessionCoordinator {
       clearTimeout(session.teardownTimer);
       session.teardownTimer = undefined;
     }
+    const handleCache: FollowerHandleCache | undefined = FOLLOWER_REUSE_HANDLE ? {} : undefined;
     const stream = coordinator.createFollowerReadable(session.fileId, {
       start,
       end,
       readLimit: () => session.bytesWritten,
       getError: () => session.error,
       isTerminal: () => session.completed,
+      handleCache,
       readInto: (buffer, fileOffset, bytes) => coordinator.readFollowerBytes(
         () => session.spoolPath,
         // spool 文件在整个保活期内路径不变：仅当会话已完成时才允许重试同路径
@@ -1200,6 +1285,7 @@ export class CacheSessionCoordinator {
         buffer,
         fileOffset,
         bytes,
+        handleCache,
       ),
       waitForChange: (offset, signal) => coordinator.waitForSessionChange(
         session,
@@ -1405,8 +1491,9 @@ export class CacheSessionCoordinator {
           if (offset < limit) {
             const available = Math.min(FOLLOWER_READ_CHUNK_BYTES, limit - offset, source.end - offset + 1);
             if (available > 0) {
-              // 每块独立分配：push 后所有权移交下游，绝不复用（见方法头部的所有权契约）
-              const buffer = this.allocateFollowerBuffer();
+              // 每块独立分配：push 后所有权移交下游，绝不复用（见方法头部的所有权契约）。
+              // 按实际可用字节分配：尾块与 `bytes=0-0` 之类的短区间探测不再白占 1MiB。
+              const buffer = this.allocateFollowerBuffer(available);
               const bytesRead = await source.readInto(buffer, offset, available);
               if (destroyed || finished) return;
               if (bytesRead > 0) {
@@ -1441,6 +1528,12 @@ export class CacheSessionCoordinator {
     readable.once('close', () => {
       destroyed = true;
       this.fileAccessMap.set(fileId, Date.now());
+      const cache = source.handleCache;
+      if (cache) {
+        const cached = cache.handle;
+        cache.handle = undefined;
+        void cached?.close().catch(() => {});
+      }
     });
     return readable;
   }
@@ -1449,16 +1542,20 @@ export class CacheSessionCoordinator {
    * 分配一块 follower 读缓冲并计入观测（内存压力的直接来源）。
    * 每块数据一块缓冲：push 后所有权移交下游，禁止复用（见 `createFollowerReadable`）。
    */
-  private allocateFollowerBuffer(): Buffer {
+  private allocateFollowerBuffer(bytes: number = FOLLOWER_READ_CHUNK_BYTES): Buffer {
     this.followerBufferAllocations += 1;
-    return Buffer.allocUnsafe(FOLLOWER_READ_CHUNK_BYTES);
+    return Buffer.allocUnsafe(bytes);
   }
 
   /**
-   * 从 follower 文件读取一段字节（每轮短暂持有句柄）。
+   * 从 follower 文件读取一段字节。
    *
    * `fallbackPath` 为 null 表示「不允许回退重试」；返回非 null 时代表首选路径打开失败
    * 后改用该路径（缓存发布后 tmp 路径消失 → 切到正式缓存路径）。
+   *
+   * `handleCache` 非空时复用同一个读句柄（见 `createFollowerReadable` 的平台说明）：
+   * 每轮 open/read/close 是全链路最贵的一段——libuv 线程池默认只有 4 个线程，
+   * 41 路并发下读盘往返本身就排队。句柄失效（读抛错）时丢弃并交由下一轮重开。
    */
   private async readFollowerBytes(
     primaryPath: () => string,
@@ -1466,7 +1563,20 @@ export class CacheSessionCoordinator {
     buffer: Buffer,
     fileOffset: number,
     bytes: number,
+    handleCache?: FollowerHandleCache,
   ): Promise<number> {
+    if (handleCache?.handle) {
+      try {
+        const { bytesRead } = await handleCache.handle.read(buffer, 0, bytes, fileOffset);
+        return bytesRead;
+      } catch (error) {
+        const stale = handleCache.handle;
+        handleCache.handle = undefined;
+        await stale.close().catch(() => {});
+        throw error;
+      }
+    }
+
     let handle: FileHandle;
     try {
       handle = await fsp.open(primaryPath(), 'r');
@@ -1474,6 +1584,17 @@ export class CacheSessionCoordinator {
       const fallback = fallbackPath();
       if (!fallback) throw error;
       handle = await fsp.open(fallback, 'r');
+    }
+    if (handleCache) {
+      handleCache.handle = handle;
+      try {
+        const { bytesRead } = await handle.read(buffer, 0, bytes, fileOffset);
+        return bytesRead;
+      } catch (error) {
+        handleCache.handle = undefined;
+        await handle.close().catch(() => {});
+        throw error;
+      }
     }
     try {
       const { bytesRead } = await handle.read(buffer, 0, bytes, fileOffset);
@@ -1485,6 +1606,7 @@ export class CacheSessionCoordinator {
 
   createFollowerStream(session: CacheBuildSession, start = 0, end = session.expectedSize - 1): Readable {
     const coordinator = this;
+    const handleCache: FollowerHandleCache | undefined = FOLLOWER_REUSE_HANDLE ? {} : undefined;
     return coordinator.createFollowerReadable(session.fileId, {
       start,
       end,
@@ -1492,8 +1614,9 @@ export class CacheSessionCoordinator {
       getError: () => session.error,
       // 完成且已读到期望大小即为终止（避免缓存文件尾部补齐前的空转等待）
       isTerminal: (offset) => session.completed && offset >= session.expectedSize,
+      handleCache,
       readInto: (buffer, fileOffset, bytes) => coordinator.readFollowerBytes(
-        // 每轮短暂持有句柄，兼容 Windows 上活动读句柄会阻止 rename 的行为。
+        // POSIX 下复用句柄；Windows 每轮短暂持有，兼容活动读句柄会阻止 rename 的行为。
         // 缓存发布后临时路径消失，自动切换到正式缓存文件。
         () => (session.completed
           ? coordinator.diskManager.getCachePath(session.fileId)
@@ -1502,6 +1625,7 @@ export class CacheSessionCoordinator {
         buffer,
         fileOffset,
         bytes,
+        handleCache,
       ),
       waitForChange: (offset, signal) => coordinator.waitForSessionChange(
         session,
@@ -1523,7 +1647,7 @@ export class CacheSessionCoordinator {
     this.logger.log(`缓存服务关闭：中止 ${this.buildSessions.size} 个构建会话、${this.spoolSessions.size} 个 spool 会话`);
 
     for (const session of this.buildSessions.values()) {
-      session.abort(new Error('应用关闭，缓存构建已中止'));
+      session.abort(upstreamAbortedError('应用关闭，缓存构建已中止'));
       session.completion.catch(() => {});
     }
     // 等待活跃上游收尾（spool 与 build 共用租约计数）

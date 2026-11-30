@@ -583,8 +583,21 @@ export class FileCacheService implements OnApplicationShutdown {
 
     return this.sessionCoordinator.withSessionLock(
       this.sessionCoordinator.sessionKeyFor(fileId, contentVersion),
-      () => this.startOrJoinBuildSession(fileId, expectedSize, fetchFn, contentVersion, options?.waitTimeoutMs),
-    );
+      async () => {
+        const joined = await this.startOrJoinBuildSession(
+          fileId, expectedSize, fetchFn, contentVersion, options?.waitTimeoutMs,
+        );
+        return joined;
+      },
+    ).then(async joined => {
+      // 首字节等待必须在会话锁之外：否则一个冷文件请求会持锁到首字节到达
+      // （首字节超时默认 210s），同 fileId 的其它请求全部堵在选举队列上。
+      // 早期返回的缓存/降级流没有待等待的构建会话，直接放行。
+      if (joined.pendingSession) {
+        await this.sessionCoordinator.waitForSessionReadable(joined.pendingSession);
+      }
+      return { stream: joined.stream, fromCache: joined.fromCache };
+    });
   }
 
   /**
@@ -621,22 +634,22 @@ export class FileCacheService implements OnApplicationShutdown {
       noCache: () => Promise<Readable>;
       joinNew: (session: CacheBuildSession) => Promise<Readable> | Readable;
     },
-  ): Promise<Readable> {
+  ): Promise<{ stream: Readable; session?: CacheBuildSession }> {
     // 锁内复查：等待期间可能已有 leader 建好会话，或缓存已被其他请求发布
     const cached = await view.probeCache();
-    if (cached) return cached;
+    if (cached) return { stream: cached };
 
     const existing = this.buildSessions.get(fileId);
     if (existing && sameContentVersion(existing.contentVersion, contentVersion)) {
-      return await view.joinExisting(existing);
+      return { stream: await view.joinExisting(existing), session: existing };
     }
 
     if (!(await this.prepareCacheCapacity(expectedSize))) {
-      return view.degrade('capacity');
+      return { stream: await view.degrade('capacity') };
     }
 
     // 容量准备期间模式可能已翻转，复查避免在无缓存模式下新建构建会话
-    if (this.noCacheMode) return view.noCache();
+    if (this.noCacheMode) return { stream: await view.noCache() };
 
     let lease: SessionResourceLease;
     try {
@@ -649,7 +662,7 @@ export class FileCacheService implements OnApplicationShutdown {
     } catch (error) {
       if (isInsufficientStorage(error)) {
         // 单文件超过缓存容量上限：降级 spool/直通，绝不因此拒绝下载
-        return view.degrade('oversize');
+        return { stream: await view.degrade('oversize') };
       }
       throw error;
     }
@@ -661,29 +674,32 @@ export class FileCacheService implements OnApplicationShutdown {
       lease,
       contentVersion,
     );
-    return await view.joinNew(session);
+    return { stream: await view.joinNew(session), session };
   }
 
-  /** 锁内执行：复查会话/缓存 → 容量准备 → 申请资源 → 创建或合流会话 */
+  /**
+   * 锁内执行：复查会话/缓存 → 容量准备 → 申请资源 → 创建或合流会话。
+   *
+   * 返回的 `pendingSession` 由调用方在**会话锁外**等待就绪：完整下载需要等到
+   * 首字节落盘，而这段等待可能长达首字节超时（默认 210s）；放在锁内会让同
+   * fileId 的其它请求全部堵在选举队列上。
+   */
   private async startOrJoinBuildSession(
     fileId: string,
     expectedSize: number,
     fetchFn: () => Promise<{ stream: Readable; info: { file_size: number } }>,
     contentVersion?: string | number,
     waitTimeoutMs?: number,
-  ): Promise<{ stream: Readable; fromCache: boolean }> {
+  ): Promise<{ stream: Readable; fromCache: boolean; pendingSession?: CacheBuildSession }> {
     const resolvedWait = this.resolveWaitTimeout(waitTimeoutMs);
     let fromCache = false;
-    const stream = await this.leadOrJoin(fileId, expectedSize, fetchFn, contentVersion, resolvedWait, {
+    const joined = await this.leadOrJoin(fileId, expectedSize, fetchFn, contentVersion, resolvedWait, {
       probeCache: async () => {
         const cached = await this.getCachedReadStream(fileId, expectedSize);
         if (cached) fromCache = true;
         return cached;
       },
-      joinExisting: async (session) => {
-        await this.sessionCoordinator.waitForSessionReadable(session);
-        return this.sessionCoordinator.createFollowerStream(session);
-      },
+      joinExisting: (session) => this.sessionCoordinator.createFollowerStream(session),
       degrade: async (reason) => {
         this.logger.warn(
           reason === 'capacity'
@@ -701,12 +717,13 @@ export class FileCacheService implements OnApplicationShutdown {
         );
         return result.stream;
       },
-      joinNew: async (session) => {
-        await this.sessionCoordinator.waitForSessionReadable(session);
-        return this.sessionCoordinator.createFollowerStream(session);
-      },
+      joinNew: (session) => this.sessionCoordinator.createFollowerStream(session),
     });
-    return { stream, fromCache };
+    return {
+      stream: joined.stream,
+      fromCache,
+      pendingSession: joined.session,
+    };
   }
 
   /**
@@ -840,7 +857,7 @@ export class FileCacheService implements OnApplicationShutdown {
     // 避免两个冷请求各自申请完整磁盘预约（Range 冷回源仍需完整回源与完整写盘）
     return this.sessionCoordinator.withSessionLock(
       this.sessionCoordinator.sessionKeyFor(fileId, contentVersion),
-      async (): Promise<Readable | null> => this.leadOrJoin(
+      async (): Promise<Readable | null> => (await this.leadOrJoin(
         fileId, expectedSize, fetchFn, contentVersion, waitTimeoutMs,
         {
           probeCache: async () => {
@@ -869,7 +886,7 @@ export class FileCacheService implements OnApplicationShutdown {
           },
           joinNew: (session) => this.sessionCoordinator.createFollowerStream(session, start, end),
         },
-      ),
+      )).stream,
     );
   }
 

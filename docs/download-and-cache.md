@@ -12,6 +12,7 @@
 - 同一文件并发冷下载只建立一个上游回源；各客户端从临时缓存独立跟随读取
 - 缓存使用临时文件、大小校验和原子发布；失败会清理不完整文件
 - 支持标准单区间 Range（closed / open-ended / suffix）：缓存命中直接返回 `206`；冷文件通过 build/spool follower 同样保持 `206`，断点续传可用
+- **Google 缓存副本（`gdriveCacheStatus = ready`）是真随机读**：下载 / 公开媒体 / 预览 / 分享预览四条 Range 路径均优先中转远端驱动，支持真正的多线程分段；副本不可用时平滑降级到下列 Telegram 顺序回源
 - 上游始终单路顺序回源，请求区间若尚未回源完成会等待补齐（并发多线程下载未回源部分无法立即应答）；非法或越界 Range 返回 `416` 而非静默回退 `200`
 
 ### 下载磁盘配额与排队
@@ -44,7 +45,8 @@
   - `strict_fifo`：严格 FIFO，队首权重不足时后续任务也不放行（紧急回退模式）；
   - `bounded_fit`：队首暂时放不下时，仅在队首之后的前 8 个等待项中按 FIFO 顺序放过可适配的任务；单个队首最多被绕过 8 次，或被绕过至等待超过 10 秒后进入「队首保留」，不再发放非队首任务（大文件不会被小任务饿死）。绕过次数、队首等待年龄与保留状态均可在运行快照中观测。
 - **副本目标**（`TELEGRAM_POOL_TARGET_REPLICAS`，SystemConfig 热更新，1-8，默认 2）：有效目标 = `min(配置值, 可承载副本账号数)`，无可承载账号时自动降为 1 并在运行快照中显示降级原因；Web 下载、Bot 公开下载与镜像回源共用同一解析结果。扩散以**入库即触发**为主：文件一经入库（Web 上传提交 / 主 BOT 收到私聊文件）即对每条匹配事件范围的启用镜像规则各建一条扩散任务（幂等键 = `ruleId + 归属对象 + 源版本`），重复触发与手动重试都不会产生重复消息；历史文件（规则启用前入库、副本不足）由**下载期懒触发**补齐：站内下载冷路径发现 ready 副本少于该有效目标时补建一次任务（同一文件 15 分钟冷却、幂等、**只建单零字节**；不重开 `failed`/`blocked` 终态），下载本身不执行扩散、不搬字节。启用规则默认包含 Web 上传和 Bot 入站；迁移会将已启用且 Web 上传镜像开启的规则纳入 Bot 入站，管理员仍可显式关闭。**扩散只做服务端转发**：不存在跨逻辑文件的字节复制并发闸门，也不存在任何目标账号 claim 排队。
-- **内存治理**：spool/build follower **每块数据独立分配** 256KiB 读缓冲，读取后直接把该块内存的视图交给下游（不再 `Buffer.from(subarray)` 复制），从而去掉「复用缓冲 + 每块一次拷贝」的双重分配。**禁止复用已 push 的缓冲**：经 `pipeline(stream, res)` 消费时，`res.write()` 会把缓冲留在 socket 写队列里（尚未刷入内核），复用同一块内存会造成下载内容被后一块静默覆盖——`readableLength === 0` 只说明数据已离开本流的内部缓冲，**不代表下游已释放**。direct 直通流显式使用**字节模式**（`objectMode:false`），窗口（`FILE_DOWNLOAD_DIRECT_WINDOW_MB`，1-4MiB，默认 1MiB）即单请求预读内存上限，与文件总大小无关。运行快照暴露 `rssBytes`/`heapUsedBytes`/`externalBytes`/`arrayBuffersBytes`、直通流数与窗口总量、follower 缓冲分配次数——`heapUsed` 无法反映 glibc 原生堆的扩张，必须结合这些进程级读数判断。
+- **内存治理**：spool/build follower **每块数据独立分配** 1MiB 读缓冲（`FOLLOWER_READ_CHUNK_BYTES`，同时是流的 `highWaterMark`），读取后直接把该块内存的视图交给下游（不再 `Buffer.from(subarray)` 复制），从而去掉「复用缓冲 + 每块一次拷贝」的双重分配。**禁止复用已 push 的缓冲**：经 `pipeline(stream, res)` 消费时，`res.write()` 会把缓冲留在 socket 写队列里（尚未刷入内核），复用同一块内存会造成下载内容被后一块静默覆盖——`readableLength === 0` 只说明数据已离开本流的内部缓冲，**不代表下游已释放**。direct 直通流显式使用**字节模式**（`objectMode:false`），窗口（`FILE_DOWNLOAD_DIRECT_WINDOW_MB`，1-4MiB，默认 1MiB）即单请求预读内存上限，与文件总大小无关。运行快照暴露 `rssBytes`/`heapUsedBytes`/`externalBytes`/`arrayBuffersBytes`、直通流数与窗口总量、follower 缓冲分配次数——`heapUsed` 无法反映 glibc 原生堆的扩张，必须结合这些进程级读数判断。
+- **读盘与线程池**：`fsp.open/read/close`、`createReadStream`、`fsp.stat` 都走 libuv 线程池，默认只有 **4** 个线程。高并发下载（尤其多路 Range）下读盘往返会在这里排队，表现为「每路都只有几百 KiB/s 而 CPU 不高」。**部署时应在后端服务单元显式设置 `UV_THREADPOOL_SIZE=32`（或更高）**。另外 POSIX 下 follower 复用同一个读句柄（Windows 因活动句柄会阻止 rename 而保持每轮开关）；`progress` 事件按「至多每 20ms 或每 1MiB 一次」合并，避免上游每 16-64KiB 一块就唤醒该会话上全部 follower。
 
 **发布顺序（手工步骤）**：
 
@@ -124,6 +126,8 @@
 - **续传前提是链接仍在有效期内**：过期 / 已撤销 / 不存在统一 `404`，无法从旧链接续传。
 
 冷文件的 Range 请求仍从 Telegram **偏移 0 顺序回源并写入本地缓存**，客户端请求的区间若尚未回源完成，由区间 follower **等待补齐**后再继续输出——**不是随机读取**，并发多线程下载尚未回源的部分无法立即应答（表现为等待，而不是报错或重复回源）。
+
+> 例外：若该文件已有 ready 的 Google 缓存副本，Range 会直接中转远端驱动（原生 `Range` 随机读），不再走上述顺序回源与补齐。`/api/files/:id/cache-status` 会以 `remote` 报告这一状态，前端据此解除 seek 钳制。
 
 `curl -C -` 自动断点续传示例：
 

@@ -142,6 +142,10 @@ export class FileService implements OnModuleInit {
   private static readonly RANGE_QUOTA_DEDUP_MS = 30 * 1000;
   private readonly rangeQuotaDedup = new Map<string, number>();
 
+  /** GDrive 副本 Range 命中 / 静默降级次数（阶段 2 的生效判据，见 tryOpenGDriveCacheRange） */
+  private gdriveRangeHits = 0;
+  private gdriveRangeFallbacks = 0;
+
   constructor(
     @InjectRepository(File)
     private fileRepository: Repository<File>,
@@ -1243,11 +1247,17 @@ export class FileService implements OnModuleInit {
   }
 
   /**
-   * 查询文件是否已有正式本地缓存。
-   * 供前端在视频预览前判断冷资源单连接策略：未缓存时不走动态分片，
-   * 播放期间钳制 seek；缓存完成后恢复 Range 跳转。
+   * 查询文件是否已有可随机读的数据源。
+   * 供前端在视频预览前判断是否走动态分片：未就绪时钳制 seek，就绪后恢复 Range 跳转。
+   *
+   * `remote`：Google 缓存副本已就绪。它同样支持 Range 真随机读（见
+   * `tryOpenGDriveCacheRange`），因此与 `cached` 一样必须解除前端的多段钳制——
+   * 只改后端取流而不改这里，浏览器仍然单连接，收益拿不到。
    */
-  async getCacheStatus(id: string, user: User): Promise<{ status: 'cached' | 'cold'; cached: boolean }> {
+  async getCacheStatus(
+    id: string,
+    user: User,
+  ): Promise<{ status: 'cached' | 'remote' | 'cold'; cached: boolean }> {
     const file = await this.fileRepository.findOne({
       where: { id, isDeleted: false },
     });
@@ -1257,13 +1267,30 @@ export class FileService implements OnModuleInit {
     }
 
     await this.assertFileReadable(file, user);
-    const cached = await this.isFileCached(id);
-    return { status: cached ? 'cached' : 'cold', cached };
+    if (await this.isFileCached(id)) return { status: 'cached', cached: true };
+    if (this.isRemoteRangeReady(file)) return { status: 'remote', cached: true };
+    return { status: 'cold', cached: false };
+  }
+
+  /** Google 缓存副本是否可承接真 Range 随机读（判据与 tryOpenGDriveCacheRange 保持一致） */
+  isRemoteRangeReady(file: Pick<File, 'gdriveCacheStatus' | 'gdriveCacheAccountId' | 'gdriveCacheObjectRef'>): boolean {
+    return Boolean(
+      this.storageRouter
+      && file.gdriveCacheStatus === 'ready'
+      && file.gdriveCacheAccountId
+      && file.gdriveCacheObjectRef,
+    );
   }
 
   /** 仅查缓存路径，不做用户权限断言（分享链路复用）。 */
   async isFileCached(fileId: string): Promise<boolean> {
     return (await this.fileCacheService.getCachedPath(fileId)) !== null;
+  }
+
+  /** 按 id 判断远端副本能否承接真 Range（分享链路复用，不重复取实体）。 */
+  async isRemoteRangeReadyById(fileId: string): Promise<boolean> {
+    const file = await this.fileRepository.findOne({ where: { id: fileId, isDeleted: false } });
+    return file ? this.isRemoteRangeReady(file) : false;
   }
 
   async updateAccessCount(id: string, maxAccessCount: number, user: User): Promise<void> {
@@ -1705,6 +1732,46 @@ export class FileService implements OnModuleInit {
     return { stream, contentType: mimeType, filename, size: Number(file.size), accessLogId };
   }
 
+  /**
+   * Google 缓存副本的 Range 直链中转（免本地磁盘缓存）。
+   *
+   * 四个 Range 入口（下载 / 公开媒体 / 预览 / 分享预览）共用：远端驱动原生支持
+   * Range 真随机读，命中时**不需要**先顺序回源整个文件。取流失败一律返回 null
+   * 交由调用方平滑降级到本地缓存/Telegram 回源，绝不因此拒绝请求。
+   *
+   * 命中与降级都必须计数——降级是静默的，否则无法区分「没接通」与「接通了但
+   * 账号繁忙」。
+   */
+  private async tryOpenGDriveCacheRange(file: File, start: number, end: number): Promise<Readable | null> {
+    if (
+      !this.storageRouter
+      || file.gdriveCacheStatus !== 'ready'
+      || !file.gdriveCacheAccountId
+      || !file.gdriveCacheObjectRef
+    ) {
+      return null;
+    }
+    try {
+      const opened = await this.storageRouter.openDownloadStream({
+        backendType: 'gdrive',
+        accountId: file.gdriveCacheAccountId,
+        objectRef: file.gdriveCacheObjectRef,
+        range: { start, end },
+        expectedSize: Number(file.size),
+      });
+      this.gdriveRangeHits += 1;
+      // 成功取得免本地缓存的远端 Range 流：立即释放可能由两阶段下载任务票据交接给本会话的磁盘预约
+      this.fileCacheService.releaseHandedOffDownloadReservation(file.id, file.uploadVersion);
+      return opened.stream;
+    } catch (err) {
+      this.gdriveRangeFallbacks += 1;
+      this.logger.warn(
+        `文件 ${file.id} 命中 Google 缓存但 Range 取流失败，平滑降级至本地回源: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+  }
+
   /** 为 Range 提供统一的 Telegram 回源函数：无缓存走 spool，正式缓存走 build。 */
   private async getRangeDownloadStream(
     file: File,
@@ -1715,29 +1782,8 @@ export class FileService implements OnModuleInit {
     const expectedSize = Number(file.size);
 
     // Google 缓存模式 Range 直链中转：若持有 ready 的 GDrive 缓存副本，直接中转 Range 流，免本地磁盘缓存
-    if (
-      this.storageRouter
-      && file.gdriveCacheStatus === 'ready'
-      && file.gdriveCacheAccountId
-      && file.gdriveCacheObjectRef
-    ) {
-      try {
-        const opened = await this.storageRouter.openDownloadStream({
-          backendType: 'gdrive',
-          accountId: file.gdriveCacheAccountId,
-          objectRef: file.gdriveCacheObjectRef,
-          range: { start, end },
-          expectedSize,
-        });
-        // 成功取得免本地缓存的远端 Range 流：立即释放可能由两阶段下载任务票据交接给本会话的磁盘预约
-        this.fileCacheService.releaseHandedOffDownloadReservation(file.id, file.uploadVersion);
-        return opened.stream;
-      } catch (err) {
-        this.logger.warn(
-          `文件 ${file.id} 命中 Google 缓存但 Range 取流失败，平滑降级至本地回源: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
+    const gdrive = await this.tryOpenGDriveCacheRange(file, start, end);
+    if (gdrive) return gdrive;
 
     const forceNoCache = noCache && !this.fileCacheService.isNoCacheMode();
     const fetchFn = async () => this.sourceRouter.openSourceStream(file, expectedSize, {
@@ -2270,6 +2316,22 @@ export class FileService implements OnModuleInit {
     // 避免把垃圾 Range 悄悄回退为 200 造成客户端按完整长度解析出错。
     const { start, end } = this.parseRangeOr416(rangeHeader, total);
 
+    // Google 缓存副本优先：远端驱动原生支持 Range 随机读，无需先顺序回源整个文件
+    const gdrive = await this.tryOpenGDriveCacheRange(file, start, end);
+    if (gdrive) {
+      return {
+        stream: gdrive,
+        contentType: file.mimeType,
+        filename: ensureFileExtension(file.originalName, file.mimeType),
+        size: end - start + 1,
+        start,
+        end,
+        total,
+        accessLogId: await this.createPublicMediaAccessLog(file, ip),
+        etag,
+      };
+    }
+
     const expectedSize = Number(file.size);
     const fetchFn = () => this.sourceRouter.openSourceStream(file, expectedSize, {
       noCache: this.fileCacheService.isNoCacheMode(),
@@ -2776,7 +2838,15 @@ export class FileService implements OnModuleInit {
     return { stream, contentType: mimeType, filename, size: actualSize, isInline, accessLogId, etag: buildFileVersionETag(file) };
   }
 
-  /** 分享下载单区间：始终使用无缓存 spool，避免冷资源静默退化为 200。 */
+  /**
+   * 分享下载单区间。
+   *
+   * 走与站内下载相同的 build follower，不再强制无缓存 spool：
+   * 历史实现硬编码 `noCache=true`，会经 `getNoCacheStream` → `abortBuildSession`
+   * 把同文件在途 build 已写的 tmp 直接 unlink 再从 0 重建，一次分享请求就能
+   * 摧毁所有共享该回源进度的客户端。冷资源保持 206 由 build follower 自身保证，
+   * 不会静默退化为 200（见 FileCacheService.getOrCacheRangeStream 的契约注释）。
+   */
   async getShareDownloadStreamWithRange(
     id: string,
     rangeHeader: string,
@@ -2800,7 +2870,7 @@ export class FileService implements OnModuleInit {
     this.assertFileUsable(file);
     const total = Number(file.size);
     const { start, end } = this.parseRangeOr416(rangeHeader, total);
-    const stream = await this.getRangeDownloadStream(file, start, end, true);
+    const stream = await this.getRangeDownloadStream(file, start, end);
     if (!stream) throw new BadRequestException('文件暂不可提供范围下载');
     let accessLogId: string | undefined;
     try {
@@ -2927,6 +2997,36 @@ export class FileService implements OnModuleInit {
     // 严格单 Range 解析：支持 closed/open-ended/suffix；非法/越界统一 416
     const { start, end: actualEnd } = this.parseRangeOr416(rangeHeader, total);
     const chunkSize = actualEnd - start + 1;
+    // Google 缓存副本优先：视频播放走的就是这条路径，远端驱动原生支持 Range 随机读，
+    // 这是「多线程分段下载」在后端唯一能拿到真并行的入口。
+    const gdrive = await this.tryOpenGDriveCacheRange(file, start, actualEnd);
+    if (gdrive) {
+      let accessLogId: string | undefined;
+      try {
+        const saved = await this.accessLogRepository.save({
+          fileId: id,
+          ip: ip || '',
+          action: 'preview',
+          uploaderId: file.uploaderId,
+          responseSize: 0,
+        });
+        accessLogId = saved.id;
+      } catch {
+        // 日志记录失败不影响主流程
+      }
+      return {
+        stream: gdrive,
+        contentType: file.mimeType || 'application/octet-stream',
+        filename: ensureFileExtension(file.originalName, file.mimeType),
+        size: chunkSize,
+        start,
+        end: actualEnd,
+        total,
+        accessLogId,
+        etag,
+      };
+    }
+
     // 冷资源（无正式缓存）不支持真实分片：返回 null 交由控制器回退全量预览，
     // 由 getPreviewStream → getOrCacheStream 复用同一缓存构建会话，保证单连接加载；
     // 前端在冷资源阶段钳制 seek，拖动进度条不再触发新的动态分段回源。
@@ -3007,6 +3107,24 @@ export class FileService implements OnModuleInit {
     if (ifRange && !matchesIfRange(ifRange, etag)) return null;
     // 严格单 Range 解析：支持 closed/open-ended/suffix；非法/越界统一 416
     const { start, end } = this.parseRangeOr416(rangeHeader, total);
+
+    // Google 缓存副本优先：与站内预览同一口径，避免分享页从 Telegram 顺序回源
+    const gdrive = await this.tryOpenGDriveCacheRange(file, start, end);
+    if (gdrive) {
+      const mimeType = file.mimeType || 'application/octet-stream';
+      return {
+        stream: gdrive,
+        contentType: mimeType,
+        filename: ensureFileExtension(file.originalName, mimeType),
+        size: end - start + 1,
+        isInline: /^(image|video|audio)\//.test(mimeType),
+        start,
+        end,
+        total,
+        accessLogId: await this.createSharePreviewAccessLog(file, ip),
+        etag,
+      };
+    }
 
     const fetchFn = () => this.sourceRouter.openSourceStream(file, total, {
       noCache: this.fileCacheService.isNoCacheMode(),

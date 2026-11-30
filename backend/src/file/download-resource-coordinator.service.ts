@@ -42,6 +42,8 @@ export const DOWNLOAD_ERROR_CODES = {
   INSUFFICIENT_STORAGE: 'DOWNLOAD_INSUFFICIENT_STORAGE',
   /** 服务正在关闭 */
   SHUTTING_DOWN: 'DOWNLOAD_SHUTTING_DOWN',
+  /** 下载入口限流（按 `sec_download_rate_*` 配置）：可退避重试，与回源拥堵区分 */
+  RATE_LIMITED: 'DOWNLOAD_RATE_LIMITED',
 } as const;
 
 export type DownloadErrorCode = (typeof DOWNLOAD_ERROR_CODES)[keyof typeof DOWNLOAD_ERROR_CODES];

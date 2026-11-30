@@ -64,7 +64,7 @@
 | `GET` | `/api/files/:id` | 文件详情 |
 | `GET` | `/api/files/:id/download` | 登录用户下载 |
 | `GET` | `/api/files/:id/preview` | 页内在线预览（Range 命中 206，冷文件回退全量） |
-| `GET` | `/api/files/:id/cache-status` | 缓存状态（`cached`/`cold`），前端据此决定单连接策略 |
+| `GET` | `/api/files/:id/cache-status` | 缓存状态（`cached`/`remote`/`cold`），前端据此决定单连接策略；`remote` = Google 缓存副本可随机读 |
 | `GET` | `/api/files/:id/thumbnail` | 缩略图（JWT / API Key 鉴权 + 文件级授权；`Cache-Control: private, no-cache`） |
 | `GET` | `/api/files/:id/thumbnail-hd` | 高清视频封面（同上鉴权） |
 | `PATCH` | `/api/files/:id/rename` | 重命名显示名 |

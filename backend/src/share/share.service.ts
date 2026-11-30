@@ -544,12 +544,17 @@ export class ShareService {
     return this.fileService.getExistingHdMediaThumbnailStream(fileId);
   }
 
-  /** 分享文件缓存状态：校验后返回是否已有正式缓存（不消费访问次数）。 */
+  /**
+   * 分享文件缓存状态：校验后返回是否已有可随机读的数据源（不消费访问次数）。
+   *
+   * `remote` 与 `cached` 同样解除前端的多段 Range 钳制：Google 缓存副本支持
+   * 真随机读，若只报 `cold` 则分享页视频仍然单连接。
+   */
   async getShareCacheStatus(
     token: string,
     fileId: string,
     accessJwt?: string,
-  ): Promise<{ status: 'cached' | 'cold' | 'unknown'; cached: boolean }> {
+  ): Promise<{ status: 'cached' | 'remote' | 'cold' | 'unknown'; cached: boolean }> {
     const link = await this.shareLinkRepo.findOne({ where: { token, isDeleted: false } });
     if (!link) throw new NotFoundException('分享不存在');
     await this.assertShareUsable(link);
@@ -559,8 +564,9 @@ export class ShareService {
       if (!ok) throw new ForbiddenException('访问凭证已失效，请重新输入密码');
     }
     await this.folderBrowse.assertFileInShare(link, fileId);
-    const cached = await this.fileService.isFileCached(fileId);
-    return { status: cached ? 'cached' : 'cold', cached };
+    if (await this.fileService.isFileCached(fileId)) return { status: 'cached', cached: true };
+    if (await this.fileService.isRemoteRangeReadyById(fileId)) return { status: 'remote', cached: true };
+    return { status: 'cold', cached: false };
   }
 
   // ---------- 列出/更新/取消分享 ----------

@@ -18,6 +18,7 @@ import {
   BadRequestException,
   HttpException,
   HttpStatus,
+  Logger,
 } from '@nestjs/common';
 import { JwtOrApiKeyAuthGuard } from '../api-key/jwt-or-api-key.guard';
 import { hasAdminPrivileges } from '../common/auth-context';
@@ -29,6 +30,7 @@ import * as fs from 'fs';
 import { pipeline } from 'stream';
 import { promisify } from 'util';
 import { FileService } from './file.service';
+import { DOWNLOAD_ERROR_CODES, DownloadResourceException } from './download-resource-coordinator.service';
 import { ThumbnailCryptoService } from './thumbnail-crypto.service';
 import { StrictUploadModeGuard } from './strict-upload-mode.guard';
 import { UploadDiskBudgetService } from './upload-disk-budget.service';
@@ -89,6 +91,8 @@ const multerDiskStorage = diskStorage({
 
 @Controller('files')
 export class FileController {
+  private readonly logger = new Logger(FileController.name);
+
   constructor(
     private fileService: FileService,
     private cryptoService: ThumbnailCryptoService,
@@ -703,10 +707,21 @@ export class FileController {
       );
 
       if (!rateLimitResult.allowed) {
-        throw new HttpException(
-          `下载过于频繁，请在 ${rateLimitResult.waitMinutes || downloadRateBan} 分钟后重试`,
-          HttpStatus.TOO_MANY_REQUESTS,
+        const waitMinutes = rateLimitResult.waitMinutes || downloadRateBan;
+        // 限流是「客户端可以自己退避解决」的确定性拒绝，与回源拥堵完全不同因。
+        // 补结构化错误码与 Retry-After，否则下载器只会立即重连并持续加深锁定。
+        const retryAfterMs = Math.max(1, waitMinutes) * 60 * 1000;
+        this.logger.warn(
+          `下载入口限流: user=${user.id} ip=${clientIp} file=${id} `
+          + `limit=${downloadRateLimit}/${downloadRateWindow}s wait=${waitMinutes}min`,
         );
+        throw new DownloadResourceException({
+          status: HttpStatus.TOO_MANY_REQUESTS,
+          errorCode: DOWNLOAD_ERROR_CODES.RATE_LIMITED,
+          message: `下载过于频繁，请在 ${waitMinutes} 分钟后重试`,
+          scope: 'system',
+          retryAfterMs,
+        });
       }
 
       // 请求级无缓存：仅管理员可通过 ?nocache=1|true 强制实时回源直通，普通用户/API Key 传参忽略

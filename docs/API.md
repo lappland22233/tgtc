@@ -458,6 +458,7 @@ GET /api/bot-dl/:token
 
 - `bytes=0-99`（closed）、`bytes=500-`（open-ended）、`bytes=-500`（suffix）均返回真实 `206` + `Content-Range`；
 - 上游始终**单路顺序回源并写入本地缓存**，客户端请求的区间若尚未回源完成，由区间 follower 等待补齐后再继续输出；因此**并发多线程下载尚未回源的部分无法立即应答**（表现为等待，而不是报错、也不会重复回源）——**冷 Range 仍从 Telegram 偏移 0 顺序回源，不是随机读取**；
+- 例外：文件已有 ready 的 Google 缓存副本时，Range 直接中转远端驱动（原生随机读），不经过上述顺序回源与补齐；`GET /api/files/:id/cache-status` 会返回 `remote` 指示这一状态；
 - 非法或越界 Range（含多区间 `bytes=0-1,5-6`、错误单位等）统一返回 `416` + `Content-Range: bytes */<total>`，**不会**静默退化为 `200`；
 - 仅当 Telegram 未上报 `file_size`（无法计算 `Content-Range` / `Content-Length`）时，才退化为完整 `200` 直连传输，此时不返回 `Accept-Ranges`、不下发 `ETag`；
 - **续传前提是链接仍在有效期内**：过期 / 已撤销 / 不存在统一 `404`，无法从旧链接续传；

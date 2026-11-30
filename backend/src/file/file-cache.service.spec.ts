@@ -948,6 +948,60 @@ describe('FileCacheService 磁盘预约、降级与 pin（下载配额）', () =
     expect(service.resources.activeUpstreamCount).toBe(0);
   });
 
+  it('大量小 chunk 不会逐块唤醒 follower：progress 事件被节流', async () => {
+    // 上游按 16 KiB 吐 80 块。历史实现每块 emit 一次（≈80 次）；
+    // 节流后按 1 MiB 字节阈值合并，应在个位数到十几次量级。
+    const CHUNK = 16 * 1024;
+    const TOTAL_CHUNKS = 80;
+    const upstream = new PassThrough();
+    const sessionPromise = service.getOrCacheStream(fileId, CHUNK * TOTAL_CHUNKS, async () => ({
+      stream: upstream,
+      info: { file_size: CHUNK * TOTAL_CHUNKS },
+    }));
+    // 首字节到达前不会 resolve（完整下载需等首块），先写一块再等
+    upstream.write(Buffer.alloc(CHUNK));
+    const { stream } = await sessionPromise;
+    const session: any = (service as any).buildSessions.get(fileId);
+    let emissions = 0;
+    session.events.on('progress', () => { emissions += 1; });
+
+    const content = readStream(stream);
+    for (let i = 1; i < TOTAL_CHUNKS; i += 1) upstream.write(Buffer.alloc(CHUNK));
+    upstream.end();
+    await expect(content).resolves.toHaveLength(CHUNK * TOTAL_CHUNKS);
+
+    // 必须仍有进度通知（不能把 follower 饿住），但远少于逐块一次
+    expect(emissions).toBeGreaterThan(0);
+    expect(emissions).toBeLessThan(TOTAL_CHUNKS / 2);
+  });
+
+  it('首字节未到达时不占用会话锁：锁在等待期间已释放', async () => {
+    const upstream = new PassThrough();
+    const first = service.getOrCacheStream(fileId, 4, async () => ({
+      stream: upstream,
+      info: { file_size: 4 },
+    }));
+    // 不写入任何字节：first 停在首字节等待上。旧实现此时仍持锁，map 里留着队尾。
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const coordinator: any = (service as any).sessionCoordinator;
+    expect((service as any).buildSessions.get(fileId)).toBeDefined();
+    expect(coordinator.sessionLocks.size).toBe(0);
+
+    const second = service.getOrCacheStream(fileId, 4, async () => ({
+      stream: new PassThrough(),
+      info: { file_size: 4 },
+    }));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(coordinator.sessionLocks.size).toBe(0);
+
+    upstream.end(Buffer.from('data'));
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.fromCache).toBe(false);
+    expect(b.fromCache).toBe(false);
+    await expect(readStream(a.stream)).resolves.toEqual(Buffer.from('data'));
+    await expect(readStream(b.stream)).resolves.toEqual(Buffer.from('data'));
+  });
+
   it('上游失败时预约与上游租约同样全额归还', async () => {
     const upstream = new PassThrough();
     const resultPromise = service.getOrCacheStream(fileId, 6, async () => ({
