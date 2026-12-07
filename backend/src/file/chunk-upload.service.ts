@@ -1034,8 +1034,8 @@ export class ChunkUploadService implements OnModuleInit {
   /**
    * 丢弃错误会话残留的交接源。
    *
-   * 只在「任务确实没被 Worker 取走」时删除本地文件；若任务已在跑，源文件归 Worker 收尾，
-   * 这里只负责把仍停在 processing 的记录标记失败（幂等，重复调用无副作用）。
+   * 只有在确认任务不存在或成功移除待处理任务后，才删除交接源并结束 processing 记录。
+   * 队列查询失败时保留源和记录，供 Worker 或恢复任务继续处理。
    */
   private async discardHandoffSource(session: ChunkSession): Promise<void> {
     const fileId = session.savedFileId;
@@ -1046,7 +1046,7 @@ export class ChunkUploadService implements OnModuleInit {
       // 与 abort 路径同一口径：只有确认 Worker 尚未取得任务时才删源。
       // 任务不存在＝入队失败，源无人使用，必须清掉否则永久残留；
       // 任务 active/completed/failed＝源归 Worker 收尾，删了会让它 ENOENT、重启恢复无回执。
-      const job = await this.fileUploadQueue.getJob(jobId).catch(() => undefined);
+      const job = await this.fileUploadQueue.getJob(jobId);
       if (job) {
         const state = typeof job.getState === 'function'
           ? await job.getState().catch(() => 'unknown')

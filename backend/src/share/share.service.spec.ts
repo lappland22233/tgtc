@@ -19,6 +19,7 @@ const otherUserId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 
 /** 用真实 bcrypt（低轮数，测试提速）生成可比对哈希。 */
 const passwordHash = bcrypt.hashSync('correct-horse', 4);
+const sessionExpiresAt = new Date('2026-01-01T00:00:00Z');
 
 function makeLink(overrides: Partial<ShareLink> = {}): ShareLink {
   return Object.assign(new ShareLink(), {
@@ -93,7 +94,7 @@ describe('ShareService（L6/N2）', () => {
       verifyAccessJwt: jest.fn(async () => true),
     };
     previewSessionService = {
-      consumePreviewAccess: jest.fn(async () => 'consumed'),
+      consumePreviewAccess: jest.fn(async () => ({ status: 'consumed', expiresAt: sessionExpiresAt })),
       discardSession: jest.fn(async () => undefined),
       refundConsumedSession: jest.fn(async () => true),
     };
@@ -316,18 +317,23 @@ describe('ShareService（L6/N2）', () => {
       expect((shareLinkRepo.createQueryBuilder as jest.Mock).mock.calls.length).toBe(2);
     });
 
-    it('携带 visitorHash 时走会话去重，同会话第二次不再扣次', async () => {
-      shareLinkRepo.findOne.mockResolvedValue(makeLink({ maxAccessCount: 1, currentAccessCount: 0 }));
+    it('首段用完额度后，同一访客会话仍可下载后续分段', async () => {
+      shareLinkRepo.findOne
+        .mockResolvedValueOnce(makeLink({ maxAccessCount: 1, currentAccessCount: 0 }))
+        .mockResolvedValueOnce(makeLink({ maxAccessCount: 1, currentAccessCount: 1, status: ShareLinkStatus.EXHAUSTED }));
       previewSessionService.consumePreviewAccess
-        .mockResolvedValueOnce('consumed')
-        .mockResolvedValueOnce('idempotent');
+        .mockResolvedValueOnce({ status: 'consumed', expiresAt: sessionExpiresAt })
+        .mockResolvedValueOnce({ status: 'idempotent' });
 
       await service.getShareDownloadStream('tok123456789', fileId, undefined, null, 'bytes=0-99', undefined, 'vh-1');
       await service.getShareDownloadStream('tok123456789', fileId, undefined, null, 'bytes=100-199', undefined, 'vh-1');
 
       expect(previewSessionService.consumePreviewAccess).toHaveBeenCalledTimes(2);
       expect(previewSessionService.consumePreviewAccess).toHaveBeenCalledWith(
-        expect.objectContaining({ id: expect.any(String) }), fileId, 'vh-1',
+        expect.objectContaining({ id: shareId, currentAccessCount: 1 }), fileId, 'vh-1',
+      );
+      expect(fileService.getShareDownloadStreamWithRange).toHaveBeenLastCalledWith(
+        fileId, 'bytes=100-199', undefined, undefined,
       );
     });
 
@@ -346,14 +352,14 @@ describe('ShareService（L6/N2）', () => {
 
       // 只退计数不删会话 = 攻击者用一次必然失败的请求骗取退款，
       // 之后整个窗口内同指纹请求全部命中 idempotent 免费下载。
-      expect(refundSpy).toHaveBeenCalledWith(expect.any(String), fileId, 'vh-1');
+      expect(refundSpy).toHaveBeenCalledWith(shareId, fileId, 'vh-1', sessionExpiresAt);
       // 会话路径不得再走 ShareService 自己的计数 UPDATE：那会绕过 hitCount 判定与同事务保证
       expect((shareLinkRepo.createQueryBuilder as jest.Mock).mock.calls.length).toBe(0);
     });
 
     it('会话幂等命中时不作废会话也不退款（本次没有新扣次）', async () => {
       shareLinkRepo.findOne.mockResolvedValue(makeLink({ maxAccessCount: 3, currentAccessCount: 1 }));
-      previewSessionService.consumePreviewAccess.mockResolvedValue('idempotent');
+      previewSessionService.consumePreviewAccess.mockResolvedValue({ status: 'idempotent' });
       fileService.getShareDownloadStreamWithRange.mockRejectedValue(new Error('上游失败'));
       const refundSpy = previewSessionService.refundConsumedSession as jest.Mock;
       refundSpy.mockClear();
@@ -369,17 +375,20 @@ describe('ShareService（L6/N2）', () => {
 
     it('会话报告耗尽时抛 404 且不打开流', async () => {
       shareLinkRepo.findOne.mockResolvedValue(makeLink({ maxAccessCount: 1, currentAccessCount: 1 }));
-      previewSessionService.consumePreviewAccess.mockResolvedValue('exhausted');
+      previewSessionService.consumePreviewAccess.mockResolvedValue({ status: 'exhausted' });
 
       await expect(
         service.getShareDownloadStream('tok123456789', fileId, undefined, null, 'bytes=0-9', undefined, 'vh-2'),
       ).rejects.toThrow('分享访问次数已耗尽');
+      expect(previewSessionService.consumePreviewAccess).toHaveBeenCalledWith(
+        expect.objectContaining({ id: shareId }), fileId, 'vh-2',
+      );
       expect(fileService.getShareDownloadStreamWithRange).not.toHaveBeenCalled();
     });
 
     it('会话幂等命中（未新扣次）时取流失败不再退款', async () => {
       shareLinkRepo.findOne.mockResolvedValue(makeLink({ maxAccessCount: 3, currentAccessCount: 1 }));
-      previewSessionService.consumePreviewAccess.mockResolvedValue('idempotent');
+      previewSessionService.consumePreviewAccess.mockResolvedValue({ status: 'idempotent' });
       fileService.getShareDownloadStreamWithRange.mockRejectedValue(new Error('上游失败'));
       (shareLinkRepo.createQueryBuilder as jest.Mock).mockClear();
 
@@ -398,7 +407,7 @@ describe('ShareService（L6/N2）', () => {
   describe('consumeSharePreviewAccess', () => {
     it('预览会话报告耗尽时抛出 404 并落 EXHAUSTED', async () => {
       const link = makeLink({ maxAccessCount: 1, currentAccessCount: 1 });
-      previewSessionService.consumePreviewAccess.mockResolvedValue('exhausted');
+      previewSessionService.consumePreviewAccess.mockResolvedValue({ status: 'exhausted' });
 
       await expect(service.consumeSharePreviewAccess(link, fileId, 'visitor-hash'))
         .rejects.toThrow('分享访问次数已耗尽');

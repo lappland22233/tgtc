@@ -1,7 +1,7 @@
 import { Readable } from 'stream';
 import { existsSync } from 'fs';
 import { TelegramBotDispatchService } from './telegram-bot-dispatch.service';
-import type { TelegramUpdate } from '../telegram/telegram.types';
+import type { TelegramTextSendOptions, TelegramUpdate } from '../telegram/telegram.types';
 import { TelegramRequestRejectedError } from '../telegram/telegram.errors';
 import type { TelegramBotInboundTask } from '../common/entities/telegram-bot-inbound-task.entity';
 import type { EnqueueInboundTask, InboundNotice, TelegramBotInboundQueueService } from './telegram-bot-inbound-queue.service';
@@ -256,6 +256,7 @@ function makeService(options: {
     token: 'TOKEN',
   }));
   const grantService = {
+    findById: jest.fn(async (id: string) => queuedGrants.get(id)?.grant ?? null),
     findByMessage: jest.fn(async () => null),
     // 跨群认领归因：默认无命中；用例可经 grantMatches 注入命中结果
     findByFileUniqueId: jest.fn(async () => options.grantMatches ?? []),
@@ -371,7 +372,6 @@ function makeService(options: {
     }),
   };
   Object.assign(grantService, {
-    findById: jest.fn(async (id: string) => queuedGrants.get(id)?.grant ?? null),
     tokenForQueuedNotice: jest.fn((grant: IssuedGrant['grant']) => queuedGrants.get(grant.id)?.token ?? null),
   });
 
@@ -1956,17 +1956,17 @@ describe('PR #63 等待提示', () => {
 
 });
 
-describe('命令权限分层与额度覆盖', () => {
-  const makeCommand = (text: string, userId = 7001) => ({
-    update_id: 10,
-    message: {
-      message_id: 300,
-      chat: { id: 7001, type: 'private' },
-      from: { id: userId, first_name: 'U' },
-      text,
-    },
-  }) as unknown as TelegramUpdate;
+const makeCommand = (text: string, userId = 7001) => ({
+  update_id: 10,
+  message: {
+    message_id: 300,
+    chat: { id: 7001, type: 'private' },
+    from: { id: userId, first_name: 'U' },
+    text,
+  },
+}) as unknown as TelegramUpdate;
 
+describe('命令权限分层与额度覆盖', () => {
   it('普通用户输入管理命令得到统一拒绝，且不泄露用法', async () => {
     const ctx = makeService({});
     (ctx.adminService.isAdmin as jest.Mock).mockReturnValue(false);
@@ -2813,6 +2813,59 @@ describe('Bot 磁盘预算与停机补偿', () => {
         expect(ctx.adminService.revokeByGrantId).toHaveBeenCalledWith(
           expect.objectContaining({ telegramUserId: '7001' }), grantId, 'panel',
         );
+      });
+
+      it('翻页、取消和确认撤销都保留用户过滤，末页为空时返回上一页', async () => {
+        const ctx = makeService({});
+        const targetUserId = '12345678901234567890';
+        const grants = Array.from({ length: 6 }, (_, index) => ({
+          id: `11111111-2222-3333-4444-${String(index + 1).padStart(12, '0')}`,
+          telegramUserId: targetUserId,
+          fileName: `target-${index + 1}.zip`,
+          expiresAt: new Date('2027-01-01T00:00:00.000Z'),
+        }));
+        const lastGrant = grants[5];
+        const results = grants.map(grant => ({ grant, url: null, prefix: 'tgl_prefix' }));
+        (ctx.adminService.queryLinks as jest.Mock).mockResolvedValue(results);
+        (ctx.grantService.findById as jest.Mock).mockResolvedValue(lastGrant);
+        (ctx.adminService.revokeByGrantId as jest.Mock).mockImplementation(async () => {
+          results.pop();
+          return { ok: true, grant: lastGrant };
+        });
+
+        const edit = ctx.telegramService.editMessageText as jest.Mock;
+        const send = ctx.telegramService.sendMessage as jest.Mock;
+        const button = (options: TelegramTextSendOptions, label: string) => {
+          const data = options.replyMarkup?.inline_keyboard.flat().find(item => item.text === label)?.callback_data;
+          expect(data).toBeDefined();
+          expect(Buffer.byteLength(data!)).toBeLessThanOrEqual(64);
+          return data!;
+        };
+        const click = async (data: string) => ctx.service.handleUpdate(makeCallback(7001, data));
+
+        await ctx.service.handleUpdate(makeCommand(`/links ${targetUserId}`));
+        await click(button(send.mock.calls[0][2], '下一页'));
+
+        const pageTwo = edit.mock.calls.at(-1)!;
+        expect(pageTwo[2]).toContain(`直链（${targetUserId}）第 2/2 页，共 6 条`);
+        expect(pageTwo[2]).toContain(lastGrant.fileName);
+        expect(pageTwo[2]).not.toContain(grants[0].fileName);
+        const revoke = button(pageTwo[3], '撤销 #6');
+        await click(revoke);
+        await click(button(edit.mock.calls.at(-1)![3], '返回列表'));
+        expect(edit.mock.calls.at(-1)![2]).toContain(`直链（${targetUserId}）第 2/2 页，共 6 条`);
+        expect(ctx.adminService.revokeByGrantId).not.toHaveBeenCalled();
+
+        await click(revoke);
+        await click(button(edit.mock.calls.at(-1)![3], '确认撤销'));
+        expect(ctx.adminService.revokeByGrantId).toHaveBeenCalledWith(
+          expect.objectContaining({ telegramUserId: '7001' }), lastGrant.id, 'panel',
+        );
+        expect(edit.mock.calls.at(-1)![2]).toContain(`直链（${targetUserId}）第 1/1 页，共 5 条`);
+        expect(ctx.adminService.queryLinks.mock.calls).toEqual(
+          Array.from({ length: 4 }, () => [expect.objectContaining({ telegramUserId: '7001' }), targetUserId]),
+        );
+        expect(ctx.adminService.listActiveLinksPage).not.toHaveBeenCalled();
       });
     });
   });

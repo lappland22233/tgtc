@@ -23,6 +23,7 @@ describe('ChunkUploadService session quota', () => {
     getProcessingFileOrThrow: jest.fn(),
     createProcessingFile: jest.fn(),
     softDeleteProcessingFile: jest.fn().mockResolvedValue(undefined),
+    markProcessingFileFailed: jest.fn().mockResolvedValue(undefined),
   };
   const fileUploadQueue = {
     add: jest.fn().mockResolvedValue({}),
@@ -100,6 +101,22 @@ describe('ChunkUploadService session quota', () => {
       expect(fs.existsSync(`${handoffPath}.telegram.json`)).toBe(false);
       expect(fileService.softDeleteProcessingFile).toHaveBeenCalledWith('file-id', 2);
       await fsp.rm(dir, { recursive: true, force: true });
+    });
+
+    it.each([null, 'file-id'])('队列查询失败时保留交接源、回执和 processing 记录（覆盖目标 %s）', async (overwriteFileId) => {
+      const { dir, handoffPath, session } = await makeSession();
+      fileUploadQueue.getJob.mockRejectedValueOnce(new Error('Redis unavailable'));
+
+      try {
+        await (service as any).discardHandoffSource({ ...session, overwriteFileId });
+
+        expect(await fsp.readFile(handoffPath, 'utf8')).toBe('payload');
+        expect(await fsp.readFile(`${handoffPath}.telegram.json`, 'utf8')).toBe('{}');
+        expect(fileService.softDeleteProcessingFile).not.toHaveBeenCalled();
+        expect(fileService.markProcessingFileFailed).not.toHaveBeenCalled();
+      } finally {
+        await fsp.rm(dir, { recursive: true, force: true });
+      }
     });
 
     it('B-20：mergeRecoverable 经 getStatus 透出，供前端区分可恢复与确定性失败', async () => {

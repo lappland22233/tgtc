@@ -255,7 +255,8 @@ export class ShareService {
     const link = await this.shareLinkRepo.findOne({ where: { token, isDeleted: false } });
     if (!link) throw new NotFoundException('分享不存在');
 
-    await this.assertShareUsable(link);
+    // 带访客会话的请求由会话事务判定额度，已扣次的会话仍可继续下载。
+    await this.assertShareUsable(link, Boolean(visitorHash));
 
     // 严格模式：密码校验
     if (link.password) {
@@ -275,13 +276,22 @@ export class ShareService {
     // 带 visitorHash 时复用预览路径的「逻辑访问」会话去重（同一分享 + 文件在窗口内只扣一次）：
     // 多线程下载器 / 断点续传会对同一文件发多次 Range 请求，逐次扣次会让
     // maxAccessCount=1 的链接在首段请求后即被耗尽。
-    const consumed = await this.consumeShareAccessWithRefundToken(link, fileId, visitorHash);
+    let sessionExpiresAt: Date | null = null;
+    if (visitorHash) {
+      sessionExpiresAt = await this.consumeSharePreviewAccess(link, fileId, visitorHash);
+    } else {
+      await this.consumeShareAccess(link);
+    }
 
     let opened: Awaited<ReturnType<typeof ShareService.prototype.openDownloadStream>>;
     try {
       opened = await this.openDownloadStream(link, fileId, ip, rangeHeader, ifRange);
     } catch (error) {
-      if (consumed.consumed) await this.refundConsumedAccess(link, fileId, visitorHash);
+      if (visitorHash && sessionExpiresAt) {
+        await this.previewSessionService.refundConsumedSession(link.id, fileId, visitorHash, sessionExpiresAt);
+      } else if (!visitorHash) {
+        await this.refundShareAccess(link.id);
+      }
       throw error;
     }
 
@@ -295,7 +305,7 @@ export class ShareService {
         fileId,
         ip: ip || null,
         deduped: Boolean(visitorHash),
-        idempotent: consumed.idempotent,
+        idempotent: Boolean(visitorHash) && sessionExpiresAt === null,
       },
     });
 
@@ -320,56 +330,13 @@ export class ShareService {
   }
 
   /**
-   * 扣减一次下载额度，并返回「是否真的扣了」——供取流失败时精确退款。
-   *
-   * - 带 visitorHash：走预览会话（同会话幂等免扣），idempotent 时 consumed=false；
-   * - 不带 visitorHash：原子自增；超限抛异常（regate 与旧行为一致）。
-   */
-  private async consumeShareAccessWithRefundToken(
-    link: ShareLink,
-    fileId: string,
-    visitorHash?: string,
-  ): Promise<{ consumed: boolean; idempotent: boolean }> {
-    if (!visitorHash) {
-      await this.consumeShareAccess(link);
-      return { consumed: true, idempotent: false };
-    }
-    await this.startExpiryClock(link);
-    const result = await this.previewSessionService.consumePreviewAccess(link, fileId, visitorHash);
-    if (result === 'exhausted') {
-      await this.shareLinkRepo.update(link.id, { status: ShareLinkStatus.EXHAUSTED }).catch(() => {});
-      throw new NotFoundException('分享访问次数已耗尽');
-    }
-    return { consumed: result === 'consumed', idempotent: result === 'idempotent' };
-  }
-
-  /**
-   * 退还一次已消耗的访问额度。
-   *
-   * 带 visitorHash 时**必须**走 `refundConsumedSession`：删会话与条件退计数在会话服务内
-   * 单事务完成，并在会话已被幂等命中（follower 已凭它取流）或删除失败时放弃退款。
-   * 只退计数不删会话、或无视幂等命中照常退款，都会留下零计数无限下载的绕过口子。
-   */
-  private async refundConsumedAccess(
-    link: ShareLink,
-    fileId: string,
-    visitorHash?: string,
-  ): Promise<void> {
-    if (visitorHash) {
-      await this.previewSessionService.refundConsumedSession(link.id, fileId, visitorHash);
-      return;
-    }
-    await this.refundShareAccess(link.id);
-  }
-
-  /**
    * 退还一次下载额度（取流失败补偿）。
    *
    * 用条件自减保证不会减到负数，也不会把并发写入的其他计数覆盖掉——
    * 绝不能改回整实体 save()，那正是并发丢失更新的来源。
    *
    * 注意：直接调用它只会退计数。走会话去重的路径必须改用
-   * `refundConsumedAccess`，否则会留下「退款但会话仍标记已消费」的绕过口子。
+   * `refundConsumedSession`，以便在同一事务中作废已消费会话。
    */
   async refundShareAccess(shareLinkId: string): Promise<void> {
     await this.shareLinkRepo
@@ -440,7 +407,7 @@ export class ShareService {
 
     // C-03 修复：无论 Range 命中还是回退全量流，在输出任何文件字节前完成会话确认。
     // 首次返回字节前原子扣次；同会话后续 Range/重连幂等免扣。
-    const consumed = await this.consumeSharePreviewAccess(link, fileId, visitorHash);
+    const sessionExpiresAt = await this.consumeSharePreviewAccess(link, fileId, visitorHash);
 
     try {
       if (rangeHeader) {
@@ -454,7 +421,9 @@ export class ShareService {
     } catch (error) {
       // 与下载路径同口径：取流失败即退次。否则冷回源持续失败时，
       // 用户每次重试预览都白吃一次 maxAccessCount（会话幂等只在 5 分钟窗口内缓解）。
-      if (consumed) await this.refundConsumedAccess(link, fileId, visitorHash);
+      if (sessionExpiresAt) {
+        await this.previewSessionService.refundConsumedSession(link.id, fileId, visitorHash, sessionExpiresAt);
+      }
       throw error;
     }
   }
@@ -740,7 +709,7 @@ export class ShareService {
    *
    * 过期/耗尽会同步更新 status 字段（弱一致，可接受）。
    */
-  private async assertShareUsable(link: ShareLink, allowExistingPreview = false): Promise<void> {
+  private async assertShareUsable(link: ShareLink, deferQuotaToSession = false): Promise<void> {
     if (link.isDeleted || link.status === ShareLinkStatus.DISABLED) {
       throw new NotFoundException('分享已取消或不可用');
     }
@@ -776,10 +745,8 @@ export class ShareService {
       }
     }
 
-    // 次数耗尽的读侧快速拦截（仅用于下载等不递增计数的路径）。
-    // 真正的原子强制在 tryIncrementAccessCount 中完成；此处只读不写，
-    // 即便并发下偶发漏判，也会由递增路径的原子 UPDATE 兜底，不构成超发。
-    if (!allowExistingPreview && link.maxAccessCount >= 0 && link.currentAccessCount >= link.maxAccessCount) {
+    // 无会话路径在此快速检查额度。会话路径交给事务区分幂等访问和需要扣次的访问。
+    if (!deferQuotaToSession && link.maxAccessCount >= 0 && link.currentAccessCount >= link.maxAccessCount) {
       if (link.status !== ShareLinkStatus.EXHAUSTED) {
         link.status = ShareLinkStatus.EXHAUSTED;
         await this.shareLinkRepo
@@ -828,16 +795,16 @@ export class ShareService {
    *
    * 由 ShareController 在调用预览流前派生 visitorHash 并传入。
    */
-  async consumeSharePreviewAccess(link: ShareLink, fileId: string, visitorHash: string): Promise<boolean> {
+  async consumeSharePreviewAccess(link: ShareLink, fileId: string, visitorHash: string): Promise<Date | null> {
     // 与下载路径一致：首次预览消费前原子启动有效期时钟，保证仅预览的分享也会过期。
     await this.startExpiryClock(link);
     const result = await this.previewSessionService.consumePreviewAccess(link, fileId, visitorHash);
-    if (result === 'exhausted') {
+    if (result.status === 'exhausted') {
       await this.shareLinkRepo.update(link.id, { status: ShareLinkStatus.EXHAUSTED }).catch(() => {});
       throw new NotFoundException('分享访问次数已耗尽');
     }
-    // 返回是否真的新扣次，供取流失败时精确退款（幂等命中不得退）
-    return result === 'consumed';
+    // 仅本次扣次返回窗口标识，取流失败时按该标识退款。
+    return result.status === 'consumed' ? result.expiresAt : null;
   }
 
   /**

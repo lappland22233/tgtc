@@ -304,16 +304,16 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
   it('concurrent same-session requests consume one slot', async () => {
     const link = await makeLink();
     const results = await Promise.all(Array.from({ length: 8 }, () => sessions.consumePreviewAccess(link, file.id, 'same')));
-    expect(results.filter((r) => r === 'consumed')).toHaveLength(1);
-    expect(results.filter((r) => r === 'idempotent')).toHaveLength(7);
+    expect(results.filter((result) => result.status === 'consumed')).toHaveLength(1);
+    expect(results.filter((result) => result.status === 'idempotent')).toHaveLength(7);
     expect(await count(link)).toBe(1);
   });
 
   it('concurrent visitors cannot overdraw the final slots or retain uncharged sessions', async () => {
     const link = await makeLink(2);
     const results = await Promise.all(Array.from({ length: 6 }, (_, i) => sessions.consumePreviewAccess(link, file.id, `v${i}`)));
-    expect(results.filter((r) => r === 'consumed')).toHaveLength(2);
-    expect(results.filter((r) => r === 'exhausted')).toHaveLength(4);
+    expect(results.filter((result) => result.status === 'consumed')).toHaveLength(2);
+    expect(results.filter((result) => result.status === 'exhausted')).toHaveLength(4);
     expect(await count(link)).toBe(2);
     expect(await db.getRepository(models.SharePreviewSession).countBy({ shareLinkId: link.id })).toBe(2);
   });
@@ -322,9 +322,9 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     const link = await makeLink();
     await sessions.consumePreviewAccess(link, file.id, 'visitor');
     await db.getRepository(models.SharePreviewSession).update({ shareLinkId: link.id }, { expiresAt: new Date(0) });
-    expect(await sessions.consumePreviewAccess(link, file.id, 'visitor')).toBe('exhausted');
+    expect(await sessions.consumePreviewAccess(link, file.id, 'visitor')).toMatchObject({ status: 'exhausted' });
     await db.getRepository(models.ShareLink).update(link.id, { maxAccessCount: -1 });
-    expect(await sessions.consumePreviewAccess(link, file.id, 'visitor')).toBe('consumed');
+    expect(await sessions.consumePreviewAccess(link, file.id, 'visitor')).toMatchObject({ status: 'consumed' });
     expect(await count(link)).toBe(2);
   });
 
@@ -352,35 +352,58 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
 
   it('B-01 回归：leader 退款不得抹掉幂等 follower 已消费的额度', async () => {
     const link = await makeLink(1);
-    expect(await sessions.consumePreviewAccess(link, file.id, 'vh')).toBe('consumed');
+    const first = await sessions.consumePreviewAccess(link, file.id, 'vh');
+    expect(first).toMatchObject({ status: 'consumed' });
     // follower 命中幂等，并将凭该会话成功取流
-    expect(await sessions.consumePreviewAccess(link, file.id, 'vh')).toBe('idempotent');
+    expect(await sessions.consumePreviewAccess(link, file.id, 'vh')).toMatchObject({ status: 'idempotent' });
     // leader 取流失败触发退款：hitCount>0 必须放弃退款，否则净计数归零可无限下载
-    expect(await sessions.refundConsumedSession(link.id, file.id, 'vh')).toBe(false);
+    expect(await sessions.refundConsumedSession(link.id, file.id, 'vh', first.expiresAt)).toBe(false);
     expect(await count(link)).toBe(1);
     expect(await db.getRepository(models.SharePreviewSession).countBy({ shareLinkId: link.id })).toBe(1);
-    expect(await sessions.consumePreviewAccess(link, file.id, 'other')).toBe('exhausted');
+    expect(await sessions.consumePreviewAccess(link, file.id, 'other')).toMatchObject({ status: 'exhausted' });
   });
 
   it('无幂等命中时退款照常生效并作废会话', async () => {
     const link = await makeLink(1);
-    await sessions.consumePreviewAccess(link, file.id, 'vh');
-    expect(await sessions.refundConsumedSession(link.id, file.id, 'vh')).toBe(true);
+    const first = await sessions.consumePreviewAccess(link, file.id, 'vh');
+    expect(await sessions.refundConsumedSession(link.id, file.id, 'vh', first.expiresAt)).toBe(true);
     expect(await count(link)).toBe(0);
     expect(await db.getRepository(models.SharePreviewSession).countBy({ shareLinkId: link.id })).toBe(0);
-    expect(await sessions.consumePreviewAccess(link, file.id, 'vh')).toBe('consumed');
+    expect(await sessions.consumePreviewAccess(link, file.id, 'vh')).toMatchObject({ status: 'consumed' });
+  });
+
+  it('已过期会话续期后可退还新扣额度，旧窗口保留已用次数', async () => {
+    const link = await makeLink(2);
+    const sessionRepo = db.getRepository(models.SharePreviewSession);
+    const identity = { shareLinkId: link.id, fileId: file.id, visitorHash: 'visitor' };
+    const first = await sessions.consumePreviewAccess(link, file.id, 'visitor');
+    expect(first).toMatchObject({ status: 'consumed' });
+    expect(await sessions.consumePreviewAccess(link, file.id, 'visitor')).toMatchObject({ status: 'idempotent' });
+    expect(await sessionRepo.findOneByOrFail(identity)).toMatchObject({ hitCount: 1 });
+
+    jest.spyOn(Date, 'now').mockReturnValue(first.expiresAt.getTime() + 1);
+    const renewed = await sessions.consumePreviewAccess(link, file.id, 'visitor');
+    expect(renewed).toMatchObject({ status: 'consumed' });
+    expect(await count(link)).toBe(2);
+    expect(await sessions.refundConsumedSession(link.id, file.id, 'visitor', first.expiresAt)).toBe(false);
+    expect(await count(link)).toBe(2);
+    expect(await sessionRepo.findOneByOrFail(identity)).toMatchObject({ expiresAt: renewed.expiresAt, hitCount: 0 });
+
+    expect(await sessions.refundConsumedSession(link.id, file.id, 'visitor', renewed.expiresAt)).toBe(true);
+    expect(await count(link)).toBe(1);
+    expect(await sessionRepo.findOneBy(identity)).toBeNull();
   });
 
   it('B-05 回归：会话删除失败时不得退计数（否则留下免费窗口）', async () => {
     const link = await makeLink(1);
-    await sessions.consumePreviewAccess(link, file.id, 'vh');
+    const first = await sessions.consumePreviewAccess(link, file.id, 'vh');
     const repoPrototype = Object.getPrototypeOf(db.getRepository(models.SharePreviewSession));
     const originalDelete = repoPrototype.delete;
     jest.spyOn(repoPrototype, 'delete').mockImplementation(function (this: any, ...args: any[]) {
       if (this.metadata.name === 'SharePreviewSession') throw new Error('session delete failed');
       return originalDelete.apply(this, args);
     });
-    await expect(sessions.refundConsumedSession(link.id, file.id, 'vh'))
+    await expect(sessions.refundConsumedSession(link.id, file.id, 'vh', first.expiresAt))
       .rejects.toThrow('session delete failed');
     expect(await count(link)).toBe(1);
     expect(await db.getRepository(models.SharePreviewSession).countBy({ shareLinkId: link.id })).toBe(1);
