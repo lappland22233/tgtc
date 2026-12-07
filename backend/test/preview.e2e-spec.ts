@@ -111,7 +111,7 @@ describe('分享 Cookie 与媒体安全头（C-01/C-02）', () => {
   let app: INestApplication;
   let shareService: Record<string, AnyMock>;
   let fileService: FileService;
-  let fileRepository: { findOne: AnyMock };
+  let fileRepository: { findOne: AnyMock; manager: { getRepository: AnyMock } };
   let getPublicMediaStream: AnyMock;
 
   const svgId = '11111111-1111-4111-8111-111111111111';
@@ -163,10 +163,15 @@ describe('分享 Cookie 与媒体安全头（C-01/C-02）', () => {
       findOne: mockFunction().mockImplementation(
         async (options: { where: { id: string } }) => mediaFiles.get(options.where.id) ?? null,
       ),
+      manager: {
+        getRepository: mockFunction().mockReturnValue({ findOne: mockFunction().mockResolvedValue(null) }),
+      },
     };
+    const accessControl = new FileAccessControlService(fileRepository as never, {} as never, {} as never, {} as never, {} as never);
     getPublicMediaStream = mockFunction();
     fileService = Object.assign(Object.create(FileService.prototype) as FileService, {
       fileRepository,
+      accessControl,
       getPublicMediaStream,
       // 仅验证 HTTP/授权路径，不启动 FileService 的目录扫描和缓存初始化生命周期任务。
       onModuleInit: undefined,
@@ -194,7 +199,7 @@ describe('分享 Cookie 与媒体安全头（C-01/C-02）', () => {
         PublicMediaAdmissionService,
         { provide: UploadJobService, useValue: { getJob: () => undefined } },
         UploadConcurrencyService,
-        { provide: FileAccessControlService, useValue: {} },
+        { provide: FileAccessControlService, useValue: accessControl },
         { provide: FileUploadConfigService, useValue: { getMaxFileSize: async () => 100 * 1024 * 1024 } },
         { provide: FileRecycleService, useValue: {} },
         { provide: FileTagService, useValue: { insertFileTags: async () => undefined } },
