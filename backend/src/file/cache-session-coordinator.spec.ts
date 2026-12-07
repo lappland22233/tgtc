@@ -1,7 +1,9 @@
 import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { promises as fsp } from 'fs';
+import type { FileHandle } from 'fs/promises';
 import { tmpdir } from 'os';
 import * as path from 'path';
-import { EventEmitter } from 'events';
+import { EventEmitter, once } from 'events';
 import { Logger } from '@nestjs/common';
 import { Readable } from 'stream';
 import {
@@ -193,6 +195,32 @@ describe('CacheSessionCoordinator follower 读取器', () => {
     await new Promise((resolve) => setImmediate(resolve));
     expect((coordinator as unknown as { deps: { fileAccessMap: Map<string, number> } })
       .deps.fileAccessMap.get(FILE_ID)).toBeGreaterThan(0);
+  });
+
+  it('follower 在 open 挂起时关闭，打开成功后仍会归还句柄', async () => {
+    jest.spyOn(coordinator as unknown as { shouldReuseFollowerHandle(): boolean }, 'shouldReuseFollowerHandle')
+      .mockReturnValue(true);
+    const handle = {
+      read: jest.fn(async () => ({ bytesRead: 1 })),
+      close: jest.fn(async () => undefined),
+    };
+    let finishOpen!: (handle: FileHandle) => void;
+    const pendingOpen = new Promise<FileHandle>((resolve) => { finishOpen = resolve; });
+    const open = jest.spyOn(fsp, 'open').mockReturnValueOnce(pendingOpen);
+    const session = buildSession(path.join(dir, `${FILE_ID}.tmp`), 1);
+    session.bytesWritten = 1;
+    const stream = coordinator.createFollowerStream(session);
+
+    stream.read();
+    expect(open).toHaveBeenCalledWith(session.tmpPath, 'r');
+    const closed = once(stream, 'close');
+    stream.destroy();
+    await closed;
+
+    finishOpen(handle as unknown as FileHandle);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(handle.close).toHaveBeenCalledTimes(1);
+    expect(handle.read).not.toHaveBeenCalled();
   });
 
   it('热路径不再对有效字节做 Buffer.from 复制（所有权直接移交）', async () => {

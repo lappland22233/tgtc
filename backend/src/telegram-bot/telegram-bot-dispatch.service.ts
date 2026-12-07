@@ -148,7 +148,7 @@ export function parseAdminCallbackData(data: string): AdminCallback | null {
 
 class InboundPersistenceError extends Error {
   constructor(cause: unknown) {
-    super('Bot 收件队列写入失败', { cause });
+    super('Bot 收件队列读写失败', { cause });
   }
 }
 
@@ -471,7 +471,8 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
       return;
     }
 
-    const task = await this.inboundQueue.findById(taskId);
+    const task = await this.inboundQueue.findById(taskId)
+      .catch((error: unknown) => { throw new InboundPersistenceError(error); });
     if (!task) {
       await answer('任务不存在或已被清理。');
       return;
@@ -487,7 +488,8 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
       return;
     }
 
-    const result = await this.inboundQueue.cancelOne(taskId);
+    const result = await this.inboundQueue.cancelOne(taskId)
+      .catch((error: unknown) => { throw new InboundPersistenceError(error); });
     if (!result?.changed) {
       await answer('任务已结束，无需取消。');
       return;

@@ -1,7 +1,7 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { PassThrough, Readable } from 'stream';
+import { addAbortSignal, PassThrough, Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import * as fs from 'fs';
 import { createReadStream } from 'fs';
@@ -11,6 +11,7 @@ import { GDRIVE_CACHE_LEASE_MS, gdriveCacheBackoffMs, startGDriveCacheLeaseRenew
 import { File } from '../common/entities/file.entity';
 import { StorageRouterService } from '../storage/storage-router.service';
 import { FileSourceRouterService } from './file-source-router.service';
+import { DownloadResourceCoordinatorService } from './download-resource-coordinator.service';
 
 /**
  * A-03 / A-04：GDrive 缓存双写协议（CAS 抢占 → 租约续期 → 上传 → 尺寸校验 → 落库/回滚 → 退避）。
@@ -27,6 +28,7 @@ export class GDriveCacheMirrorService {
     @InjectRepository(File)
     private fileRepository: Repository<File>,
     private readonly sourceRouter: FileSourceRouterService,
+    private readonly downloadResources: DownloadResourceCoordinatorService,
     @Optional() @Inject(StorageRouterService)
     private readonly storageRouter: StorageRouterService | null = null,
   ) {}
@@ -262,7 +264,7 @@ export class GDriveCacheMirrorService {
   private openPooledMirrorStream(file: File, size: number, signal?: AbortSignal): Readable {
     const buffered = new PassThrough({ readableHighWaterMark: 1024 * 1024, writableHighWaterMark: 64 * 1024 });
     void pipeline(
-      this.readPooledMirrorSource(file, size),
+      (options) => this.readPooledMirrorSource(file, size, options?.signal),
       buffered,
       { signal },
     ).catch(() => {
@@ -271,12 +273,17 @@ export class GDriveCacheMirrorService {
     return buffered;
   }
 
-  private async *readPooledMirrorSource(file: File, size: number): AsyncGenerator<Buffer> {
-    // 重试 cron 已按真实体量持有上行租约：这里必须标记，否则 user 优先会再申请一次，
-    // 两个同权重（>1GiB 时为 8）申请在默认预算下互相等待到超时。
-    const opened = await this.sourceRouter.openSourceStream(file, size, { noCache: true, upstreamLeaseHeld: true });
-    for await (const chunk of opened.stream) {
-      yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Buffer);
+  private async *readPooledMirrorSource(file: File, size: number, signal?: AbortSignal): AsyncGenerator<Buffer> {
+    // 扫描重试与上传 worker 的回源共用这里的上行预算，每个回源流按实际大小申请一次。
+    const lease = await this.downloadResources.acquireUpstreamSlot({ bytes: size, waitTimeoutMs: 30_000, signal });
+    try {
+      signal?.throwIfAborted();
+      const { stream } = await this.sourceRouter.openSourceStream(file, size, { noCache: true, upstreamLeaseHeld: true });
+      for await (const chunk of signal ? addAbortSignal(signal, stream) : stream) {
+        yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Buffer);
+      }
+    } finally {
+      lease.release();
     }
   }
 

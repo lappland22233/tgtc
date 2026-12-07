@@ -177,6 +177,7 @@ type DirectReleaseReason = 'relay_completed' | 'upstream_error' | 'stream_closed
  * 线程池往返在 41 路并发下会成为读盘瓶颈。平台差异收敛在这个常量里。
  */
 interface FollowerHandleCache {
+  closed?: boolean;
   handle?: FileHandle;
   /**
    * 句柄打开时的路径。
@@ -1546,6 +1547,7 @@ export class CacheSessionCoordinator {
       this.fileAccessMap.set(fileId, Date.now());
       const cache = source.handleCache;
       if (cache) {
+        cache.closed = true;
         const cached = cache.handle;
         cache.handle = undefined;
         cache.path = undefined;
@@ -1604,15 +1606,21 @@ export class CacheSessionCoordinator {
     }
 
     let handle: FileHandle;
-    const openedPath = primaryPath();
+    let openedPath = primaryPath();
     try {
       handle = await fsp.open(openedPath, 'r');
     } catch (error) {
       const fallback = fallbackPath();
       if (!fallback) throw error;
-      handle = await fsp.open(fallback, 'r');
+      openedPath = fallback;
+      handle = await fsp.open(openedPath, 'r');
     }
     if (handleCache) {
+      // close 可能发生在等待 open 的期间，此时本次读取负责归还新句柄。
+      if (handleCache.closed) {
+        await handle.close();
+        return 0;
+      }
       handleCache.handle = handle;
       handleCache.path = openedPath;
       try {

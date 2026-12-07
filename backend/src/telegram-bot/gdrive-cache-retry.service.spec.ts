@@ -18,8 +18,6 @@ function setup(overrides: {
   };
   const grantService = { countDueGDriveCacheMirrors: jest.fn(async () => overrides.grantBacklog ?? 0) };
   const storageRouter = { isGDriveCacheModeEnabled: jest.fn(async () => overrides.cacheMode ?? true) };
-  const release = jest.fn();
-  const downloadResources = { acquireUpstreamSlot: jest.fn(async () => ({ release })) };
   const alertEngine = { createAlerts: jest.fn(async () => undefined) };
   const service = new GDriveCacheRetryService(
     botConfig as never,
@@ -27,10 +25,9 @@ function setup(overrides: {
     fileService as never,
     grantService as never,
     storageRouter as never,
-    downloadResources as never,
     alertEngine as never,
   );
-  return { service, dispatch, fileService, grantService, storageRouter, downloadResources, alertEngine, release };
+  return { service, dispatch, fileService, grantService, storageRouter, alertEngine };
 }
 
 describe('GDriveCacheRetryService', () => {
@@ -48,17 +45,13 @@ describe('GDriveCacheRetryService', () => {
     expect(ctx.dispatch.retryDueGDriveCacheMirrors).not.toHaveBeenCalled();
   });
 
-  it('开启时重试网页文件与 Bot 直链，并释放上行租约', async () => {
+  it('开启时将文件大小传给镜像服务，并重试 Bot 直链', async () => {
     const size = 5 * 1024 ** 3;
     const ctx = setup({ files: [{ id: 'f1', size }, { id: 'f2', size: 2048 }] });
     await ctx.service.run();
 
     expect(ctx.fileService.mirrorGDriveCache).toHaveBeenNthCalledWith(1, 'f1', { knownSize: size });
     expect(ctx.fileService.mirrorGDriveCache).toHaveBeenNthCalledWith(2, 'f2', { knownSize: 2048 });
-    // 大文件必须按真实体量申请权重，否则会按 1 计入预算而绕过 1GiB→8 的保护
-    expect(ctx.downloadResources.acquireUpstreamSlot).toHaveBeenNthCalledWith(1, expect.objectContaining({ bytes: size }));
-    expect(ctx.downloadResources.acquireUpstreamSlot).toHaveBeenNthCalledWith(2, expect.objectContaining({ bytes: 2048 }));
-    expect(ctx.release).toHaveBeenCalledTimes(2);
     expect(ctx.dispatch.retryDueGDriveCacheMirrors).toHaveBeenCalledWith(5);
   });
 

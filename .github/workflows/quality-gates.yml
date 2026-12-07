@@ -48,13 +48,12 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-      # B-12：S3 真实端点 e2e 此前因 CI 无 MinIO 且未注入 S3_E2E_* 而永远 skip，
-      # multipart / Range 字节一致性 / 覆盖 / 删除幂等只有 mock 单测保护。
-      minio:
-        image: minio/minio:latest
+      # B-12：用真实 S3 端点验证 multipart、Range、覆盖和删除幂等。
+      rustfs:
+        image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
         env:
-          MINIO_ROOT_USER: minioadmin
-          MINIO_ROOT_PASSWORD: minioadmin
+          RUSTFS_ACCESS_KEY: tgtc-ci
+          RUSTFS_SECRET_KEY: tgtc-ci-local-secret
         ports:
           - 9000:9000
     defaults:
@@ -105,25 +104,25 @@ jobs:
           npm run build:data-migrator
           test -z "$(git status --porcelain -- dist-migrator)"
 
-      - name: Prepare MinIO bucket for S3 real-endpoint e2e
+      - name: Prepare RustFS bucket for S3 real-endpoint e2e
         shell: bash
         run: |
           for _ in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:9000/minio/health/live >/dev/null; then break; fi
+            if curl -sf http://127.0.0.1:9000/health >/dev/null; then break; fi
             sleep 2
           done
-          curl -sf http://127.0.0.1:9000/minio/health/live >/dev/null
+          curl -sf http://127.0.0.1:9000/health >/dev/null
           node -e "
             const { S3Client, CreateBucketCommand } = require('@aws-sdk/client-s3');
             const client = new S3Client({
               endpoint: 'http://127.0.0.1:9000', region: 'us-east-1', forcePathStyle: true,
-              credentials: { accessKeyId: 'minioadmin', secretAccessKey: 'minioadmin' },
+              credentials: { accessKeyId: 'tgtc-ci', secretAccessKey: 'tgtc-ci-local-secret' },
             });
             client.send(new CreateBucketCommand({ Bucket: 'tgtc-e2e' }))
-              .then(() => console.log('MinIO bucket ready'))
+              .then(() => console.log('RustFS bucket ready'))
               .catch((err) => {
                 if (err.name === 'BucketAlreadyOwnedByYou' || err.name === 'BucketAlreadyExists') {
-                  return console.log('MinIO bucket already exists');
+                  return console.log('RustFS bucket already exists');
                 }
                 throw err;
               });
@@ -134,12 +133,12 @@ jobs:
 
       # S3_E2E_REQUIRED=1 让套件在缺少端点配置时直接失败而不是静默 skip，
       # 否则「CI 绿」会再次掩盖 S3 驱动回归。
-      - name: Run S3 real-endpoint e2e against MinIO (must not silently skip)
+      - name: Run S3 real-endpoint e2e against RustFS (must not silently skip)
         env:
           S3_E2E_ENDPOINT: http://127.0.0.1:9000
           S3_E2E_BUCKET: tgtc-e2e
-          S3_E2E_ACCESS_KEY_ID: minioadmin
-          S3_E2E_SECRET_ACCESS_KEY: minioadmin
+          S3_E2E_ACCESS_KEY_ID: tgtc-ci
+          S3_E2E_SECRET_ACCESS_KEY: tgtc-ci-local-secret
           S3_E2E_REQUIRED: "1"
         run: npm test -- --runInBand test/s3-storage.e2e-spec.ts
 

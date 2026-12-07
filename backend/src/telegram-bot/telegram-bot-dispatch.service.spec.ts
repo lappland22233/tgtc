@@ -1388,7 +1388,7 @@ describe('TelegramBotDispatchService（纯 Google 存储模式）', () => {
     // 模拟域名解析抛出异常
     ctx.botConfigService.resolveSiteOriginAsync.mockRejectedValueOnce(new Error('DNS lookup failure'));
 
-    await expect(ctx.service.handleUpdate(makeMessageUpdate())).rejects.toThrow('Bot 收件队列写入失败');
+    await expect(ctx.service.handleUpdate(makeMessageUpdate())).rejects.toThrow('Bot 收件队列读写失败');
 
     // 再次发送同一消息：若前一次未释放锁，此处会回复“正在创建链接中”；若已释放，会正常进入流程
     ctx.botConfigService.resolveSiteOriginAsync.mockResolvedValueOnce('https://files.example.com');
@@ -2695,6 +2695,25 @@ describe('Bot 磁盘预算与停机补偿', () => {
         expect((ctx.inboundQueue as any).cancelOne).not.toHaveBeenCalled();
         expect((ctx.inboundQueue as any).tasks[0].status).toBe('queued');
         expect(ctx.telegramService.answerCallbackQuery).toHaveBeenCalledWith('cb-1', { text: '无权取消该任务。', showAlert: true });
+      });
+
+      it.each(['findById', 'cancelOne'] as const)('%s 失败时保留回调供轮询重试', async (method) => {
+        const ctx = makeService({});
+        seedTask(ctx);
+        const update = makeCallback(7001, 'bot_cancel:task-1');
+        const error = new Error('database unavailable');
+        ctx.inboundQueue[method].mockRejectedValueOnce(error);
+
+        await expect(ctx.service.handleUpdate(update)).rejects.toMatchObject({ cause: error });
+        expect(ctx.inboundQueue.tasks[0].status).toBe('queued');
+        expect(ctx.telegramService.answerCallbackQuery).not.toHaveBeenCalled();
+
+        await ctx.service.handleUpdate(update);
+
+        expect(ctx.inboundQueue.tasks[0].status).toBe('cancelled');
+        expect(ctx.telegramService.answerCallbackQuery).toHaveBeenCalledWith(
+          'cb-1', { text: '已取消该文件的处理。', showAlert: false },
+        );
       });
 
       it('未知动作与不存在的任务都被拒绝', async () => {
