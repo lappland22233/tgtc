@@ -90,8 +90,8 @@ describe('FileService.startCachePrewarm（预热不得写状态）', () => {
 
     await ctx.service.startCachePrewarm({ id: fileId, uploadVersion: 3 }, sourcePath, 128);
 
-    // 字节侧行为不变：仍按 id/路径/大小写入缓存目录
-    expect(ctx.fileCacheService.cacheFileFromPath).toHaveBeenCalledWith(fileId, sourcePath, 128);
+    // 上传版本随源路径传递，缓存服务才能识别回滚后迟到的预热。
+    expect(ctx.fileCacheService.cacheFileFromPath).toHaveBeenCalledWith(fileId, sourcePath, 128, 3);
     // 核心回归：预热成功后不得置 ready / 写任何状态——置 ready 唯一入口是 FileUploadProcessor 收尾
     expect(ctx.fileRepository.update).not.toHaveBeenCalled();
     // 可观测性保留：缓存就绪仍记日志，且只带 id（不再输出无意义的 v<version>）

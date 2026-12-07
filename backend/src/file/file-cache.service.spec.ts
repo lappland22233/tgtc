@@ -1,8 +1,11 @@
+import { EventEmitter } from 'events';
+import { promises as fsp } from 'fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import * as path from 'path';
 import { PassThrough, Readable } from 'stream';
 import { FileCacheService } from './file-cache.service';
+import type { CacheDiskManager } from './cache-disk-manager';
 
 async function readStream(stream: Readable): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -148,16 +151,79 @@ describe('FileCacheService realtime build session', () => {
     const cachePath = path.join(cwd, 'tmp', 'Cache', fileId);
 
     // 正向对照：证明本 harness 下预热确实会发布缓存（否则下面的断言是假阳性）
-    await service.cacheFileFromPath(fileId, sourcePath, 6);
+    await service.cacheFileFromPath(fileId, sourcePath, 6, 1);
     expect(await service.getCachedPath(fileId, 6)).toBe(cachePath);
 
     // 拷贝期间触发失效：epoch 递增是 invalidate 的第一步，必然早于预热的 rename
-    const warmup = service.cacheFileFromPath(fileId, sourcePath, 6);
+    const warmup = service.cacheFileFromPath(fileId, sourcePath, 6, 1);
     await service.invalidate(fileId);
     await warmup;
 
     // 旧内容不得落盘成为正式缓存，否则 Range 会命中 v1 字节
     expect(await service.getCachedPath(fileId, 6)).toBeNull();
+  });
+
+  it('回滚等待已经开始的预热 rename，随后清除正式缓存', async () => {
+    const sourcePath = path.join(cwd, 'replacement.bin');
+    await writeFile(sourcePath, 'new');
+    const diskManager = (service as unknown as { diskManager: CacheDiskManager }).diskManager;
+    const unlinkCache = jest.spyOn(diskManager, 'unlinkAllCacheFiles');
+    const rename = fsp.rename;
+    let markRenameStarted!: () => void;
+    const renameStarted = new Promise<void>(resolve => { markRenameStarted = resolve; });
+    let finishRename!: () => void;
+    const renameAllowed = new Promise<void>(resolve => { finishRename = resolve; });
+    jest.spyOn(fsp, 'rename').mockImplementationOnce(async (source, target) => {
+      markRenameStarted();
+      await renameAllowed;
+      await rename(source, target);
+    });
+
+    const warmup = service.cacheFileFromPath(fileId, sourcePath, 3, 2);
+    await renameStarted;
+    const invalidation = service.invalidate(fileId, { rolledBackUploadVersion: 2 });
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(unlinkCache).not.toHaveBeenCalled();
+    } finally {
+      finishRename();
+      await Promise.all([warmup, invalidation]);
+    }
+
+    expect(await service.getCachedPath(fileId, 3)).toBeNull();
+    await service.cacheFileFromPath(fileId, sourcePath, 3, 2);
+    expect(await service.getCachedPath(fileId, 3)).toBeNull();
+    await service.cacheFileFromPath(fileId, sourcePath, 3, 3);
+    expect(await service.getCachedPath(fileId, 3)).not.toBeNull();
+  });
+
+  it('回滚后不能加入仍在等待上游的已中止构建', async () => {
+    let markAborted!: () => void;
+    const aborted = new Promise<void>(resolve => { markAborted = resolve; });
+    const abort = jest.fn(markAborted);
+    service.buildSessions.set(fileId, {
+      fileId,
+      expectedSize: 3,
+      contentVersion: 2,
+      tmpPath: path.join(cwd, 'tmp', 'Cache', `${fileId}.tmp`),
+      bytesWritten: 0,
+      completed: false,
+      events: new EventEmitter(),
+      abort,
+      completion: new Promise<void>(() => {}),
+    });
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+    try {
+      const invalidation = service.invalidate(fileId, { rolledBackUploadVersion: 2 });
+      await aborted;
+      await jest.advanceTimersByTimeAsync(5000);
+      await invalidation;
+
+      expect(abort).toHaveBeenCalledTimes(1);
+      expect(service.buildSessions.has(fileId)).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('removes a partial cache when the upstream fails', async () => {
@@ -892,7 +958,7 @@ describe('FileCacheService no-cache mode', () => {
     const sourcePath = path.join(cwd, 'source.bin');
     await writeFile(sourcePath, Buffer.from('hello'));
 
-    await service.cacheFileFromPath(fileId, sourcePath, 5);
+    await service.cacheFileFromPath(fileId, sourcePath, 5, 1);
 
     expect(await listCacheDir()).toEqual([]);
     expect(await service.getCachedPath(fileId)).toBeNull();

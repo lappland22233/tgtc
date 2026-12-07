@@ -1,6 +1,7 @@
 import { HttpStatus, Injectable, Logger, OnApplicationShutdown, ServiceUnavailableException } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { OnEvent } from '@nestjs/event-emitter';
+import { randomUUID } from 'crypto';
 import { Readable } from 'stream';
 import { createReadStream, createWriteStream, statSync, constants as fsConstants } from 'fs';
 import { promises as fsp } from 'fs';
@@ -108,13 +109,9 @@ export class FileCacheService implements OnApplicationShutdown {
   /** 文件最近访问时间追踪 (fileId → lastAccessTimestamp)，用于 LRU 淘汰 */
   private readonly fileAccessMap = new Map<string, number>();
 
-  /**
-   * 缓存失效代际（fileId → epoch），invalidate 时递增。
-   * 异步预热在 rename 发布前复核代际：覆盖上传 v2 触发 invalidate 后，v1 的在途预热
-   * 不得再把旧内容落盘——否则 Range 会命中旧版本字节（invalidate 只中止 build/spool
-   * 会话，管不到已经在拷贝的预热）。
-   */
-  private readonly cacheEpoch = new Map<string, number>();
+  /** 失效时替换记录。预热发布前复核记录身份，回滚版本的迟到预热也要跳过。 */
+  private readonly cacheInvalidations = new Map<string, { rolledBackUploadVersion: number }>();
+  private readonly warmupTempPaths = new Set<string>();
 
   /** 最近一次缓存目录占用扫描结果（启动、定时清理与手动查询时刷新） */
   private cacheUsage: CacheUsageSnapshot = {
@@ -158,6 +155,7 @@ export class FileCacheService implements OnApplicationShutdown {
 
   /** 活动临时文件使用带随机 session id 的绝对路径，必须精确匹配而不能从文件名猜测 fileId。 */
   private isActiveTemporaryCacheFile(fullPath: string): boolean {
+    if (this.warmupTempPaths.has(fullPath)) return true;
     for (const session of this.buildSessions.values()) {
       if (session.tmpPath === fullPath) return true;
     }
@@ -1210,11 +1208,13 @@ export class FileCacheService implements OnApplicationShutdown {
    * @param fileId 文件 UUID
    * @param sourcePath 源文件路径
    * @param expectedSize 期望的文件大小，用于拷贝后验证
+   * @param uploadVersion 上传源的版本
    */
-  async cacheFileFromPath(fileId: string, sourcePath: string, expectedSize: number): Promise<void> {
+  async cacheFileFromPath(fileId: string, sourcePath: string, expectedSize: number, uploadVersion: number): Promise<void> {
     this.validateFileId(fileId);
     if (this.noCacheMode) return;
-    const epochAtStart = this.cacheEpoch.get(fileId) ?? 0;
+    const invalidationAtStart = this.cacheInvalidations.get(fileId);
+    if (invalidationAtStart && uploadVersion <= invalidationAtStart.rolledBackUploadVersion) return;
 
     // 缓存总大小检查：超限时尝试 LRU 淘汰
     const totalSize = await this.getTotalCacheSize();
@@ -1243,43 +1243,52 @@ export class FileCacheService implements OnApplicationShutdown {
     if (!reservation) return;
 
     const cachePath = this.getCachePath(fileId);
-    const tmpPath = cachePath + '.tmp';
+    const tmpPath = `${cachePath}.${randomUUID()}.tmp`;
+    this.warmupTempPaths.add(tmpPath);
+    let published = false;
 
     try {
+      if (this.cacheInvalidations.get(fileId) !== invalidationAtStart) return;
       await pipeline(
         createReadStream(sourcePath),
         createWriteStream(tmpPath),
       );
       const stat = await fsp.stat(tmpPath);
       if (stat.size !== expectedSize) {
-        await fsp.unlink(tmpPath).catch(() => {});
         this.logger.warn(`缓存文件大小不一致 ${fileId}: 期望 ${expectedSize}, 实际 ${stat.size}`);
         return;
       }
-      if ((this.cacheEpoch.get(fileId) ?? 0) !== epochAtStart) {
-        await fsp.unlink(tmpPath).catch(() => {});
-        this.logger.warn(`缓存预热期间文件已失效，放弃发布旧内容 ${fileId}`);
-        return;
-      }
-      await fsp.rename(tmpPath, cachePath);
-      this.diskManager.registerCache(fileId, expectedSize);
-      reservation.consume(expectedSize);
-      this.logger.log(`缓存预热完成: ${fileId} (${(stat.size / 1024 / 1024).toFixed(1)}MB)`);
+      await this.sessionCoordinator.withCachePublication(fileId, async () => {
+        if (this.cacheInvalidations.get(fileId) !== invalidationAtStart) return;
+        await fsp.rename(tmpPath, cachePath);
+        published = true;
+        this.diskManager.registerCache(fileId, expectedSize);
+        reservation.consume(expectedSize);
+        this.logger.log(`缓存预热完成: ${fileId} (${(stat.size / 1024 / 1024).toFixed(1)}MB)`);
+      });
     } catch (err) {
-      await fsp.unlink(tmpPath).catch(() => {});
       this.logger.warn(`缓存预热失败 ${fileId}: ${(err as Error).message}`);
     } finally {
+      if (!published) await fsp.unlink(tmpPath).catch(() => {});
+      this.warmupTempPaths.delete(tmpPath);
       reservation.release();
     }
   }
 
   /**
    * 使缓存失效（文件删除/更新时调用）
+   * 回滚覆盖时废弃指定上传版本，并要求正式缓存已删除才返回。
    */
-  async invalidate(fileId: string): Promise<void> {
+  async invalidate(fileId: string, options?: { rolledBackUploadVersion: number }): Promise<void> {
     this.validateFileId(fileId);
-    // 代际递增必须先于失效栅栏：在途预热据此放弃发布旧内容
-    this.cacheEpoch.set(fileId, (this.cacheEpoch.get(fileId) ?? 0) + 1);
+    const rolledBackUploadVersion = options?.rolledBackUploadVersion;
+    const requireCommittedRemoval = rolledBackUploadVersion !== undefined;
+    this.cacheInvalidations.set(fileId, {
+      rolledBackUploadVersion: Math.max(
+        this.cacheInvalidations.get(fileId)?.rolledBackUploadVersion ?? 0,
+        rolledBackUploadVersion ?? 0,
+      ),
+    });
     await this.sessionCoordinator.withFileInvalidation(fileId, async () => {
       const session = this.buildSessions.get(fileId);
       if (session) {
@@ -1296,13 +1305,16 @@ export class FileCacheService implements OnApplicationShutdown {
       const spool = this.spoolSessions.get(fileId);
       if (spool) await this.sessionCoordinator.teardownSpoolSession(spool);
     }, async () => {
+      // 已中止的构建可能仍在等上游返回。恢复后不能再让下载加入此会话。
+      if (requireCommittedRemoval) this.buildSessions.delete(fileId);
       const hasActiveSession = this.buildSessions.has(fileId) || this.spoolSessions.has(fileId);
-      if (!hasActiveSession) {
-        // 失效栅栏阻止新的 build/spool 会话登记，直到固定缓存和所有临时兄弟文件删完。
-        await this.diskManager.unlinkAllCacheFiles(fileId);
+      const skipUnlink = hasActiveSession && !requireCommittedRemoval;
+      if (!skipUnlink) {
+        // 已排空发布锁。回滚时即使中止的会话仍在收尾，也要先删除正式缓存。
+        await this.diskManager.unlinkAllCacheFiles(fileId, { requireCommittedRemoval });
       }
       this.fileAccessMap.delete(fileId);
-      this.logger.debug(`缓存失效: ${fileId}${hasActiveSession ? '（存在活动会话，跳过 unlink）' : ''}`);
+      this.logger.debug(`缓存失效: ${fileId}${skipUnlink ? '（存在活动会话，跳过 unlink）' : ''}`);
     });
   }
 

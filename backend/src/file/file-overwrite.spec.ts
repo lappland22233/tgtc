@@ -1002,7 +1002,7 @@ describe('FileService - 缓存预热不写状态（原 G2-06 条件更新已移�
     }
 
     // 字节侧行为保留：缓存照常写入
-    expect(fileCache.cacheFileFromPath).toHaveBeenCalledWith(targetFileId, multer.path, multer.size);
+    expect(fileCache.cacheFileFromPath).toHaveBeenCalledWith(targetFileId, multer.path, multer.size, 4);
     // 核心回归：预热不得写任何数据库状态——置 ready 唯一入口是 FileUploadProcessor 收尾；
     // 预热抢先置 ready 会让收尾条件更新 0 行命中并跳过来源登记与镜像触发
     expect(fileRepo.update).not.toHaveBeenCalled();
@@ -1031,7 +1031,7 @@ describe('FileService - 缓存预热不写状态（原 G2-06 条件更新已移�
     }
 
     // 预热完成（缓存已写）但状态零写入：不会把后续并发覆盖的 v2 记录误标 ready
-    expect(fileCache.cacheFileFromPath).toHaveBeenCalledWith(targetFileId, multer.path, multer.size);
+    expect(fileCache.cacheFileFromPath).toHaveBeenCalledWith(targetFileId, multer.path, multer.size, result.uploadVersion);
     expect(fileRepo.update).not.toHaveBeenCalled();
     // 无抛错、无意外状态覆盖：记录保持 processing，等待 Worker 收尾统一置位
     expect(result.status).toBe('processing');
