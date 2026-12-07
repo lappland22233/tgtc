@@ -22,6 +22,7 @@ import { TelegramMirrorTriggerService } from './telegram-mirror-trigger.service'
 import { TelegramMirrorBackfillService } from './telegram-mirror-backfill.service';
 import { TelegramMirrorLazyTriggerService } from './telegram-mirror-lazy-trigger.service';
 import { TelegramMirrorProcessor } from './telegram-mirror.processor';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
 
 /** 镜像告警采集间隔（毫秒） */
 const MIRROR_ALERT_INTERVAL_MS = 60_000;
@@ -80,9 +81,12 @@ const MIRROR_ALERT_INTERVAL_MS = 60_000;
 })
 export class TelegramMirrorModule implements OnModuleInit, OnApplicationShutdown {
   private readonly logger = new Logger(TelegramMirrorModule.name);
-  private alertTimer: NodeJS.Timeout | null = null;
+  private stopAlerts: (() => void) | null = null;
 
-  constructor(private readonly alerts: TelegramMirrorAlertService) {}
+  constructor(
+    private readonly alerts: TelegramMirrorAlertService,
+    private readonly periodic: PeriodicTaskRegistry,
+  ) {}
 
   /**
    * 镜像告警定时采集。
@@ -92,13 +96,12 @@ export class TelegramMirrorModule implements OnModuleInit, OnApplicationShutdown
    * 无论镜像开关是否开启都会采集：任务状态是事实，告警需要能反映「关了开关但仍有积压」。
    */
   onModuleInit(): void {
-    this.alertTimer = setInterval(() => void this.alerts.runOnce(), MIRROR_ALERT_INTERVAL_MS);
-    this.alertTimer.unref?.();
+    this.stopAlerts = this.periodic.register('mirror-alerts', MIRROR_ALERT_INTERVAL_MS, () => this.alerts.runOnce());
     this.logger.log(`镜像告警采集已启用：每 ${MIRROR_ALERT_INTERVAL_MS / 1000}s 一次`);
   }
 
   onApplicationShutdown(): void {
-    if (this.alertTimer) clearInterval(this.alertTimer);
-    this.alertTimer = null;
+    this.stopAlerts?.();
+    this.stopAlerts = null;
   }
 }

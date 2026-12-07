@@ -2,8 +2,8 @@
 import { ForbiddenException, HttpException, RequestMethod } from '@nestjs/common';
 import { EventEmitter } from 'events';
 import { Request, Response } from 'express';
-import { FileController, assertSameOriginWrite, PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES } from './file.controller';
-import { PublicMediaAdmissionService } from '../common/services/public-media-admission.service';
+import { FileController, assertSameOriginWrite } from './file.controller';
+import { PublicMediaAdmissionService, PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES } from '../common/services/public-media-admission.service';
 
 /**
  * P1-10 回归：download-link 为写语义端点（permanent 会将私有文件转公开），
@@ -139,9 +139,12 @@ describe('FileController public media size-aware IP concurrency', () => {
   });
 
   it('恰好 20,000,000 bytes 仍受每 IP 4 槽保护，第 5 个请求返回 429', async () => {
+    // per-IP 计数由 admission 实例持有（生产为单例），多个 controller 必须共享同一实例
+    const shared = new PublicMediaAdmissionService();
     const firstFour = Array.from({ length: 4 }, () => buildMediaController(
       PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES,
       sameIp,
+      shared,
     ));
     const firstFourRequests = firstFour.map((context) => context.request('large-id'));
     await Promise.all(firstFour.map(() => flushMediaRequestStart()));
@@ -151,7 +154,7 @@ describe('FileController public media size-aware IP concurrency', () => {
       expect(service.streamResponder.send).toHaveBeenCalledTimes(1);
     }
 
-    const fifth = buildMediaController(PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES, sameIp);
+    const fifth = buildMediaController(PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES, sameIp, shared);
     await fifth.request('large-id');
     expect(fifth.fileService.getPublicMediaMetadata).toHaveBeenCalledWith('large-id');
     expect(fifth.fileService.getPublicMediaStream).not.toHaveBeenCalled();
@@ -166,7 +169,7 @@ describe('FileController public media size-aware IP concurrency', () => {
     await Promise.all(firstFour.map((context) => context.complete()));
     await Promise.all(firstFourRequests);
 
-    const slotWasReleased = buildMediaController(PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES, sameIp);
+    const slotWasReleased = buildMediaController(PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES, sameIp, shared);
     const releasedRequest = slotWasReleased.request('large-id');
     await flushMediaRequestStart();
     expect(slotWasReleased.streamResponder.send).toHaveBeenCalledTimes(1);

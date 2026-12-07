@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
-import { Readable } from 'stream';
-import { FileService } from './file.service';
+import { join } from 'node:path';
+import { PassThrough, Readable } from 'stream';
+import { GDriveCacheMirrorService } from './gdrive-cache-mirror.service';
 
 /**
  * Google 双写状态机的并发与失败语义（codex PR #68 回归）。
@@ -14,9 +15,11 @@ function makeService(options: {
   file?: Record<string, unknown> | null;
   claimAffected?: number;
   claimThrows?: boolean;
-  uploadImpl?: () => Promise<{ backendType: string; accountId: string; objectRef: string; size: number }>;
+  uploadImpl?: (params: { openStream: () => Readable }) => Promise<{
+    backendType: string; accountId: string; objectRef: string; size: number;
+  }>;
 } = {}) {
-  const service = Object.create(FileService.prototype) as FileService;
+  const service = Object.create(GDriveCacheMirrorService.prototype) as GDriveCacheMirrorService;
 
   const file = options.file === null
     ? null
@@ -65,23 +68,24 @@ function makeService(options: {
     size: 2048,
   })));
   const deleteRemoteObject = jest.fn(async () => true);
+  const release = jest.fn();
+  const acquireUpstreamSlot = jest.fn(async () => ({ release }));
+  const openSourceStream = jest.fn(async () => ({ stream: Readable.from([Buffer.from('x')]) }));
 
   Object.assign(service, {
-    logger: new Logger('FileServiceGDriveCacheSpec'),
+    logger: new Logger('GDriveCacheMirrorSpec'),
     fileRepository: repo,
     storageRouter: {
       isGDriveCacheModeEnabled: jest.fn(async () => true),
       upload,
       deleteRemoteObject,
     },
+    downloadResources: { acquireUpstreamSlot },
+    sourceRouter: { openSourceStream },
     gdriveCacheInflight: new Map<string, Promise<void>>(),
     gdriveCacheRepending: new Map<string, { localPath?: string; knownSize?: number }>(),
   });
-  // openPooledMirrorStream 在无 localPath 分支才被调用；桩掉避免真实依赖
-  (service as unknown as { openPooledMirrorStream: unknown }).openPooledMirrorStream =
-    () => Readable.from([Buffer.from('x')]);
-
-  return { service, repo, upload, deleteRemoteObject, execute, setPayloads };
+  return { service, repo, upload, deleteRemoteObject, execute, setPayloads, acquireUpstreamSlot, release, openSourceStream };
 }
 
 describe('mirrorGDriveCache 状态机', () => {
@@ -172,5 +176,82 @@ describe('mirrorGDriveCache 状态机', () => {
     await service.mirrorGDriveCache('file-1', { knownSize: 4096 });
 
     expect(upload).toHaveBeenCalledWith(expect.objectContaining({ knownLength: 4096 }));
+  });
+
+  it.each([
+    ['扫描重试', {}],
+    ['上传临时文件已清理', { localPath: join(__dirname, 'missing-upload.tmp') }],
+  ])('%s：Telegram 回源按真实文件大小申请并释放一次上行租约', async (_label, options) => {
+    const size = 5 * 1024 ** 3;
+    const ctx = makeService({
+      file: { size },
+      uploadImpl: async ({ openStream }) => {
+        for await (const chunk of openStream()) {
+          expect(chunk).toEqual(Buffer.from('x'));
+        }
+        return { backendType: 'gdrive', accountId: 'acc-gd-1', objectRef: 'obj', size };
+      },
+    });
+    ctx.openSourceStream.mockImplementationOnce(async () => {
+      expect(ctx.acquireUpstreamSlot).toHaveBeenCalledTimes(1);
+      expect(ctx.release).not.toHaveBeenCalled();
+      return { stream: Readable.from([Buffer.from('x')]) };
+    });
+
+    await ctx.service.mirrorGDriveCache('file-1', options);
+
+    expect(ctx.acquireUpstreamSlot).toHaveBeenCalledTimes(1);
+    expect(ctx.acquireUpstreamSlot).toHaveBeenCalledWith(expect.objectContaining({ bytes: size }));
+    expect(ctx.openSourceStream).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'file-1' }), size, { noCache: true, upstreamLeaseHeld: true },
+    );
+    expect(ctx.release).toHaveBeenCalledTimes(1);
+    expect(ctx.repo.update).toHaveBeenCalledWith(
+      { id: 'file-1', uploadVersion: 1 }, expect.objectContaining({ gdriveCacheStatus: 'ready' }),
+    );
+  });
+
+  it('Telegram 开流失败仍归还上行租约，镜像进入退避重试', async () => {
+    const ctx = makeService({
+      uploadImpl: async ({ openStream }) => {
+        for await (const _chunk of openStream()) {
+          throw new Error('unexpected source data');
+        }
+        throw new Error('expected source failure');
+      },
+    });
+    ctx.openSourceStream.mockRejectedValueOnce(new Error('source unavailable'));
+
+    await ctx.service.mirrorGDriveCache('file-1');
+
+    expect(ctx.release).toHaveBeenCalledTimes(1);
+    expect(ctx.setPayloads).toContainEqual(expect.objectContaining({
+      gdriveCacheStatus: 'failed',
+      gdriveCacheLastError: 'source unavailable',
+    }));
+  });
+
+  it('取消 Telegram 回源时销毁上游流并归还上行租约', async () => {
+    const controller = new AbortController();
+    const source = new PassThrough();
+    source.write('x');
+    const ctx = makeService({
+      uploadImpl: async ({ openStream }) => {
+        for await (const _chunk of openStream()) {
+          controller.abort();
+        }
+        throw new Error('expected stream cancellation');
+      },
+    });
+    ctx.openSourceStream.mockResolvedValueOnce({ stream: source });
+    let finishRelease!: () => void;
+    const released = new Promise<void>((resolve) => { finishRelease = resolve; });
+    ctx.release.mockImplementation(finishRelease);
+
+    await ctx.service.mirrorGDriveCache('file-1', { signal: controller.signal });
+    await released;
+
+    expect(source.destroyed).toBe(true);
+    expect(ctx.release).toHaveBeenCalledTimes(1);
   });
 });

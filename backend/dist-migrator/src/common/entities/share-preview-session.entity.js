@@ -51,6 +51,10 @@ __decorate([
     __metadata("design:type", Boolean)
 ], SharePreviewSession.prototype, "consumed", void 0);
 __decorate([
+    (0, typeorm_1.Column)({ default: 0 }),
+    __metadata("design:type", Number)
+], SharePreviewSession.prototype, "hitCount", void 0);
+__decorate([
     (0, typeorm_1.CreateDateColumn)(),
     __metadata("design:type", Date)
 ], SharePreviewSession.prototype, "createdAt", void 0);

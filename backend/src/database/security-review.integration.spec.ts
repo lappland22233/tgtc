@@ -46,6 +46,7 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
       ...require('../auth/auth.service'), ...require('../auth/jwt.strategy'),
       ...require('../alert/alert.gateway'), ...require('../folder/folder.service'),
       ...require('../file/file.service'), ...require('../file/file-access-control.service'),
+      ...require('../file/file-recycle.service'), ...require('../file/file-source-router.service'),
       ...require('../common/services/rate-limit.service'), ...require('../common/services/directory-namespace.service'),
     };
     const { createDatabaseOptions } = require('./database.config');
@@ -190,11 +191,15 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     const { accessJwt } = await shares.verifyPassword(token, password, '127.0.0.1');
     expect(jwt.verify(accessJwt).sid).toBe(link.id);
     const rates = db.getRepository(models.RateLimit);
-    expect(await rates.countBy({ key: `share-password:token-lock:${token}` })).toBe(0);
+    // C-01：限流键用 token 的 SHA-256 摘要，明文 token 不得落进 rate_limits 表
+    const tokenKey = require('crypto').createHash('sha256').update(token).digest('hex');
+    expect(await rates.countBy({ key: `share-password:token-lock:${tokenKey}` })).toBe(0);
     await new services.RateLimitService(rates).checkAndIncrement(
-      `share-password:token-lock:${token}`, 'share_password_token_lock', 1, 60000, 60000,
+      `share-password:token-lock:${tokenKey}`, 'share_password_token_lock', 1, 60000, 60000,
     );
     await expect(shares.verifyPassword(token, password, null)).rejects.toThrow();
+    const allKeys = (await rates.find() as Array<{ key: string }>).map((row) => row.key);
+    expect(allKeys.some((key: string) => key.includes(token))).toBe(false);
   });
 
   it('completes quiet alert windows and evaluates a busy window when its aggregate arrives', async () => {
@@ -245,10 +250,13 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     const repo = db.getRepository(models.File);
     await repo.update(file.id, { isDeleted: true, deleteRequestedAt: new Date(Date.now() - 120000),
       deleteScheduledAt: new Date(Date.now() + 3600000), gdriveCacheObjectRef: 'cached' });
-    const files = Object.assign(Object.create(services.FileService.prototype), {
-      fileRepository: repo, namespaceService: new services.DirectoryNamespaceService(db), auditService: audit,
-      fileCacheService: { invalidate: jest.fn() }, deleteLocalThumbnail: jest.fn(),
-      cleanupGDriveCacheObject: jest.fn(), cleanupNonTelegramObject: jest.fn(),
+    const files = Object.assign(Object.create(services.FileRecycleService.prototype), {
+      fileRepository: repo, folderRepository: db.getRepository(models.Folder),
+      namespaceService: new services.DirectoryNamespaceService(db), auditService: audit,
+      fileCacheService: { invalidate: jest.fn() }, thumbnailService: { deleteLocalThumbnail: jest.fn() },
+      objectCleanup: { cleanupGDriveCacheObject: jest.fn(), cleanupNonTelegramObject: jest.fn() },
+      folderService: { sweepDeletedFolders: jest.fn(async () => 0) },
+      logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
     });
     const transaction = repo.manager.transaction.bind(repo.manager);
     // Run the competing request just before the first request can lock the row.
@@ -261,10 +269,10 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     await expect(files[loser](file.id, owner)).rejects.toThrow();
     if (first === 'restore') {
       expect(await repo.findOneBy({ id: file.id })).toMatchObject({ isDeleted: false, gdriveCacheObjectRef: 'cached' });
-      expect(files.cleanupGDriveCacheObject).not.toHaveBeenCalled();
+      expect(files.objectCleanup.cleanupGDriveCacheObject).not.toHaveBeenCalled();
     } else {
       expect(await repo.findOneBy({ id: file.id })).toBeNull();
-      expect(files.cleanupGDriveCacheObject).toHaveBeenCalledWith(expect.objectContaining({ id: file.id, gdriveCacheObjectRef: 'cached' }));
+      expect(files.objectCleanup.cleanupGDriveCacheObject).toHaveBeenCalledWith(expect.objectContaining({ id: file.id, gdriveCacheObjectRef: 'cached' }));
     }
   });
 
@@ -296,16 +304,16 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
   it('concurrent same-session requests consume one slot', async () => {
     const link = await makeLink();
     const results = await Promise.all(Array.from({ length: 8 }, () => sessions.consumePreviewAccess(link, file.id, 'same')));
-    expect(results.filter((r) => r === 'consumed')).toHaveLength(1);
-    expect(results.filter((r) => r === 'idempotent')).toHaveLength(7);
+    expect(results.filter((result) => result.status === 'consumed')).toHaveLength(1);
+    expect(results.filter((result) => result.status === 'idempotent')).toHaveLength(7);
     expect(await count(link)).toBe(1);
   });
 
   it('concurrent visitors cannot overdraw the final slots or retain uncharged sessions', async () => {
     const link = await makeLink(2);
     const results = await Promise.all(Array.from({ length: 6 }, (_, i) => sessions.consumePreviewAccess(link, file.id, `v${i}`)));
-    expect(results.filter((r) => r === 'consumed')).toHaveLength(2);
-    expect(results.filter((r) => r === 'exhausted')).toHaveLength(4);
+    expect(results.filter((result) => result.status === 'consumed')).toHaveLength(2);
+    expect(results.filter((result) => result.status === 'exhausted')).toHaveLength(4);
     expect(await count(link)).toBe(2);
     expect(await db.getRepository(models.SharePreviewSession).countBy({ shareLinkId: link.id })).toBe(2);
   });
@@ -314,9 +322,9 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     const link = await makeLink();
     await sessions.consumePreviewAccess(link, file.id, 'visitor');
     await db.getRepository(models.SharePreviewSession).update({ shareLinkId: link.id }, { expiresAt: new Date(0) });
-    expect(await sessions.consumePreviewAccess(link, file.id, 'visitor')).toBe('exhausted');
+    expect(await sessions.consumePreviewAccess(link, file.id, 'visitor')).toMatchObject({ status: 'exhausted' });
     await db.getRepository(models.ShareLink).update(link.id, { maxAccessCount: -1 });
-    expect(await sessions.consumePreviewAccess(link, file.id, 'visitor')).toBe('consumed');
+    expect(await sessions.consumePreviewAccess(link, file.id, 'visitor')).toMatchObject({ status: 'consumed' });
     expect(await count(link)).toBe(2);
   });
 
@@ -340,6 +348,65 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     await expect(sessions.consumePreviewAccess(link, file.id, 'visitor')).rejects.toThrow('session write failed');
     expect(await count(link)).toBe(0);
     expect(await db.getRepository(models.SharePreviewSession).countBy({ shareLinkId: link.id })).toBe(0);
+  });
+
+  it('B-01 回归：leader 退款不得抹掉幂等 follower 已消费的额度', async () => {
+    const link = await makeLink(1);
+    const first = await sessions.consumePreviewAccess(link, file.id, 'vh');
+    expect(first).toMatchObject({ status: 'consumed' });
+    // follower 命中幂等，并将凭该会话成功取流
+    expect(await sessions.consumePreviewAccess(link, file.id, 'vh')).toMatchObject({ status: 'idempotent' });
+    // leader 取流失败触发退款：hitCount>0 必须放弃退款，否则净计数归零可无限下载
+    expect(await sessions.refundConsumedSession(link.id, file.id, 'vh', first.expiresAt)).toBe(false);
+    expect(await count(link)).toBe(1);
+    expect(await db.getRepository(models.SharePreviewSession).countBy({ shareLinkId: link.id })).toBe(1);
+    expect(await sessions.consumePreviewAccess(link, file.id, 'other')).toMatchObject({ status: 'exhausted' });
+  });
+
+  it('无幂等命中时退款照常生效并作废会话', async () => {
+    const link = await makeLink(1);
+    const first = await sessions.consumePreviewAccess(link, file.id, 'vh');
+    expect(await sessions.refundConsumedSession(link.id, file.id, 'vh', first.expiresAt)).toBe(true);
+    expect(await count(link)).toBe(0);
+    expect(await db.getRepository(models.SharePreviewSession).countBy({ shareLinkId: link.id })).toBe(0);
+    expect(await sessions.consumePreviewAccess(link, file.id, 'vh')).toMatchObject({ status: 'consumed' });
+  });
+
+  it('已过期会话续期后可退还新扣额度，旧窗口保留已用次数', async () => {
+    const link = await makeLink(2);
+    const sessionRepo = db.getRepository(models.SharePreviewSession);
+    const identity = { shareLinkId: link.id, fileId: file.id, visitorHash: 'visitor' };
+    const first = await sessions.consumePreviewAccess(link, file.id, 'visitor');
+    expect(first).toMatchObject({ status: 'consumed' });
+    expect(await sessions.consumePreviewAccess(link, file.id, 'visitor')).toMatchObject({ status: 'idempotent' });
+    expect(await sessionRepo.findOneByOrFail(identity)).toMatchObject({ hitCount: 1 });
+
+    jest.spyOn(Date, 'now').mockReturnValue(first.expiresAt.getTime() + 1);
+    const renewed = await sessions.consumePreviewAccess(link, file.id, 'visitor');
+    expect(renewed).toMatchObject({ status: 'consumed' });
+    expect(await count(link)).toBe(2);
+    expect(await sessions.refundConsumedSession(link.id, file.id, 'visitor', first.expiresAt)).toBe(false);
+    expect(await count(link)).toBe(2);
+    expect(await sessionRepo.findOneByOrFail(identity)).toMatchObject({ expiresAt: renewed.expiresAt, hitCount: 0 });
+
+    expect(await sessions.refundConsumedSession(link.id, file.id, 'visitor', renewed.expiresAt)).toBe(true);
+    expect(await count(link)).toBe(1);
+    expect(await sessionRepo.findOneBy(identity)).toBeNull();
+  });
+
+  it('B-05 回归：会话删除失败时不得退计数（否则留下免费窗口）', async () => {
+    const link = await makeLink(1);
+    const first = await sessions.consumePreviewAccess(link, file.id, 'vh');
+    const repoPrototype = Object.getPrototypeOf(db.getRepository(models.SharePreviewSession));
+    const originalDelete = repoPrototype.delete;
+    jest.spyOn(repoPrototype, 'delete').mockImplementation(function (this: any, ...args: any[]) {
+      if (this.metadata.name === 'SharePreviewSession') throw new Error('session delete failed');
+      return originalDelete.apply(this, args);
+    });
+    await expect(sessions.refundConsumedSession(link.id, file.id, 'vh', first.expiresAt))
+      .rejects.toThrow('session delete failed');
+    expect(await count(link)).toBe(1);
+    expect(await db.getRepository(models.SharePreviewSession).countBy({ shareLinkId: link.id })).toBe(1);
   });
 
   it.each(['register', 'reset_password'])('locked %s verification rejects even a correct code without consuming it', async (type) => {
@@ -421,10 +488,12 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     expect(replicas).toHaveLength(1);
     expect(replicas[0].accountId).toBe('bot-b');
     // 即使副本查询为空，来源 Bot 回退仍不能将 bot-b 的 file_id 交给默认 Bot。
-    const downloader = Object.create(services.FileService.prototype);
+    const downloader = Object.create(services.FileSourceRouterService.prototype);
     const legacy = jest.fn();
     const source = jest.fn(async () => ({ stream: Readable.from('data'), info: {} }));
-    Object.assign(downloader, { accountAwareDownload: { isActive: () => true, openSourceStream: source },
+    Object.assign(downloader, { logger: { warn: jest.fn(), log: jest.fn(), debug: jest.fn() },
+      events: { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue([]) },
+      accountAwareDownload: { isActive: () => true, openSourceStream: source },
       fileCopies: { listReady: async () => [] }, configService: { get: () => 'bot-a:inert-test-value' },
       telegramService: { getRealtimeFileStream: legacy } });
     await downloader.openTelegramSourceStream(copy, 10);
@@ -441,5 +510,110 @@ describe.each(dialects)('security review regressions / %s', (dialect) => {
     const folders = new services.FolderService(db.getTreeRepository(models.Folder), db.getRepository(models.File), audit, namespace);
     await expect(folders.copyFile(owner.id, file.id, {})).rejects.toThrow('源文件已变化');
     expect(await db.getRepository(models.File).countBy({ uploaderId: owner.id })).toBe(1);
+  });
+
+  /**
+   * 阻断项真库回归：token 唯一索引覆盖软删行。转私有软删 legacy 行后，
+   * 任何带约束的访问都必须仍能初始化约束载体，而不是撞唯一键后抛 404。
+   * 用真实 SQLite 唯一索引验证——mock 测不出唯一键冲突。
+   */
+  it('转私有软删 legacy 分享后，带约束访问仍可用且不复活公开入口', async () => {
+    const repo = db.getRepository(models.File);
+    const shareRepo = db.getRepository(models.ShareLink);
+    await repo.update(file.id, { accessType: 'public', maxAccessCount: 3, currentAccessCount: 0 });
+
+    // 首次带约束访问：物化 legacy 分享行（token = 文件 ID）
+    const first = await access.enforceAccessConstraints(await repo.findOneByOrFail({ id: file.id }));
+    expect(first.allowed).toBe(true);
+    const legacy = await shareRepo.findOneByOrFail({ token: file.id });
+    expect(legacy.isDeleted).toBe(false);
+
+    // 转私有：纵深防御软删该 legacy 行，token 仍被唯一索引占用
+    await access.updateAccessType(file.id, 'private', owner);
+    expect((await shareRepo.findOneByOrFail({ token: file.id })).isDeleted).toBe(true);
+
+    // 关键断言：不得抛「文件访问约束初始化失败」，且配额继续生效
+    const afterPrivate = await access.enforceAccessConstraints(await repo.findOneByOrFail({ id: file.id }));
+    expect(afterPrivate.allowed).toBe(true);
+    const stillRevoked = await shareRepo.findOneByOrFail({ token: file.id });
+    expect(stillRevoked.isDeleted).toBe(true);
+    expect(stillRevoked.currentAccessCount).toBe(2);
+
+    // 用尽后仍拒绝
+    await shareRepo.update({ id: legacy.id }, { currentAccessCount: 3 });
+    const exhausted = await access.enforceAccessConstraints(await repo.findOneByOrFail({ id: file.id }));
+    expect(exhausted).toEqual({ allowed: false, reason: '文件访问次数已用尽' });
+  });
+
+  /**
+   * 阻断项真库回归：ensureLegacyPublicShare 与 ensureLegacyShare 是同一个 bug。
+   * 曾设约束的文件转私有（软删 legacy 行）→ 再转回公开 → 旧实现只查 isDeleted=false
+   * → INSERT 撞 token 唯一键 → 回查仍空 → /files/public/:id 返回 404。
+   */
+  it('转私有再转回公开后，公开链路仍能懒命中 legacy 分享（真库唯一索引）', async () => {
+    const repo = db.getRepository(models.File);
+    const shareRepo = db.getRepository(models.ShareLink);
+    await repo.update(file.id, { accessType: 'public', maxAccessCount: 3, currentAccessCount: 0 });
+    await access.enforceAccessConstraints(await repo.findOneByOrFail({ id: file.id }));
+    expect((await shareRepo.findOneByOrFail({ token: file.id })).isDeleted).toBe(false);
+
+    await access.updateAccessType(file.id, 'private', owner);
+    expect((await shareRepo.findOneByOrFail({ token: file.id })).isDeleted).toBe(true);
+
+    // 转回公开：约束权威在 ShareLink，必须两侧一起清（见 makePublicWithClearedConstraints）
+    await repo.update(file.id, { accessType: 'public', password: null, maxAccessCount: -1,
+      currentAccessCount: 0, expiresIn: null, expiresStartAt: null });
+    await shareRepo.update({ token: file.id }, { password: null, maxAccessCount: -1,
+      currentAccessCount: 0, expiresIn: null, expiresStartAt: null });
+
+    const downloader = Object.create(services.FileService.prototype);
+    Object.assign(downloader, { fileRepository: repo, shareLinkRepository: shareRepo });
+    const result = await downloader.ensureLegacyPublicShare(file.id);
+
+    expect(result.shareLink).toBeTruthy();
+    expect(result.shareLink.token).toBe(file.id);
+    // 只有一行，未因唯一键冲突产生重复或抛错
+    expect(await shareRepo.countBy({ token: file.id })).toBe(1);
+  });
+
+  /**
+   * 越权回归（真库）：legacy 行 token 就是文件 ID，分享入口其余校验只看 link。
+   * 私有文件一旦拿到 isDeleted=false 的 legacy 行，任何人零凭据即可下载。
+   */
+  it('私有文件设约束后不得产生可用公开入口（创建分支 + 入口纵深双重拦截）', async () => {
+    const repo = db.getRepository(models.File);
+    const shareRepo = db.getRepository(models.ShareLink);
+    await repo.update(file.id, { accessType: 'private', maxAccessCount: -1, password: null });
+
+    // 私有文件设访问次数 → mirrorConstraints → ensureLegacyShare 创建分支
+    await access.updateAccessCount(file.id, 5, owner);
+    const legacy = await shareRepo.findOneBy({ token: file.id });
+    expect(legacy).toBeTruthy();
+    expect(legacy!.isDeleted).toBe(true);
+    await expect(shares.getSharePublicInfo(file.id)).rejects.toThrow();
+
+    // 纵深：模拟历史脏数据——强行把该行置为可用，入口仍须按 File.accessType 拒绝
+    await shareRepo.update({ id: legacy!.id }, { isDeleted: false, status: 'active' });
+    await expect(shares.getSharePublicInfo(file.id)).rejects.toThrow();
+  });
+
+  it('公开→私有→再公开后，legacy 行被真正恢复，下一跳 /s/<id> 可用', async () => {
+    const repo = db.getRepository(models.File);
+    const shareRepo = db.getRepository(models.ShareLink);
+    await repo.update(file.id, { accessType: 'public', maxAccessCount: 3, currentAccessCount: 0 });
+    await access.enforceAccessConstraints(await repo.findOneByOrFail({ id: file.id }));
+    await access.updateAccessType(file.id, 'private', owner);
+    expect((await shareRepo.findOneByOrFail({ token: file.id })).isDeleted).toBe(true);
+
+    await repo.update(file.id, { accessType: 'public', password: null, maxAccessCount: -1,
+      currentAccessCount: 0, expiresIn: null, expiresStartAt: null });
+    const downloader = Object.create(services.FileService.prototype);
+    Object.assign(downloader, { fileRepository: repo, shareLinkRepository: shareRepo });
+    const { shareLink } = await downloader.ensureLegacyPublicShare(file.id);
+
+    // 关键：不能只查到软删行就返回，否则 302 后的 /s/<id> 必然 404
+    expect(shareLink.isDeleted).toBe(false);
+    expect((await shareRepo.findOneByOrFail({ token: file.id })).isDeleted).toBe(false);
+    await expect(shares.getSharePublicInfo(file.id)).resolves.toBeTruthy();
   });
 });

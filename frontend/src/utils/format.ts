@@ -58,15 +58,6 @@ export function formatRelativeDate(dateStr: string): string {
   return formatDate(dateStr);
 }
 
-/**
- * @deprecated Use FileTypeIcon component or getFileIconType() instead.
- * Kept for backward compatibility — returns empty string so callers
- * that still pass the result to ThumbnailImg's emoji prop won't render emoji.
- */
-export function getFileEmoji(_mimeType?: string): string {
-  return '';
-}
-
 // Re-export for convenience: import { getFileIconType } from '@/utils/format'
 export { getFileIconType } from './file-icon-type';
 
@@ -81,5 +72,18 @@ export function formatDateTime(value: string | null, includeYear = false): strin
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
+  });
+}
+
+/**
+ * 日志时间列（MM-DD HH:mm:ss）。AccessLogs 与 AuditLogs 此前各写一份完全相同的实现，
+ * 且都没有非法日期守卫——后端返回空串或坏时间戳时会直接渲染 "Invalid Date"。
+ */
+export function formatLogTimestamp(dateStr: string): string {
+  const d = new Date(dateStr);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('zh-CN', {
+    month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
   });
 }

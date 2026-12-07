@@ -98,6 +98,14 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
       'SqliteBotInboundQueue1804700000000',
       // Google 双写重试状态机：attempts / lastError / nextRetryAt + 扫描索引
       'SqliteAddGDriveCacheRetryColumns1804800000000',
+      // 单账号每日额度覆盖
+      'SqliteCreateTelegramBotUserQuotas1804900000000',
+      // B-01：分享预览会话幂等命中计数（退款不得抹掉 follower 已消费的额度）
+      'SqliteAddSharePreviewSessionHitCount1805000000000',
+      // B-02：覆盖上传前内容引用快照（失败路径回滚，避免原文件永久失联）
+      'SqliteAddFileOverwriteSnapshot1805100000000',
+      // C-04：magic bytes 探测结果落库，公开直链内联白名单做 MIME 一致性校验
+      'SqliteAddFileDetectedExtension1805200000000',
     ]);
 
     await dataSource.undoLastMigration();
@@ -172,9 +180,11 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
     const { TelegramBotWhitelist } = require('../common/entities/telegram-bot-whitelist.entity') as typeof import('../common/entities/telegram-bot-whitelist.entity');
     const { TelegramBotQuotaService } = require('../telegram-bot/telegram-bot-quota.service') as typeof import('../telegram-bot/telegram-bot-quota.service');
 
+    const { TelegramBotUserQuota } = require('../common/entities/telegram-bot-user-quota.entity') as typeof import('../common/entities/telegram-bot-user-quota.entity');
     const service = new TelegramBotQuotaService(
       dataSource.getRepository(TelegramBotDailyUsage),
       dataSource.getRepository(TelegramBotWhitelist),
+      dataSource.getRepository(TelegramBotUserQuota),
       dataSource,
     );
 
@@ -261,9 +271,10 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
         { get: jest.fn() } as any,
         { log: jest.fn() } as any,
         { tokenPrefixOf: (t: string) => `tgl_${t.slice(0, 8)}` } as any,
-        { listWhitelist: jest.fn(), addToWhitelist: jest.fn(), removeFromWhitelist: jest.fn() } as any,
+        { listWhitelist: jest.fn(), addToWhitelist: jest.fn(), removeFromWhitelist: jest.fn(), listOverrides: jest.fn(async () => []) } as any,
         { resolveSiteOriginAsync: jest.fn() } as any,
         dataSource,
+        { isAvailable: () => true } as any,
       );
       const usage = await adminService.getUsageSummary('24h');
       expect(usage).toMatchObject({ timeRange: '24h', downloads: 1, uniqueUsers: 1, totalBytes: '2048' });
@@ -351,7 +362,6 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
     const { ShareLink, ShareTargetType } = require('../common/entities/share-link.entity') as typeof import('../common/entities/share-link.entity');
     const { Alert, AlertLevel } = require('../common/entities/alert.entity') as typeof import('../common/entities/alert.entity');
     const { BannedIP } = require('../common/entities/banned-ip.entity') as typeof import('../common/entities/banned-ip.entity');
-    const { SystemConfig } = require('../common/entities/system-config.entity') as typeof import('../common/entities/system-config.entity');
     const { FileAccessLog } = require('../common/entities/file-access-log.entity') as typeof import('../common/entities/file-access-log.entity');
     const { AccessLog } = require('../common/entities/access-log.entity') as typeof import('../common/entities/access-log.entity');
     const { AuditLog } = require('../common/entities/audit-log.entity') as typeof import('../common/entities/audit-log.entity');
@@ -361,6 +371,8 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
     const { ShareService } = require('../share/share.service') as typeof import('../share/share.service');
     const { AlertService } = require('../alert/alert.service') as typeof import('../alert/alert.service');
     const { AdminService } = require('../admin/admin.service') as typeof import('../admin/admin.service');
+    const { AdminAnalyticsService } = require('../admin/admin-analytics.service') as typeof import('../admin/admin-analytics.service');
+    const { FileQueryService } = require('../file/file-query.service') as typeof import('../file/file-query.service');
     const { TasksService } = require('../tasks/tasks.service') as typeof import('../tasks/tasks.service');
 
     const userRepo = dataSource.getRepository(User);
@@ -389,9 +401,15 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
     expect((await alertRepo.findOneByOrFail({ id: alert.id })).acknowledgedBy).toBe(owner.id);
 
     const admin = new AdminService(
-      dataSource.getRepository(SystemConfig), dataSource.getRepository(BannedIP), fileRepo, userRepo,
+      dataSource.getRepository(BannedIP), fileRepo, userRepo,
       dataSource.getRepository(FileAccessLog), dataSource.getRepository(AccessLog), dataSource.getRepository(AuditLog),
-      {} as any, {} as any, audit, {} as any, {} as any, {} as any,
+      audit, {} as any,
+      new FileQueryService(fileRepo),
+      {} as never, // recycle（本用例不涉及回收站）
+    );
+    const adminAnalytics = new AdminAnalyticsService(
+      dataSource.getRepository(BannedIP), fileRepo, userRepo,
+      dataSource.getRepository(FileAccessLog), dataSource.getRepository(AccessLog), dataSource.getRepository(AuditLog),
     );
     await admin.banIP(owner, '198.51.100.7', 'QA', true);
     await expect(admin.banIP(owner, '198.51.100.7', 'QA duplicate', true)).rejects.toThrow('该IP已被封禁');
@@ -405,14 +423,14 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
       ip: index % 2 ? '198.51.100.8' : '198.51.100.9', method: 'GET', path: '/qa', statusCode: 200,
       responseSize: 100 + index, duration, userAgent: 'qa', referer: null, userId: owner.id,
     })));
-    const latency = await admin.getLatencyStats({ timeRange: '24h' });
+    const latency = await adminAnalytics.getLatencyStats({ timeRange: '24h' });
     expect(latency).toMatchObject({ avgDuration: 25, p50Duration: 25, totalRequests: 4 });
     expect(latency.p95Duration).toBeCloseTo(38.5);
-    expect(Array.isArray((await admin.getBandwidthAnalysis({ timeRange: '24h' })).trend)).toBe(true);
-    expect((await admin.getFileTypeStats({})).categories).toEqual(expect.arrayContaining([
+    expect(Array.isArray((await adminAnalytics.getBandwidthAnalysis({ timeRange: '24h' })).trend)).toBe(true);
+    expect((await adminAnalytics.getFileTypeStats({})).categories).toEqual(expect.arrayContaining([
       expect.objectContaining({ name: '其他', fileCount: expect.any(Number) }),
     ]));
-    expect((await admin.getUserActivityStats({ timeRange: '24h' })).topActiveUsers[0]).toMatchObject({ userId: owner.id });
+    expect((await adminAnalytics.getUserActivityStats({ timeRange: '24h' })).topActiveUsers[0]).toMatchObject({ userId: owner.id });
     expect((await admin.getComparison('24h')).current.requests).toBeGreaterThanOrEqual(4);
 
     const expired = dataSource.getRepository(RateLimit).create({

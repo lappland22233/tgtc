@@ -12,7 +12,7 @@
 import 'reflect-metadata';
 import { Logger } from '@nestjs/common';
 import { Readable } from 'stream';
-import { FileService } from './file.service';
+import { FileSourceRouterService } from './file-source-router.service';
 import { DownloadResourceException } from './download-resource-coordinator.service';
 
 const DEFAULT_BOT_TOKEN = '123456:TEST-TOKEN';
@@ -68,33 +68,19 @@ function setup(options: {
     get: jest.fn((key: string) => (key === 'TELEGRAM_BOT_TOKEN' ? DEFAULT_BOT_TOKEN : undefined)),
   };
 
-  const service = new FileService(
-    {} as never,                        // 1  fileRepository
-    {} as never,                        // 2  folderRepository
-    {} as never,                        // 3  accessLogRepository
-    {} as never,                        // 4  shareAuditRepository
-    {} as never,                        // 5  shareLinkRepository
-    { getRealtimeFileStream } as never, // 6  telegramService
-    configService as never,             // 7  configService
-    {} as never,                        // 8  jwtService
-    {} as never,                        // 9  configCacheService
-    {} as never,                        // 10 uploadJobService
-    {} as never,                        // 11 auditService
-    {} as never,                        // 12 fileCacheService
-    {} as never,                        // 13 thumbnailService
-    {} as never,                        // 14 namespaceService
-    {} as never,                        // 15 fileUploadQueue
-    {} as never,                        // 16 accessControl
-    {} as never,                        // 17 uploadConfig
-    accountAwareDownload as never,      // 18 accountAwareDownload（可选）
-    null,                               // 19 accountAwareUpload（可选）
-    fileCopies as never,                // 20 fileCopies（可选）
-    null,                               // 21 mirrorTrigger（可选）
+  const service = new FileSourceRouterService(
+    { getRealtimeFileStream } as never,
+    configService as never,
+    { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue([]) } as never,
+    null,                          // storageRouter（本用例只覆盖 Telegram 回源）
+    accountAwareDownload as never,
+    fileCopies as never,
+    null,                          // userPreferredDownload
   );
   return { service, getRealtimeFileStream, openStream, openSourceStream, bumpCounter, fileCopies };
 }
 
-describe('FileService.openTelegramSourceStream（回源归属 fail-closed）', () => {
+describe('FileSourceRouterService.openTelegramSourceStream（回源归属 fail-closed）', () => {
   afterEach(() => {
     jest.restoreAllMocks();
   });

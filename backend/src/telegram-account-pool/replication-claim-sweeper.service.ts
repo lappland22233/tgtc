@@ -1,8 +1,9 @@
-import { Injectable, Logger, OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
 import { ReplicationAttemptService } from './replication-attempt.service';
 import { FileCopyService } from './file-copy.service';
 import { ReplicaTargetResolver } from './replica-target.resolver';
-import { TelegramAccountPoolService } from './telegram-account-pool.service';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
+import { ACCOUNT_POOL_PORT, AccountPoolPort } from './account-pool.port';
 
 /** 清扫周期：认领到达的典型延迟是秒级，30s 足够；过密只会白白查库 */
 const SWEEP_INTERVAL_MS = 30_000;
@@ -29,7 +30,7 @@ const SWEEP_BATCH_LIMIT = 50;
 @Injectable()
 export class ReplicationClaimSweeperService implements OnModuleInit, OnApplicationShutdown {
   private readonly logger = new Logger(ReplicationClaimSweeperService.name);
-  private timer: NodeJS.Timeout | null = null;
+  private stopPeriodic: (() => void) | null = null;
   /** 重入保护：上一轮未跑完时跳过本轮 */
   private running = false;
 
@@ -37,19 +38,18 @@ export class ReplicationClaimSweeperService implements OnModuleInit, OnApplicati
     private readonly attempts: ReplicationAttemptService,
     private readonly copies: FileCopyService,
     private readonly replicaTargets: ReplicaTargetResolver,
-    private readonly pool: TelegramAccountPoolService,
+    @Inject(ACCOUNT_POOL_PORT) private readonly pool: AccountPoolPort,
+    private readonly periodic: PeriodicTaskRegistry,
   ) {}
 
   onModuleInit(): void {
-    if (this.timer) return;
-    this.timer = setInterval(() => { void this.sweepOnce(); }, SWEEP_INTERVAL_MS);
-    // 不因为清扫定时器阻止进程退出
-    this.timer.unref?.();
+    if (this.stopPeriodic) return;
+    this.stopPeriodic = this.periodic.register('replication-claim-sweep', SWEEP_INTERVAL_MS, () => this.sweepOnce());
   }
 
   onApplicationShutdown(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    this.stopPeriodic?.();
+    this.stopPeriodic = null;
   }
 
   /**

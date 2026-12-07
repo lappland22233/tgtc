@@ -139,10 +139,13 @@ function setup(options: { locked?: File; target?: File } = {}) {
     {} as never,               // 15 fileUploadQueue
     {} as never,               // 16 accessControl
     uploadConfig as never,     // 17 uploadConfig
-    null,                      // 18 accountAwareDownload（可选）
-    null,                      // 19 accountAwareUpload（可选）
-    copies as never,           // 20 fileCopies（可选）
-    null,                      // 21 mirrorTrigger（可选）
+    {} as never,               // 18 fileTags（标签域已下沉）
+    {} as never,               // 19 objectCleanup（远端对象回收已下沉）
+    {} as never,               // 20 sourceRouter（回源路由已下沉）
+    { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue([]) } as never, // 21 events
+    null,                      // 21 accountAwareUpload（可选）
+    copies as never,           // 22 fileCopies（可选）
+    null,                      // 23 mirrorTrigger（可选）
   );
   return {
     service,
@@ -230,11 +233,10 @@ describe('FileService 覆盖分支接入旧副本失效（invalidateByOwner）',
         file: Express.Multer.File,
         user: User,
         originalName: string,
-        abortSignal?: AbortSignal,
         folderId?: string | null,
         overwriteFileId?: string,
       ) => Promise<File>;
-    }).uploadToTelegram(makeMulterFile(), makeUser(ownerId), '新文件.pdf', undefined, null, targetFileId);
+    }).uploadToTelegram(makeMulterFile(), makeUser(ownerId), '新文件.pdf', null, targetFileId);
 
     // exceptAccountId 与 registerPrimaryTelegramSource 写副本行的账号口径一致
     // （无 TELEGRAM_BOT_TOKEN 时兜底 'default'），避免误删刚写入的主副本行
@@ -277,5 +279,54 @@ describe('FileService 覆盖分支接入旧副本失效（invalidateByOwner）',
     // 既有 G2-05 语义不受影响：版本照常递增、状态进入 processing
     expect(result.status).toBe('processing');
     expect(result.uploadVersion).toBe(2);
+  });
+});
+
+/**
+ * 高危回归：applyOverwrite 此前漏写 detectedExtension，覆盖后保留旧值。
+ * 后果是 /media/:id 的 MIME/魔数一致性闸门被旁路——
+ * 旧文件是 png、新内容实为 HTML（伪装 image/png）时库里仍记 png → 同源持久型 XSS；
+ * 反向也坏：合法新图覆盖旧恶意文件后仍被永久拒绝内联。
+ */
+describe('applyOverwrite 必须整体改写 detectedExtension', () => {
+  it('新内容探测为 html 时写入 html（不得沿用旧 png）', async () => {
+    const ctx = setup({ locked: makeFile({ detectedExtension: 'png' } as never) });
+    await ctx.service.applyOverwrite(
+      makeFile({ detectedExtension: 'png' } as never),
+      overwriteParams({ mimeType: 'image/png', detectedExtension: 'html' }),
+    );
+    expect(ctx.txUpdate).toHaveBeenCalledWith(targetFileId, expect.objectContaining({
+      mimeType: 'image/png',
+      detectedExtension: 'html',
+    }));
+  });
+
+  it('新内容无可探测扩展名时清空为 null（不得沿用旧值）', async () => {
+    const ctx = setup({ locked: makeFile({ detectedExtension: 'html' } as never) });
+    await ctx.service.applyOverwrite(
+      makeFile({ detectedExtension: 'html' } as never),
+      overwriteParams({ detectedExtension: null }),
+    );
+    expect(ctx.txUpdate).toHaveBeenCalledWith(targetFileId, expect.objectContaining({
+      detectedExtension: null,
+    }));
+  });
+
+  it('调用方未传该字段时也落 null，而不是保留旧值', async () => {
+    const ctx = setup({ locked: makeFile({ detectedExtension: 'png' } as never) });
+    await ctx.service.applyOverwrite(makeFile({ detectedExtension: 'png' } as never), overwriteParams());
+    const payload = (ctx.txUpdate.mock.calls as unknown as Array<[string, Record<string, unknown>]>)[0][1];
+    expect(payload.detectedExtension).toBeNull();
+  });
+
+  it('合法新图覆盖旧恶意文件后写入新探测值（解除永久拒绝内联）', async () => {
+    const ctx = setup({ locked: makeFile({ detectedExtension: 'html' } as never) });
+    await ctx.service.applyOverwrite(
+      makeFile({ detectedExtension: 'html' } as never),
+      overwriteParams({ mimeType: 'image/png', detectedExtension: 'png' }),
+    );
+    expect(ctx.txUpdate).toHaveBeenCalledWith(targetFileId, expect.objectContaining({
+      detectedExtension: 'png',
+    }));
   });
 });

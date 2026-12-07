@@ -26,6 +26,13 @@ import { TransformInterceptor } from '../src/common/interceptors/transform.inter
 import { StreamResponderService } from '../src/common/services/stream-responder.service';
 import { MediaTicketService } from '../src/common/services/media-ticket.service';
 import { PublicMediaAdmissionService } from '../src/common/services/public-media-admission.service';
+import { UploadJobService } from '../src/file/upload-job.service';
+import { UploadConcurrencyService } from '../src/file/upload-concurrency.service';
+import { FileQueryService } from '../src/file/file-query.service';
+import { FileTagService } from '../src/file/file-tag.service';
+import { FileRecycleService } from '../src/file/file-recycle.service';
+import { FileAccessControlService } from '../src/file/file-access-control.service';
+import { FileUploadConfigService } from '../src/file/file-upload-config.service';
 import { ShareController } from '../src/share/share.controller';
 import { ShareService } from '../src/share/share.service';
 import { FileController } from '../src/file/file.controller';
@@ -104,7 +111,7 @@ describe('分享 Cookie 与媒体安全头（C-01/C-02）', () => {
   let app: INestApplication;
   let shareService: Record<string, AnyMock>;
   let fileService: FileService;
-  let fileRepository: { findOne: AnyMock };
+  let fileRepository: { findOne: AnyMock; manager: { getRepository: AnyMock } };
   let getPublicMediaStream: AnyMock;
 
   const svgId = '11111111-1111-4111-8111-111111111111';
@@ -156,10 +163,15 @@ describe('分享 Cookie 与媒体安全头（C-01/C-02）', () => {
       findOne: mockFunction().mockImplementation(
         async (options: { where: { id: string } }) => mediaFiles.get(options.where.id) ?? null,
       ),
+      manager: {
+        getRepository: mockFunction().mockReturnValue({ findOne: mockFunction().mockResolvedValue(null) }),
+      },
     };
+    const accessControl = new FileAccessControlService(fileRepository as never, {} as never, {} as never, {} as never, {} as never);
     getPublicMediaStream = mockFunction();
     fileService = Object.assign(Object.create(FileService.prototype) as FileService, {
       fileRepository,
+      accessControl,
       getPublicMediaStream,
       // 仅验证 HTTP/授权路径，不启动 FileService 的目录扫描和缓存初始化生命周期任务。
       onModuleInit: undefined,
@@ -185,6 +197,13 @@ describe('分享 Cookie 与媒体安全头（C-01/C-02）', () => {
         { provide: DownloadTaskService, useValue: {} },
         { provide: FileCacheService, useValue: {} },
         PublicMediaAdmissionService,
+        { provide: UploadJobService, useValue: { getJob: () => undefined } },
+        UploadConcurrencyService,
+        { provide: FileAccessControlService, useValue: accessControl },
+        { provide: FileUploadConfigService, useValue: { getMaxFileSize: async () => 100 * 1024 * 1024 } },
+        { provide: FileRecycleService, useValue: {} },
+        { provide: FileTagService, useValue: { insertFileTags: async () => undefined } },
+        { provide: FileQueryService, useValue: { findAll: async () => ({ files: [], total: 0 }) } },
       ],
     }).compile();
 

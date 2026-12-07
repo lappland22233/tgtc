@@ -13,6 +13,8 @@ import { FileCopyService } from './file-copy.service';
 import { ReplicaTargetResolver } from './replica-target.resolver';
 import { ConfigCacheService } from '../common/services/config-cache.service';
 import { AuditService } from '../common/services/audit.service';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
+import { PeriodicTaskModule } from '../jobs/periodic-task.module';
 
 /** 构造账号池账号快照条目（只填预算策略关心的字段） */
 function account(id: string, overrides: Record<string, unknown> = {}) {
@@ -106,6 +108,7 @@ function setup(options: {
     replicaTargets as never,
     configCache as never,
     audit as never,
+    new PeriodicTaskRegistry(),
   );
   return { service, pool, countersSnapshot, copies, replicaTargets, configCache, audit };
 }
@@ -125,6 +128,7 @@ describe('DownloadCapacityPolicyService Nest DI token', () => {
       countersSnapshot: () => ({ streamFailures: 0 }),
     };
     const moduleRef = await Test.createTestingModule({
+      imports: [PeriodicTaskModule],
       providers: [
         DownloadCapacityPolicyService,
         { provide: TelegramAccountPoolService, useValue: pool },
@@ -143,14 +147,14 @@ describe('DownloadCapacityPolicyService Nest DI token', () => {
 });
 
 describe('targetUpstreamBudget（容量映射）', () => {
-  it('min(64, max(8, n×16))：1 个 → 16，2 个 → 32，4 个及以上封顶 64', () => {
+  it('min(128, max(8, n×16))：1 个 → 16，2 个 → 32，4 个 → 64，8 个及以上封顶 128', () => {
     expect(targetUpstreamBudget(0)).toBe(8);
     expect(targetUpstreamBudget(1)).toBe(16);
     expect(targetUpstreamBudget(2)).toBe(32);
     expect(targetUpstreamBudget(3)).toBe(48);
     expect(targetUpstreamBudget(4)).toBe(64);
-    expect(targetUpstreamBudget(8)).toBe(64);
-    expect(targetUpstreamBudget(20)).toBe(64);
+    expect(targetUpstreamBudget(8)).toBe(128);
+    expect(targetUpstreamBudget(20)).toBe(128);
   });
 });
 

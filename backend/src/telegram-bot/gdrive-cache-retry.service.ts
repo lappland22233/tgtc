@@ -3,8 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { AlertLevel } from '../common/entities/alert.entity';
 import { AlertEngineService } from '../alert/alert-engine.service';
 import { GDRIVE_CACHE_BACKLOG_THRESHOLD } from '../common/utils/gdrive-cache-backoff';
-import { FileService } from '../file/file.service';
-import { DownloadResourceCoordinatorService } from '../file/download-resource-coordinator.service';
+import { GDriveCacheMirrorService } from '../file/gdrive-cache-mirror.service';
 import { StorageRouterService } from '../storage/storage-router.service';
 import { TelegramBotConfigService } from './telegram-bot-config.service';
 import { TelegramBotDispatchService } from './telegram-bot-dispatch.service';
@@ -33,11 +32,9 @@ export class GDriveCacheRetryService {
   constructor(
     private readonly botConfig: TelegramBotConfigService,
     private readonly dispatch: TelegramBotDispatchService,
-    private readonly fileService: FileService,
+    private readonly gdriveMirror: GDriveCacheMirrorService,
     private readonly grantService: TelegramBotGrantService,
     private readonly storageRouter: StorageRouterService,
-    @Optional() @Inject(DownloadResourceCoordinatorService)
-    private readonly downloadResources: DownloadResourceCoordinatorService | null = null,
     @Optional() @Inject(AlertEngineService)
     private readonly alertEngine: AlertEngineService | null = null,
   ) {}
@@ -64,26 +61,15 @@ export class GDriveCacheRetryService {
   }
 
   private async retryWebFiles(): Promise<void> {
-    const due = await this.fileService.findDueGDriveCacheMirrors(FILES_PER_RUN);
+    const due = await this.gdriveMirror.findDueGDriveCacheMirrors(FILES_PER_RUN);
     for (const { id, size } of due) {
-      let lease: Awaited<ReturnType<DownloadResourceCoordinatorService['acquireUpstreamSlot']>> | null = null;
       try {
-        // 与前台下载共用全局上行预算：按真实体量申请权重（>1GiB 应为 8），
-        // 缺省 bytes 会让大文件按权重 1 计入，绕过预算保护。
-        lease = this.downloadResources
-          ? await this.downloadResources.acquireUpstreamSlot({
-            bytes: Number.isSafeInteger(size) && size > 0 ? size : undefined,
-            waitTimeoutMs: 30_000,
-          })
-          : null;
-        await this.fileService.mirrorGDriveCache(id, { knownSize: size });
+        await this.gdriveMirror.mirrorGDriveCache(id, { knownSize: size });
       } catch (error) {
         // 单个文件失败（上行繁忙/回源失败）不得中断整轮，下轮继续
         this.logger.warn(
           `网页文件 ${id} Google 双写重试失败（下轮继续）：${error instanceof Error ? error.message : String(error)}`,
         );
-      } finally {
-        lease?.release();
       }
     }
   }
@@ -92,7 +78,7 @@ export class GDriveCacheRetryService {
     if (!this.alertEngine) return;
     try {
       const [files, grants] = await Promise.all([
-        this.fileService.countDueGDriveCacheMirrors(),
+        this.gdriveMirror.countDueGDriveCacheMirrors(),
         this.grantService.countDueGDriveCacheMirrors(),
       ]);
       const backlog = files + grants;

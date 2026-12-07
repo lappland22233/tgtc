@@ -62,10 +62,13 @@ function setup(options: { noCacheMode?: boolean; cacheError?: Error } = {}) {
     {} as never,               // 15 fileUploadQueue
     {} as never,               // 16 accessControl
     {} as never,               // 17 uploadConfig
-    null,                      // 18 accountAwareDownload（可选）
-    null,                      // 19 accountAwareUpload（可选）
-    null,                      // 20 fileCopies（可选）
-    null,                      // 21 mirrorTrigger（可选）
+    {} as never,               // 18 fileTags（标签域已下沉）
+    {} as never,               // 19 objectCleanup（远端对象回收已下沉）
+    {} as never,               // 20 sourceRouter（回源路由已下沉）
+    { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue([]) } as never, // 21 events
+    null,                      // 21 accountAwareUpload（可选）
+    null,                      // 22 fileCopies（可选）
+    null,                      // 23 mirrorTrigger（可选）
   );
   return { service, fileRepository, fileCacheService };
 }
@@ -87,8 +90,8 @@ describe('FileService.startCachePrewarm（预热不得写状态）', () => {
 
     await ctx.service.startCachePrewarm({ id: fileId, uploadVersion: 3 }, sourcePath, 128);
 
-    // 字节侧行为不变：仍按 id/路径/大小写入缓存目录
-    expect(ctx.fileCacheService.cacheFileFromPath).toHaveBeenCalledWith(fileId, sourcePath, 128);
+    // 上传版本随源路径传递，缓存服务才能识别回滚后迟到的预热。
+    expect(ctx.fileCacheService.cacheFileFromPath).toHaveBeenCalledWith(fileId, sourcePath, 128, 3);
     // 核心回归：预热成功后不得置 ready / 写任何状态——置 ready 唯一入口是 FileUploadProcessor 收尾
     expect(ctx.fileRepository.update).not.toHaveBeenCalled();
     // 可观测性保留：缓存就绪仍记日志，且只带 id（不再输出无意义的 v<version>）

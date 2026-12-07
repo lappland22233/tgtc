@@ -20,6 +20,13 @@ import { TelegramModule } from '../telegram/telegram.module';
 import { FolderModule } from '../folder/folder.module';
 import { ThumbnailCryptoService } from './thumbnail-crypto.service';
 import { UploadJobService } from './upload-job.service';
+import { FileQueryService } from './file-query.service';
+import { FileTagService } from './file-tag.service';
+import { FileObjectCleanupService } from './file-object-cleanup.service';
+import { FileRecycleService } from './file-recycle.service';
+import { FileSourceRouterService } from './file-source-router.service';
+import { GDriveCacheMirrorService } from './gdrive-cache-mirror.service';
+import { UploadConcurrencyService } from './upload-concurrency.service';
 import { ChunkUploadService } from './chunk-upload.service';
 import { ChunkUploadController } from './chunk-upload.controller';
 import { DownloadTaskController } from './download-task.controller';
@@ -85,6 +92,13 @@ import { StorageModule } from '../storage/storage.module';
     FileUploadConfigService,
     ThumbnailCryptoService,
     UploadJobService,
+    FileQueryService,
+    FileTagService,
+    FileObjectCleanupService,
+    FileRecycleService,
+    FileSourceRouterService,
+    GDriveCacheMirrorService,
+    UploadConcurrencyService,
     UploadDiskBudgetService,
     ChunkUploadService,
     ChunkUploadResourceInterceptor,
@@ -103,6 +117,11 @@ import { StorageModule } from '../storage/storage.module';
   // FileCacheService 供 Bot 直链匿名下载复用（同一实例，保证会话/缓存目录唯一）
   exports: [
     FileService,
+    FileQueryService,
+    FileObjectCleanupService,
+    FileRecycleService,
+    FileSourceRouterService,
+    GDriveCacheMirrorService,
     UploadDiskBudgetService,
     FileCacheService,
     DownloadResourceCoordinatorService,

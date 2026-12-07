@@ -1,4 +1,4 @@
-import { Injectable, Logger, Optional } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, LessThan, Not, Repository } from 'typeorm';
 import { File } from '../common/entities/file.entity';
@@ -7,7 +7,7 @@ import {
   TelegramCopySource,
   TelegramFileCopy,
 } from '../common/entities/telegram-file-copy.entity';
-import { TelegramAccountPoolService } from './telegram-account-pool.service';
+import { ACCOUNT_POOL_PORT, AccountPoolPort } from './account-pool.port';
 
 /** 副本覆盖率审计单次扫描的逻辑文件分组上限（管理端接口不得把全表拉进内存） */
 export const REPLICATION_COVERAGE_MAX_GROUPS = 5000;
@@ -86,7 +86,7 @@ export class FileCopyService {
   constructor(
     @InjectRepository(TelegramFileCopy)
     private readonly repo: Repository<TelegramFileCopy>,
-    private readonly pool: TelegramAccountPoolService,
+    @Inject(ACCOUNT_POOL_PORT) private readonly pool: AccountPoolPort,
     /**
      * 站内逻辑文件仓库（入站副本桥接用）。
      *

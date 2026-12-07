@@ -1,3 +1,4 @@
+import { parseTimeRange } from './time-range';
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, MoreThanOrEqual } from 'typeorm';
@@ -31,7 +32,7 @@ export class ExportService {
   ) {}
 
   async export(options: ExportOptions): Promise<{ data: string; filename: string; contentType: string }> {
-    const since = this.parseTimeRange(options.timeRange);
+    const since = parseTimeRange(options.timeRange, '7d');
     const limit = Math.min(Math.max(options.limit || MAX_EXPORT_LIMIT, 1), MAX_EXPORT_LIMIT);
     const rows = await this.fetchData(options.type, since, limit);
 
@@ -148,9 +149,4 @@ export class ExportService {
     ].join('\n');
   }
 
-  private parseTimeRange(timeRange: string): Date {
-    const hours: Record<string, number> = { '1h': 1, '24h': 24, '7d': 168, '30d': 720 };
-    const h = hours[timeRange] || 168;
-    return new Date(Date.now() - h * 3600 * 1000);
-  }
 }

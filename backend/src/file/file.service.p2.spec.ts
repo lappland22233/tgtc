@@ -12,6 +12,8 @@ jest.mock('fs', () => ({
 const fs = require('fs') as typeof import('fs');
 
 import { FileService } from './file.service';
+import { FileQueryService } from './file-query.service';
+import { FileSourceRouterService } from './file-source-router.service';
 import { FileAccessType } from '../common/entities/file.entity';
 import { UserRole } from '../common/entities/user.entity';
 
@@ -91,9 +93,7 @@ describe('G2-11: findAll limit 钳制', () => {
       call += 1;
       return call === 1 ? qb : countQb;
     });
-    const service = createService({
-      fileRepository: { createQueryBuilder, manager: { query: jest.fn().mockResolvedValue([]) } },
-    });
+    const service = new FileQueryService({ createQueryBuilder } as any);
     return { service, taken };
   }
 
@@ -126,6 +126,10 @@ describe('G2-15: Range 配额扣次 30s 幂等去重', () => {
       andWhere: jest.fn().mockReturnThis(),
       execute: update,
     };
+    // A-01：配额执行走 accessControl（ShareLink 权威），File 侧只递增统计镜像。
+    // 去重必须同时 gate 两者，否则一次播放的多个 Range 会重复扣权威侧配额。
+    const bumpAccessStats = jest.fn().mockResolvedValue(undefined);
+    const enforceAccessConstraints = jest.fn().mockResolvedValue({ allowed: true });
     const service = createService({
       fileRepository: {
         findOne: jest.fn().mockResolvedValue(readyFile),
@@ -137,13 +141,14 @@ describe('G2-15: Range 配额扣次 30s 幂等去重', () => {
         getOrCacheRangeStream: jest.fn().mockResolvedValue(new Readable()),
       },
       accessLogRepository: { save: jest.fn().mockResolvedValue({ id: 'log-1' }) },
+      accessControl: { enforceAccessConstraints, bumpAccessStats },
     });
-    return { service, update };
+    return { service, update: bumpAccessStats, enforceAccessConstraints };
   }
 
   it('同文件同（用户+IP）30s 窗口内多次 Range 只扣一次配额', async () => {
     (fs.createReadStream as unknown as jest.Mock).mockReturnValue(new Readable() as any);
-    const { service, update } = wireRange();
+    const { service, update, enforceAccessConstraints } = wireRange();
     const fixedNow = 1700000000000;
     jest.spyOn(Date, 'now').mockReturnValue(fixedNow);
 
@@ -153,6 +158,7 @@ describe('G2-15: Range 配额扣次 30s 幂等去重', () => {
     await (service as any).getFileContentStreamWithRange('f-1', user, 'bytes=20-29', opts);
 
     expect(update).toHaveBeenCalledTimes(1);
+    expect(enforceAccessConstraints).toHaveBeenCalledTimes(1);
     (Date.now as any).mockRestore();
   });
 
@@ -240,13 +246,17 @@ describe('Web 下载入口：不携带扩散参数，仅受控懒触发建单', 
       copy: null,
       selectionReason: 'weighted',
     }));
-    const lazyMirrorTrigger = { maybeTrigger: jest.fn() };
-    const service = createService({
-      accountAwareDownload: { isActive: () => true, openStream },
-      fileCopies: { listReady: jest.fn(async () => [{ accountId: 'bot-a', telegramFileId: 'x' }]) },
-      lazyMirrorTrigger,
-      ...overrides,
-    });
+    const lazyMirrorTrigger = { emit: jest.fn() };
+    const o = overrides as Record<string, any>;
+    const service = new FileSourceRouterService(
+      (o.telegramService ?? {}) as never,
+      {} as never,
+      ('lazyMirrorTrigger' in o ? o.lazyMirrorTrigger : lazyMirrorTrigger) as never,
+      null,
+      (o.accountAwareDownload ?? { isActive: () => true, openStream }) as never,
+      (o.fileCopies ?? { listReady: jest.fn(async () => [{ accountId: 'bot-a', telegramFileId: 'x' }]) }) as never,
+      null,
+    );
     return { service, openStream, lazyMirrorTrigger };
   }
 
@@ -298,7 +308,7 @@ describe('Web 下载入口：不携带扩散参数，仅受控懒触发建单', 
       1024,
     );
 
-    expect(lazyMirrorTrigger.maybeTrigger).toHaveBeenCalledWith('file', 'f-3');
+    expect(lazyMirrorTrigger.emit).toHaveBeenCalledWith('file.mirror.lazy', { ownerType: 'file', ownerId: 'f-3' });
     // 懒触发不是取流参数：openStream 仍只收到定位与缓存控制
     expect(openStream).toHaveBeenCalledTimes(1);
     expect(result.info.file_id).toBe('pooled-file-id');
@@ -308,7 +318,7 @@ describe('Web 下载入口：不携带扩散参数，仅受控懒触发建单', 
     const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     const { service, openStream } = wire({
       lazyMirrorTrigger: {
-        maybeTrigger: jest.fn(() => {
+        emit: jest.fn(() => {
           throw new Error('lazy trigger exploded');
         }),
       },

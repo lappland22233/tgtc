@@ -4,6 +4,7 @@ import { FileCopyService } from '../telegram-account-pool/file-copy.service';
 import { ReplicaTargetResolver } from '../telegram-account-pool/replica-target.resolver';
 import { TelegramMirrorSourceService } from './telegram-mirror-source.service';
 import { TelegramMirrorTriggerService } from './telegram-mirror-trigger.service';
+import { OnEvent } from '@nestjs/event-emitter';
 
 /**
  * 同一文件的懒触发冷却窗口。
@@ -74,6 +75,11 @@ export class TelegramMirrorLazyTriggerService {
    * @param ownerType 归属类型；当前只支持 `file`（站内文件），其余直接忽略
    * @param ownerId 站内文件 id
    */
+  /** A-06：下载路径的补扩散「问一声」改由事件驱动 */
+  @OnEvent('file.mirror.lazy')
+  onLazyMirrorEvent(payload: { ownerType: 'file'; ownerId: string }): void {
+    this.maybeTrigger(payload.ownerType, payload.ownerId);
+  }
   maybeTrigger(ownerType: 'file', ownerId: string): void {
     if (ownerType !== 'file') return;
     const id = (ownerId ?? '').trim();

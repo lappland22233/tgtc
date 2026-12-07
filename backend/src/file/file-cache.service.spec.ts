@@ -1,8 +1,11 @@
+import { EventEmitter } from 'events';
+import { promises as fsp } from 'fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import * as path from 'path';
 import { PassThrough, Readable } from 'stream';
 import { FileCacheService } from './file-cache.service';
+import type { CacheDiskManager } from './cache-disk-manager';
 
 async function readStream(stream: Readable): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -101,6 +104,128 @@ describe('FileCacheService realtime build session', () => {
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 
+  it('M-01 回归：getCachedPath 必须校验 expectedSize，长度不符即判未命中并清理', async () => {
+    const upstream = new PassThrough();
+    const resultPromise = service.getOrCacheStream(fileId, 6, async () => ({
+      stream: upstream,
+      info: { file_size: 6 },
+    }));
+    upstream.end(Buffer.from('abcdef'));
+    const { stream } = await resultPromise;
+    await readStream(stream);
+
+    const cachePath = path.join(cwd, 'tmp', 'Cache', fileId);
+    const deadline = Date.now() + 2000;
+    for (;;) {
+      try {
+        await readFile(cachePath);
+        break;
+      } catch {
+        if (Date.now() > deadline) throw new Error(`缓存文件未在 2s 内发布: ${cachePath}`);
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    }
+
+    expect(await service.getCachedPath(fileId, 6)).toBe(cachePath);
+    // 覆盖上传竞态 / 外部截断会让缓存长度与文件记录不符；Range 命中后
+    // 会返回短于 Content-Length 的 206 正文（下载/播放损坏）。全量路径一直有该校验。
+    expect(await service.getCachedPath(fileId, 999)).toBeNull();
+  });
+
+  it('C-10：同步变体与异步变体判定一致（大小不符 / TTL 过期 / 未命中）', async () => {
+    const cachePath = path.join(cwd, 'tmp', 'Cache', fileId);
+    await writeFile(cachePath, Buffer.from('abcdef'));
+    expect(service.getCachedPathSync(fileId, 999)).toBeNull();
+    expect(await service.getCachedPath(fileId, 999)).toBeNull();
+
+    // 大小不符会清理缓存，两个变体此后都应判未命中
+    expect(service.getCachedPathSync(fileId, 6)).toBeNull();
+    expect(await service.getCachedPath(fileId, 6)).toBeNull();
+  });
+
+  it('M-01 回归：预热期间发生 invalidate 时不得发布旧内容（覆盖上传 v1 预热 × v2 失效）', async () => {
+    const sourceDir = path.join(cwd, 'src');
+    await mkdir(sourceDir, { recursive: true });
+    const sourcePath = path.join(sourceDir, 'old.bin');
+    await writeFile(sourcePath, Buffer.from('abcdef'));
+    const cachePath = path.join(cwd, 'tmp', 'Cache', fileId);
+
+    // 正向对照：证明本 harness 下预热确实会发布缓存（否则下面的断言是假阳性）
+    await service.cacheFileFromPath(fileId, sourcePath, 6, 1);
+    expect(await service.getCachedPath(fileId, 6)).toBe(cachePath);
+
+    // 拷贝期间触发失效：epoch 递增是 invalidate 的第一步，必然早于预热的 rename
+    const warmup = service.cacheFileFromPath(fileId, sourcePath, 6, 1);
+    await service.invalidate(fileId);
+    await warmup;
+
+    // 旧内容不得落盘成为正式缓存，否则 Range 会命中 v1 字节
+    expect(await service.getCachedPath(fileId, 6)).toBeNull();
+  });
+
+  it('回滚等待已经开始的预热 rename，随后清除正式缓存', async () => {
+    const sourcePath = path.join(cwd, 'replacement.bin');
+    await writeFile(sourcePath, 'new');
+    const diskManager = (service as unknown as { diskManager: CacheDiskManager }).diskManager;
+    const unlinkCache = jest.spyOn(diskManager, 'unlinkAllCacheFiles');
+    const rename = fsp.rename;
+    let markRenameStarted!: () => void;
+    const renameStarted = new Promise<void>(resolve => { markRenameStarted = resolve; });
+    let finishRename!: () => void;
+    const renameAllowed = new Promise<void>(resolve => { finishRename = resolve; });
+    jest.spyOn(fsp, 'rename').mockImplementationOnce(async (source, target) => {
+      markRenameStarted();
+      await renameAllowed;
+      await rename(source, target);
+    });
+
+    const warmup = service.cacheFileFromPath(fileId, sourcePath, 3, 2);
+    await renameStarted;
+    const invalidation = service.invalidate(fileId, { rolledBackUploadVersion: 2 });
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(unlinkCache).not.toHaveBeenCalled();
+    } finally {
+      finishRename();
+      await Promise.all([warmup, invalidation]);
+    }
+
+    expect(await service.getCachedPath(fileId, 3)).toBeNull();
+    await service.cacheFileFromPath(fileId, sourcePath, 3, 2);
+    expect(await service.getCachedPath(fileId, 3)).toBeNull();
+    await service.cacheFileFromPath(fileId, sourcePath, 3, 3);
+    expect(await service.getCachedPath(fileId, 3)).not.toBeNull();
+  });
+
+  it('回滚后不能加入仍在等待上游的已中止构建', async () => {
+    let markAborted!: () => void;
+    const aborted = new Promise<void>(resolve => { markAborted = resolve; });
+    const abort = jest.fn(markAborted);
+    service.buildSessions.set(fileId, {
+      fileId,
+      expectedSize: 3,
+      contentVersion: 2,
+      tmpPath: path.join(cwd, 'tmp', 'Cache', `${fileId}.tmp`),
+      bytesWritten: 0,
+      completed: false,
+      events: new EventEmitter(),
+      abort,
+      completion: new Promise<void>(() => {}),
+    });
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+    try {
+      const invalidation = service.invalidate(fileId, { rolledBackUploadVersion: 2 });
+      await aborted;
+      await jest.advanceTimersByTimeAsync(5000);
+      await invalidation;
+
+      expect(abort).toHaveBeenCalledTimes(1);
+      expect(service.buildSessions.has(fileId)).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('removes a partial cache when the upstream fails', async () => {
     const upstream = new PassThrough();
     const resultPromise = service.getOrCacheStream(fileId, 6, async () => ({
@@ -114,7 +239,7 @@ describe('FileCacheService realtime build session', () => {
 
     await expect(contentPromise).rejects.toThrow('upstream failed');
     await new Promise(resolve => setImmediate(resolve));
-    expect(service.getCachedPath(fileId)).toBeNull();
+    expect(await service.getCachedPath(fileId)).toBeNull();
   });
 
   it('aborts a half-open upstream after the idle deadline', async () => {
@@ -133,7 +258,7 @@ describe('FileCacheService realtime build session', () => {
     await session?.completion.catch(() => {});
     await new Promise(resolve => setImmediate(resolve));
     expect(upstream.destroyed).toBe(true);
-    expect(service.getCachedPath(fileId)).toBeNull();
+    expect(await service.getCachedPath(fileId)).toBeNull();
     expect((service as any).buildSessions.size).toBe(0);
   });
 
@@ -177,7 +302,7 @@ describe('FileCacheService realtime build session', () => {
     // 等待会话收尾（finally 中归还磁盘预约与上游租约）
     await waitSessionsSettled(service);
     await new Promise(resolve => setImmediate(resolve));
-    expect(service.getCachedPath(fileId)).toBeNull();
+    expect(await service.getCachedPath(fileId)).toBeNull();
     // 中止分支必须幂等归零上游租约，否则后续下载会被永久限流
     expect((service as any).activeUpstreams).toBe(0);
   });
@@ -508,7 +633,7 @@ describe('FileCacheService no-cache mode', () => {
     await waitForDir(true);
     expect((service as any).buildSessions.size).toBe(0);
     expect((service as any).spoolSessions.size).toBe(0);
-    expect(service.getCachedPath(fileId)).toBeNull();
+    expect(await service.getCachedPath(fileId)).toBeNull();
     expect(evictSpy).not.toHaveBeenCalled();
     expect(sizeSpy).not.toHaveBeenCalled();
   });
@@ -675,7 +800,7 @@ describe('FileCacheService no-cache mode', () => {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     expect(await listCacheDir()).toEqual([]);
-    expect(service.getCachedPath(fileId)).toBeNull();
+    expect(await service.getCachedPath(fileId)).toBeNull();
   });
 
   it('spool 最后一个消费者断开后 119 秒不清理、120 秒无人时清理', async () => {
@@ -833,10 +958,10 @@ describe('FileCacheService no-cache mode', () => {
     const sourcePath = path.join(cwd, 'source.bin');
     await writeFile(sourcePath, Buffer.from('hello'));
 
-    await service.cacheFileFromPath(fileId, sourcePath, 5);
+    await service.cacheFileFromPath(fileId, sourcePath, 5, 1);
 
     expect(await listCacheDir()).toEqual([]);
-    expect(service.getCachedPath(fileId)).toBeNull();
+    expect(await service.getCachedPath(fileId)).toBeNull();
   });
 });
 
@@ -887,6 +1012,60 @@ describe('FileCacheService 磁盘预约、降级与 pin（下载配额）', () =
     expect(service.resources.cacheReservedTotalBytes).toBe(0);
     expect(service.resources.activeReservationCount).toBe(0);
     expect(service.resources.activeUpstreamCount).toBe(0);
+  });
+
+  it('大量小 chunk 不会逐块唤醒 follower：progress 事件被节流', async () => {
+    // 上游按 16 KiB 吐 80 块。历史实现每块 emit 一次（≈80 次）；
+    // 节流后按 1 MiB 字节阈值合并，应在个位数到十几次量级。
+    const CHUNK = 16 * 1024;
+    const TOTAL_CHUNKS = 80;
+    const upstream = new PassThrough();
+    const sessionPromise = service.getOrCacheStream(fileId, CHUNK * TOTAL_CHUNKS, async () => ({
+      stream: upstream,
+      info: { file_size: CHUNK * TOTAL_CHUNKS },
+    }));
+    // 首字节到达前不会 resolve（完整下载需等首块），先写一块再等
+    upstream.write(Buffer.alloc(CHUNK));
+    const { stream } = await sessionPromise;
+    const session: any = (service as any).buildSessions.get(fileId);
+    let emissions = 0;
+    session.events.on('progress', () => { emissions += 1; });
+
+    const content = readStream(stream);
+    for (let i = 1; i < TOTAL_CHUNKS; i += 1) upstream.write(Buffer.alloc(CHUNK));
+    upstream.end();
+    await expect(content).resolves.toHaveLength(CHUNK * TOTAL_CHUNKS);
+
+    // 必须仍有进度通知（不能把 follower 饿住），但远少于逐块一次
+    expect(emissions).toBeGreaterThan(0);
+    expect(emissions).toBeLessThan(TOTAL_CHUNKS / 2);
+  });
+
+  it('首字节未到达时不占用会话锁：锁在等待期间已释放', async () => {
+    const upstream = new PassThrough();
+    const first = service.getOrCacheStream(fileId, 4, async () => ({
+      stream: upstream,
+      info: { file_size: 4 },
+    }));
+    // 不写入任何字节：first 停在首字节等待上。旧实现此时仍持锁，map 里留着队尾。
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const coordinator: any = (service as any).sessionCoordinator;
+    expect((service as any).buildSessions.get(fileId)).toBeDefined();
+    expect(coordinator.sessionLocks.size).toBe(0);
+
+    const second = service.getOrCacheStream(fileId, 4, async () => ({
+      stream: new PassThrough(),
+      info: { file_size: 4 },
+    }));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(coordinator.sessionLocks.size).toBe(0);
+
+    upstream.end(Buffer.from('data'));
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.fromCache).toBe(false);
+    expect(b.fromCache).toBe(false);
+    await expect(readStream(a.stream)).resolves.toEqual(Buffer.from('data'));
+    await expect(readStream(b.stream)).resolves.toEqual(Buffer.from('data'));
   });
 
   it('上游失败时预约与上游租约同样全额归还', async () => {
@@ -1013,7 +1192,7 @@ describe('FileCacheService 磁盘预约、降级与 pin（下载配额）', () =
     await writeFile(cachePath, Buffer.from('cached'));
     (service as any).diskManager.registerCache(fileId, 6);
 
-    const stream = service.getCachedReadStream(fileId, 6);
+    const stream = await service.getCachedReadStream(fileId, 6);
     expect(stream).not.toBeNull();
 
     // 读者持有期间不淘汰（Windows 下删除打开中的文件会失败）
@@ -1127,7 +1306,7 @@ describe('FileCacheService 下载调度配置规范化', () => {
     expect(cfg.queueCapacity).toBe(128);
   });
 
-  it('越界值在运行时被裁剪：直通窗口上限 4MiB、权重预算上限 64', async () => {
+  it('越界值在运行时被裁剪：直通窗口上限 4MiB、权重预算上限 128', async () => {
     const svc = await buildService({
       FILE_DOWNLOAD_DIRECT_WINDOW_MB: '16',
       FILE_DOWNLOAD_MAX_CONCURRENT_UPSTREAMS: '999',
@@ -1135,7 +1314,7 @@ describe('FileCacheService 下载调度配置规范化', () => {
     });
     const cfg = svc.resources.getConfig();
     expect(cfg.directWindowBytes).toBe(4 * 1024 * 1024);
-    expect(cfg.maxConcurrentUpstreams).toBe(64);
+    expect(cfg.maxConcurrentUpstreams).toBe(128);
     expect(cfg.upstreamQueuePolicy).toBe('bounded_fit');
   });
 

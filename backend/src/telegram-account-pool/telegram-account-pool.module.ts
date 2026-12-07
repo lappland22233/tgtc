@@ -1,26 +1,15 @@
 import { Inject, Logger, Module, OnApplicationShutdown, OnModuleInit, Optional } from '@nestjs/common';
-import { TypeOrmModule } from '@nestjs/typeorm';
 import { AlertModule } from '../alert/alert.module';
-import { File } from '../common/entities/file.entity';
-import { TelegramAccount } from '../common/entities/telegram-account.entity';
-import { TelegramFileCopy } from '../common/entities/telegram-file-copy.entity';
-import { TelegramMirrorRule } from '../common/entities/telegram-mirror-rule.entity';
-import { TelegramReplicationAttempt } from '../common/entities/telegram-replication-attempt.entity';
-import { TelegramAccountCredentialModule } from '../telegram-accounts/telegram-account-credential.module';
-import { TelegramUserModule } from '../telegram-user/telegram-user.module';
+import { TelegramReplicationModule } from './telegram-replication.module';
+import { TelegramAccountClientService } from './telegram-account-client.service';
+import { TelegramAccountPoolService } from './telegram-account-pool.service';
+import { FileCopyService } from './file-copy.service';
+import { ReplicationAttemptService } from './replication-attempt.service';
 import { AccountAwareDownloadService } from './account-aware-download.service';
 import { AccountAwareUploadService } from './account-aware-upload.service';
 import { DownloadCapacityPolicyService } from './download-capacity-policy.service';
-import { FileCopyService } from './file-copy.service';
-import { RelayCapabilityService } from './relay-capability.service';
-import { ReplicationAttemptService } from './replication-attempt.service';
-import { TelegramAccountClientService } from './telegram-account-client.service';
 import { TelegramAccountPoolAlertService } from './telegram-account-pool-alert.service';
-import { TelegramAccountPoolService } from './telegram-account-pool.service';
-import { ReplicaTargetResolver } from './replica-target.resolver';
-import { ReplicationClaimSweeperService } from './replication-claim-sweeper.service';
-import { UserAccountDirectoryService } from './user-account-directory.service';
-import { UserRelayService } from './user-relay.service';
+import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
 
 /** 账号池告警采集间隔（毫秒） */
 const ALERT_INTERVAL_MS = 60_000;
@@ -55,57 +44,27 @@ const TERMINAL_ATTEMPT_TTL_DAYS = 30;
  */
 @Module({
   imports: [
-    TypeOrmModule.forFeature([
-      TelegramFileCopy,
-      TelegramAccount,
-      File,
-      TelegramMirrorRule,
-      TelegramReplicationAttempt,
-    ]),
     AlertModule,
-    TelegramUserModule,
-    TelegramAccountCredentialModule,
+    TelegramReplicationModule,
   ],
   providers: [
-    TelegramAccountPoolService,
-    TelegramAccountClientService,
-    FileCopyService,
-    UserAccountDirectoryService,
-    UserRelayService,
-    // 扩散轮次持久化：策略 B 的状态机、指标与清理的唯一写入方
-    ReplicationAttemptService,
-    // 中继能力快照与预检：后台「现在缺哪一项、怎么处理」的唯一事实来源
-    RelayCapabilityService,
     AccountAwareDownloadService,
     AccountAwareUploadService,
     TelegramAccountPoolAlertService,
-    // 统一的副本目标解析：全部下载入口（Web / Bot 公开下载 / 镜像回源）共用
-    ReplicaTargetResolver,
-    // 全局权重预算按有效 Bot 数自动扩缩容（带闸门与审计）
     DownloadCapacityPolicyService,
-    // 认领窗口清扫：把「中继成功、等待群内 Bot 认领」的轮次结算到终态
-    // （下载路径不再触发扩散，没有清扫会留下永远停放在 waiting_claims 的轮次）
-    ReplicationClaimSweeperService,
   ],
   exports: [
-    TelegramAccountPoolService,
-    TelegramAccountClientService,
-    FileCopyService,
-    UserAccountDirectoryService,
-    UserRelayService,
-    ReplicationAttemptService,
-    RelayCapabilityService,
+    TelegramReplicationModule,
     AccountAwareDownloadService,
     AccountAwareUploadService,
     TelegramAccountPoolAlertService,
-    ReplicaTargetResolver,
     DownloadCapacityPolicyService,
   ],
 })
 export class TelegramAccountPoolModule implements OnModuleInit, OnApplicationShutdown {
   private readonly logger = new Logger(TelegramAccountPoolModule.name);
-  private alertTimer: NodeJS.Timeout | null = null;
-  private cleanupTimer: NodeJS.Timeout | null = null;
+  private stopAlerts: (() => void) | null = null;
+  private stopCleanup: (() => void) | null = null;
   /** 账号就绪检查只做一次（启动或首次热开启，二者取先到者） */
   private accountsVerified = false;
 
@@ -114,6 +73,7 @@ export class TelegramAccountPoolModule implements OnModuleInit, OnApplicationShu
     private readonly client: TelegramAccountClientService,
     private readonly copies: FileCopyService,
     private readonly alerts: TelegramAccountPoolAlertService,
+    private readonly periodic: PeriodicTaskRegistry,
     // 可选（单测直接构造模块时缺省）：全局权重预算自动扩缩容评估。
     // 必须显式 `@Inject(X)`：`X | null` 联合类型发出的是 `Object`，
     // 否则 `@Optional()` 会把解析失败静默降级成 `null`（扩缩容定时器永不装配）。
@@ -165,19 +125,17 @@ export class TelegramAccountPoolModule implements OnModuleInit, OnApplicationShu
     if (!this.pool.isActive()) return;
 
     // 运行态告警：把「账号冷却 / 回退率 / 复制失败 / 回复失败」转为告警事件
-    if (!this.alertTimer) {
-      this.alertTimer = setInterval(() => void this.alerts.runOnce(), ALERT_INTERVAL_MS);
-      this.alertTimer.unref?.();
+    if (!this.stopAlerts) {
+      this.stopAlerts = this.periodic.register('account-pool-alerts', ALERT_INTERVAL_MS, () => this.alerts.runOnce());
     }
 
-    if (!this.cleanupTimer) {
+    if (!this.stopCleanup) {
       // 副本记录生命周期清理（策略见 FileCopyService.purgeStale）
       this.logger.log(
         `副本清理策略已启用：每 ${CLEANUP_INTERVAL_MS / 60_000} 分钟一次；`
         + `保留窗口 failed=${FAILED_RECORD_TTL_HOURS}h pending=${PENDING_RECORD_TTL_HOURS}h stale=${STALE_COPY_TTL_DAYS}d`,
       );
-      this.cleanupTimer = setInterval(() => void this.runCleanup(), CLEANUP_INTERVAL_MS);
-      this.cleanupTimer.unref?.();
+      this.stopCleanup = this.periodic.register('account-pool-copy-cleanup', CLEANUP_INTERVAL_MS, () => this.runCleanup());
     }
 
     // 全局权重预算自动扩缩容：与告警/清理同属「热开启必须补装」的模块级定时器，
@@ -198,10 +156,10 @@ export class TelegramAccountPoolModule implements OnModuleInit, OnApplicationShu
   }
 
   onApplicationShutdown(): void {
-    if (this.alertTimer) clearInterval(this.alertTimer);
-    if (this.cleanupTimer) clearInterval(this.cleanupTimer);
-    this.alertTimer = null;
-    this.cleanupTimer = null;
+    this.stopAlerts?.();
+    this.stopCleanup?.();
+    this.stopAlerts = null;
+    this.stopCleanup = null;
   }
 
   private async verifyAccounts(): Promise<void> {

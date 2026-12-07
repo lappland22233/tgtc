@@ -18,6 +18,7 @@ import {
   BadRequestException,
   HttpException,
   HttpStatus,
+  Logger,
 } from '@nestjs/common';
 import { JwtOrApiKeyAuthGuard } from '../api-key/jwt-or-api-key.guard';
 import { hasAdminPrivileges } from '../common/auth-context';
@@ -29,6 +30,7 @@ import * as fs from 'fs';
 import { pipeline } from 'stream';
 import { promisify } from 'util';
 import { FileService } from './file.service';
+import { DOWNLOAD_ERROR_CODES, DownloadResourceException } from './download-resource-coordinator.service';
 import { ThumbnailCryptoService } from './thumbnail-crypto.service';
 import { StrictUploadModeGuard } from './strict-upload-mode.guard';
 import { UploadDiskBudgetService } from './upload-disk-budget.service';
@@ -51,8 +53,15 @@ import { TagService } from '../tag/tag.service';
 import { MediaTicketService } from '../common/services/media-ticket.service';
 import { DownloadTaskService } from './download-task.service';
 import { FileCacheService } from './file-cache.service';
+import { UploadJobService } from './upload-job.service';
+import { FileQueryService } from './file-query.service';
+import { FileTagService } from './file-tag.service';
+import { FileRecycleService } from './file-recycle.service';
+import { FileAccessControlService } from './file-access-control.service';
+import { FileUploadConfigService } from './file-upload-config.service';
 import { CreateDownloadTaskDto } from './dto/create-download-task.dto';
-import { PublicMediaAdmissionService } from '../common/services/public-media-admission.service';
+import { PublicMediaAdmissionService, PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES } from '../common/services/public-media-admission.service';
+import { UploadConcurrencyService } from './upload-concurrency.service';
 
 // Multer 层硬上限（600MB，仅防止极端 DoS；精确的动态限制由 FileService.upload() 业务层负责）
 const multerFileSize = 600 * 1024 * 1024; // 600MB
@@ -60,17 +69,12 @@ const multerFileSize = 600 * 1024 * 1024; // 600MB
 // G2-16：上传端点合理超时（接收阶段）。大文件上传本身耗时较长，设 30 分钟上限，
 // 避免恶意/异常慢连接长期占用 worker 与连接资源。
 const UPLOAD_REQUEST_TIMEOUT_MS = 30 * 60 * 1000;
-// G2-16：每用户并发上传数上限（内存计数）。防止单用户并发大量上传挤占带宽与磁盘。
-const UPLOAD_USER_CONCURRENCY_LIMIT = 3;
-const activeUploadsByUser = new Map<string, number>();
 
 // G2-17/G5-14：匿名媒体 /files/media/:id 的限流与并发上限。
-// 保守方案：IP 维度限流（复用 RateLimitService）+ 简单并发连接计数，防刷带宽。
+// 保守方案：IP 维度限流（复用 RateLimitService）+ 并发连接计数，防刷带宽。
+// 计数状态由 PublicMediaAdmissionService / UploadConcurrencyService 持有（A-13）。
 const MEDIA_RATE_LIMIT_PER_SEC = 30;              // 同 IP 每秒最多 30 次媒体请求
 const MEDIA_RATE_BAN_MS = 60 * 1000;              // 超限封禁 1 分钟
-export const PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES = 20_000_000; // 严格小于 20MB 的图床资源不占 per-IP 并发槽
-const MEDIA_CONCURRENCY_PER_IP = 4;               // 同 IP 最大并发媒体连接数（20MB 及以上）
-const activeMediaByIp = new Map<string, number>();
 
 // G2-07 修复：Multer 默认 memoryStorage 会把大文件整体驻留内存，多文件并发可 OOM。
 // 改为 diskStorage 落盘到临时目录（与分片上传的 incoming 目录同体系），
@@ -87,6 +91,8 @@ const multerDiskStorage = diskStorage({
 
 @Controller('files')
 export class FileController {
+  private readonly logger = new Logger(FileController.name);
+
   constructor(
     private fileService: FileService,
     private cryptoService: ThumbnailCryptoService,
@@ -100,27 +106,14 @@ export class FileController {
     private downloadTasks: DownloadTaskService,
     private fileCacheService: FileCacheService,
     private readonly publicMediaAdmission: PublicMediaAdmissionService,
+    private readonly uploadJobService: UploadJobService,
+    private readonly uploadConcurrency: UploadConcurrencyService,
+    private readonly fileQuery: FileQueryService,
+    private readonly fileTags: FileTagService,
+    private readonly recycle: FileRecycleService,
+    private readonly accessControl: FileAccessControlService,
+    private readonly uploadConfig: FileUploadConfigService,
   ) {}
-
-  /**
-   * G2-16：每用户并发上传限制。简单内存计数：并发达到上限则返回 429，
-   * 完成后释放槽位。不跨进程/副本共享（保守方案，避免引入分布式状态）。
-   */
-  private acquireUploadSlot(userId: string): () => void {
-    const current = activeUploadsByUser.get(userId) || 0;
-    if (current >= UPLOAD_USER_CONCURRENCY_LIMIT) {
-      throw new HttpException('上传并发过多，请等待现有上传完成', HttpStatus.TOO_MANY_REQUESTS);
-    }
-    activeUploadsByUser.set(userId, current + 1);
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const remaining = (activeUploadsByUser.get(userId) || 1) - 1;
-      if (remaining > 0) activeUploadsByUser.set(userId, remaining);
-      else activeUploadsByUser.delete(userId);
-    };
-  }
 
   @Post('upload')
   @UseGuards(JwtOrApiKeyAuthGuard, StrictUploadModeGuard)
@@ -134,7 +127,7 @@ export class FileController {
   ) {
     // G2-16：大文件接收阶段设置合理超时 + 每用户并发上传数限制
     applyUploadTimeout(req, res);
-    const release = this.acquireUploadSlot(user.id);
+    const release = this.uploadConcurrency.acquire(user.id);
     try {
       if (!file) {
         throw new BadRequestException('请选择要上传的文件');
@@ -159,7 +152,7 @@ export class FileController {
   ) {
     // G2-16：大文件接收阶段设置合理超时 + 每用户并发上传数限制
     applyUploadTimeout(req, res);
-    const release = this.acquireUploadSlot(user.id);
+    const release = this.uploadConcurrency.acquire(user.id);
     try {
       if (!files || files.length === 0) {
         throw new BadRequestException('请选择要上传的文件');
@@ -191,7 +184,7 @@ export class FileController {
   ) {
     // G2-16：接收阶段设置合理超时 + 每用户并发上传数限制
     applyUploadTimeout(req, res);
-    const release = this.acquireUploadSlot(user.id);
+    const release = this.uploadConcurrency.acquire(user.id);
     try {
       if (!file) {
         throw new BadRequestException('请选择要上传的文件');
@@ -221,7 +214,7 @@ export class FileController {
   ) {
     // G2-16：接收阶段设置合理超时 + 每用户并发上传数限制
     applyUploadTimeout(req, res);
-    const release = this.acquireUploadSlot(user.id);
+    const release = this.uploadConcurrency.acquire(user.id);
     try {
       if (!files || files.length === 0) {
         throw new BadRequestException('请选择要上传的文件');
@@ -240,7 +233,7 @@ export class FileController {
   @Get('upload-status/:jobId')
   @UseGuards(JwtOrApiKeyAuthGuard)
   async getUploadStatus(@Param('jobId') jobId: string, @CurrentUser() user: User) {
-    const job = this.fileService.getUploadJob(jobId);
+    const job = this.uploadJobService.getJob(jobId);
     if (!job) {
       throw new BadRequestException('任务不存在或已过期');
     }
@@ -256,7 +249,7 @@ export class FileController {
   @Get('upload-config')
   @UseGuards(JwtOrApiKeyAuthGuard)
   async getUploadConfig() {
-    const maxFileSize = await this.fileService.getMaxFileSize();
+    const maxFileSize = await this.uploadConfig.getMaxFileSize();
     const typeConfig = await this.fileService.getFileTypeConfig();
     return {
       maxFileSize,
@@ -311,11 +304,11 @@ export class FileController {
 
     // Non-admin users（含 API Key 请求）can only see their own files
     if (!hasAdminPrivileges(user)) {
-      return this.fileService.findAll(Number(page), Number(limit), user.id, keyword, shouldIncludeDeleted, sortBy, sortOrder, cursor, tagIds, folderId);
+      return this.fileQuery.findAll(Number(page), Number(limit), user.id, keyword, shouldIncludeDeleted, sortBy, sortOrder, cursor, tagIds, folderId);
     }
     // Admin: only show all files when userId filter is explicitly provided;
     // default to own files for the "我的文件" page
-    return this.fileService.findAll(Number(page), Number(limit), userId || user.id, keyword, shouldIncludeDeleted, sortBy, sortOrder, cursor, tagIds, folderId);
+    return this.fileQuery.findAll(Number(page), Number(limit), userId || user.id, keyword, shouldIncludeDeleted, sortBy, sortOrder, cursor, tagIds, folderId);
   }
 
   /**
@@ -376,26 +369,11 @@ export class FileController {
         releaseGlobalMediaSlot();
         return;
       }
-      const enforceIpConcurrency = mediaMetadata.size >= PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES;
-      const currentConcurrency = activeMediaByIp.get(clientIp) || 0;
-      if (enforceIpConcurrency && currentConcurrency >= MEDIA_CONCURRENCY_PER_IP) {
-        throw new HttpException('媒体并发连接过多，请稍后再试', HttpStatus.TOO_MANY_REQUESTS);
-      }
-      // 小于 20MB 的媒体免 per-IP 连接槽；大文件继续占用同一组幂等槽位。
-      let slotHeld = false;
-      releaseMediaSlot = () => {
-        if (!slotHeld) return;
-        slotHeld = false;
-        const remaining = Math.max(0, (activeMediaByIp.get(clientIp) || 0) - 1);
-        if (remaining > 0) activeMediaByIp.set(clientIp, remaining);
-        else activeMediaByIp.delete(clientIp);
-      };
-      if (enforceIpConcurrency) {
-        activeMediaByIp.set(clientIp, currentConcurrency + 1);
-        slotHeld = true;
-      }
+      // 小于 20MB 的媒体免 per-IP 连接槽；大文件占槽，release 幂等。
+      const ipSlot = this.publicMediaAdmission.acquireIpSlot(clientIp, mediaMetadata.size);
+      releaseMediaSlot = () => ipSlot.release();
       // 流响应结束/客户端断开时释放并发槽位。close 监听同时兜底释放全局 admission。
-      if (slotHeld) res.on('close', releaseMediaSlot);
+      if (mediaMetadata.size >= PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES) res.on('close', releaseMediaSlot);
       const rangeHeader = req.headers.range;
       if (rangeHeader) {
         const rangeResult = await this.fileService.getPublicMediaStreamWithRange(id, rangeHeader, clientIp, typeof req.headers['if-range'] === 'string' ? req.headers['if-range'] : undefined);
@@ -603,7 +581,7 @@ export class FileController {
   async thumbnail(
     @Param('id') id: string,
     @CurrentUser() user: User,
-    @Req() _req: Request,
+    @Req() req: Request,
     @Res() res: Response,
   ) {
     try {
@@ -624,11 +602,9 @@ export class FileController {
       });
       await pipe(result.stream, res);
     } catch (error) {
-      const message = error instanceof Error ? error.message : '预览失败';
-      const status = (error as { status?: number }).status || 500;
-      if (!res.headersSent) {
-        res.status(status).json({ code: status, message, data: null });
-      }
+      // A-13：必须走统一脱敏出口。手写 catch 会把 5xx 的 error.message 直接回显，
+      // 绕过 StreamResponderService 的「5xx 一律用安全通用文案 + requestId」规则。
+      this.streamResponder.handleError(res, error, '预览失败', req);
     }
   }
 
@@ -643,7 +619,7 @@ export class FileController {
   async thumbnailHd(
     @Param('id') id: string,
     @CurrentUser() user: User,
-    @Req() _req: Request,
+    @Req() req: Request,
     @Res() res: Response,
   ) {
     try {
@@ -661,11 +637,9 @@ export class FileController {
       });
       await pipe(result.stream, res);
     } catch (error) {
-      const message = error instanceof Error ? error.message : '预览失败';
-      const status = (error as { status?: number }).status || 500;
-      if (!res.headersSent) {
-        res.status(status).json({ code: status, message, data: null });
-      }
+      // A-13：必须走统一脱敏出口。手写 catch 会把 5xx 的 error.message 直接回显，
+      // 绕过 StreamResponderService 的「5xx 一律用安全通用文案 + requestId」规则。
+      this.streamResponder.handleError(res, error, '预览失败', req);
     }
   }
 
@@ -733,10 +707,21 @@ export class FileController {
       );
 
       if (!rateLimitResult.allowed) {
-        throw new HttpException(
-          `下载过于频繁，请在 ${rateLimitResult.waitMinutes || downloadRateBan} 分钟后重试`,
-          HttpStatus.TOO_MANY_REQUESTS,
+        const waitMinutes = rateLimitResult.waitMinutes || downloadRateBan;
+        // 限流是「客户端可以自己退避解决」的确定性拒绝，与回源拥堵完全不同因。
+        // 补结构化错误码与 Retry-After，否则下载器只会立即重连并持续加深锁定。
+        const retryAfterMs = Math.max(1, waitMinutes) * 60 * 1000;
+        this.logger.warn(
+          `下载入口限流: user=${user.id} ip=${clientIp} file=${id} `
+          + `limit=${downloadRateLimit}/${downloadRateWindow}s wait=${waitMinutes}min`,
         );
+        throw new DownloadResourceException({
+          status: HttpStatus.TOO_MANY_REQUESTS,
+          errorCode: DOWNLOAD_ERROR_CODES.RATE_LIMITED,
+          message: `下载过于频繁，请在 ${waitMinutes} 分钟后重试`,
+          scope: 'system',
+          retryAfterMs,
+        });
       }
 
       // 请求级无缓存：仅管理员可通过 ?nocache=1|true 强制实时回源直通，普通用户/API Key 传参忽略
@@ -815,7 +800,7 @@ export class FileController {
     @Body() data: UpdateAccessTypeDto,
     @CurrentUser() user: User,
   ) {
-    await this.fileService.updateAccessType(id, data.accessType as FileAccessType, user);
+    await this.accessControl.updateAccessType(id, data.accessType as FileAccessType, user);
     return { message: '访问权限已更新' };
   }
 
@@ -837,7 +822,7 @@ export class FileController {
     @Body() data: SetPasswordDto,
     @CurrentUser() user: User,
   ) {
-    await this.fileService.setPassword(id, data.password, user);
+    await this.accessControl.setPassword(id, data.password, user);
     return { message: '密码已设置' };
   }
 
@@ -848,7 +833,7 @@ export class FileController {
     @Body() data: UpdateExpiresDto,
     @CurrentUser() user: User,
   ) {
-    await this.fileService.updateExpires(id, data.expiresIn, user);
+    await this.accessControl.updateExpires(id, data.expiresIn, user);
     return { message: '有效期已更新' };
   }
 
@@ -901,13 +886,13 @@ export class FileController {
   @Delete(':id')
   @UseGuards(JwtOrApiKeyAuthGuard)
   async delete(@Param('id') id: string, @CurrentUser() user: User) {
-    return this.fileService.delete(id, user);
+    return this.recycle.delete(id, user);
   }
 
   @Post(':id/restore')
   @UseGuards(JwtOrApiKeyAuthGuard)
   async restoreDelete(@Param('id') id: string, @CurrentUser() user: User) {
-    await this.fileService.restoreDelete(id, user);
+    await this.recycle.restoreDelete(id, user);
     return { message: '文件已恢复' };
   }
 
@@ -915,7 +900,7 @@ export class FileController {
   @Post(':id/force-delete')
   @UseGuards(JwtOrApiKeyAuthGuard)
   async forceDelete(@Param('id') id: string, @CurrentUser() user: User) {
-    await this.fileService.forceDelete(id, user);
+    await this.recycle.forceDelete(id, user);
     return { message: '文件已永久删除' };
   }
 
@@ -944,7 +929,7 @@ export class FileController {
     if (tagIds.length > 0) {
       await this.tagService.assertOwner(user.id, tagIds);
     }
-    await this.fileService.setFileTags(id, user, tagIds);
+    await this.fileTags.setFileTags(id, user, tagIds);
     return { message: '标签已更新' };
   }
 
@@ -956,7 +941,7 @@ export class FileController {
     @Param('tagId') tagId: string,
     @CurrentUser() user: User,
   ) {
-    await this.fileService.removeFileTag(id, user, tagId);
+    await this.fileTags.removeFileTag(id, user, tagId);
     return { message: '标签已移除' };
   }
 
@@ -1008,11 +993,8 @@ export class FileController {
     try {
       await this.fileService.ensureLegacyPublicShare(id);
     } catch (error) {
-      const status = (error as { status?: number }).status || 500;
-      const message = (error as Error).message || '文件不存在';
-      if (!res.headersSent) {
-        res.status(status).json({ code: status, message, data: null });
-      }
+      // A-13：统一脱敏出口，避免 5xx 回显内部 error.message
+      this.streamResponder.handleError(res, error, '文件不存在', req);
       return;
     }
 

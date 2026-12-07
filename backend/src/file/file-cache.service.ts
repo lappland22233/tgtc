@@ -1,26 +1,17 @@
 import { HttpStatus, Injectable, Logger, OnApplicationShutdown, ServiceUnavailableException } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { OnEvent } from '@nestjs/event-emitter';
+import { randomUUID } from 'crypto';
 import { Readable } from 'stream';
-import { createReadStream, constants as fsConstants } from 'fs';
+import { createReadStream, createWriteStream, statSync, constants as fsConstants } from 'fs';
 import { promises as fsp } from 'fs';
+import { pipeline } from 'stream/promises';
 import * as path from 'path';
 import { ConfigCacheService } from '../common/services/config-cache.service';
 import { CacheDiskManager } from './cache-disk-manager';
 import { CacheSessionCoordinator, type CacheBuildSession, type SessionResourceLease, type SpoolSession } from './cache-session-coordinator';
-import {
-  DOWNLOAD_CONFIG_DEFAULTS,
-  DOWNLOAD_CONFIG_KEYS,
-  DOWNLOAD_ERROR_CODES,
-  DOWNLOAD_RESOURCE_DEFAULTS,
-  DownloadResourceCoordinatorService,
-  DownloadResourceException,
-  normalizeDownloadConfigNumber,
-  normalizeUpstreamQueuePolicy,
-  type DownloadReservation,
-  type DownloadResourceSnapshot,
-  type UpstreamQueuePolicy,
-} from './download-resource-coordinator.service';
+import { DOWNLOAD_ERROR_CODES, DOWNLOAD_RESOURCE_DEFAULTS, DownloadResourceCoordinatorService, DownloadResourceException, type DownloadReservation, type DownloadResourceSnapshot } from './download-resource-coordinator.service';
+import { DOWNLOAD_CONFIG_DEFAULTS, DOWNLOAD_CONFIG_KEYS, normalizeDownloadConfigNumber, normalizeUpstreamQueuePolicy, type UpstreamQueuePolicy } from '../common/constants/download-config';
 
 export const CACHE_CONFIG_KEYS = {
   MAX_SIZE_GB: 'FILE_CACHE_MAX_SIZE_GB',
@@ -118,6 +109,10 @@ export class FileCacheService implements OnApplicationShutdown {
   /** 文件最近访问时间追踪 (fileId → lastAccessTimestamp)，用于 LRU 淘汰 */
   private readonly fileAccessMap = new Map<string, number>();
 
+  /** 失效时替换记录。预热发布前复核记录身份，回滚版本的迟到预热也要跳过。 */
+  private readonly cacheInvalidations = new Map<string, { rolledBackUploadVersion: number }>();
+  private readonly warmupTempPaths = new Set<string>();
+
   /** 最近一次缓存目录占用扫描结果（启动、定时清理与手动查询时刷新） */
   private cacheUsage: CacheUsageSnapshot = {
     committedBytes: 0,
@@ -160,6 +155,7 @@ export class FileCacheService implements OnApplicationShutdown {
 
   /** 活动临时文件使用带随机 session id 的绝对路径，必须精确匹配而不能从文件名猜测 fileId。 */
   private isActiveTemporaryCacheFile(fullPath: string): boolean {
+    if (this.warmupTempPaths.has(fullPath)) return true;
     for (const session of this.buildSessions.values()) {
       if (session.tmpPath === fullPath) return true;
     }
@@ -222,7 +218,7 @@ export class FileCacheService implements OnApplicationShutdown {
     private readonly configCache: ConfigCacheService,
     resources?: DownloadResourceCoordinatorService,
   ) {
-    this.cacheDir = (require('path') as typeof import('path')).resolve(process.cwd(), 'tmp', 'Cache');
+    this.cacheDir = path.resolve(process.cwd(), 'tmp', 'Cache');
     // G4-04 增强：启动异步探测缓存目录可写性。mkdir 失败或目录不可写时给出明确告警
     // （运行时 prepareCacheCapacity 遇磁盘满会自动走 spool/直通降级，但启动期应尽早暴露问题）。
     fsp.mkdir(this.cacheDir, { recursive: true })
@@ -374,6 +370,7 @@ export class FileCacheService implements OnApplicationShutdown {
         maxReservedStr, upstreamsStr, queueCapacityStr, queueTimeoutStr,
         spoolGraceStr, directWindowStr, directWaitStr, taskRetentionStr,
         upstreamQueuePolicyStr, volumePeerReserveStr, preferUserAccountStr,
+        userStreamMaxConcurrencyStr, userFailureCooldownStr,
       ] = await Promise.all([
         this.configCache.get(CACHE_CONFIG_KEYS.MAX_SIZE_GB, CACHE_CONFIG_DEFAULTS[CACHE_CONFIG_KEYS.MAX_SIZE_GB]),
         this.configCache.get(CACHE_CONFIG_KEYS.MIN_FREE_DISK_GB, CACHE_CONFIG_DEFAULTS[CACHE_CONFIG_KEYS.MIN_FREE_DISK_GB]),
@@ -390,6 +387,8 @@ export class FileCacheService implements OnApplicationShutdown {
         this.configCache.get(d.UPSTREAM_QUEUE_POLICY, dd[d.UPSTREAM_QUEUE_POLICY]),
         this.configCache.get(d.VOLUME_PEER_RESERVE_GB, dd[d.VOLUME_PEER_RESERVE_GB]),
         this.configCache.get(d.PREFER_USER_ACCOUNT, dd[d.PREFER_USER_ACCOUNT]),
+        this.configCache.get(d.USER_STREAM_MAX_CONCURRENCY, dd[d.USER_STREAM_MAX_CONCURRENCY]),
+        this.configCache.get(d.USER_FAILURE_COOLDOWN_SECONDS, dd[d.USER_FAILURE_COOLDOWN_SECONDS]),
       ]);
       this.maxCacheSizeBytes = Math.max(1, parseInt(maxSizeStr) || 10) * 1024 * 1024 * 1024;
       this.minFreeDiskBytes = Math.max(0.5, parseFloat(minFreeStr) || 1) * 1024 * 1024 * 1024;
@@ -411,6 +410,15 @@ export class FileCacheService implements OnApplicationShutdown {
       // 同卷邻近目录预留：Cache 与 TDLib workdir 同卷时，从缓存侧可用空间扣除该量，
       // 使两侧峰值占用之和受一个总水位约束（默认 0 = 不扣除，需显式配置）
       const volumePeerReserveGb = normalizeDownloadConfigNumber(d.VOLUME_PEER_RESERVE_GB, volumePeerReserveStr);
+      // user 账号回源（临时能力）：并发上限与瞬时失败冷却走同一套规范化，
+      // 缺省/非法值回退默认值，越界裁剪，保证管理端展示与运行时生效值一致。
+      const userStreamMaxConcurrency = Math.floor(
+        normalizeDownloadConfigNumber(d.USER_STREAM_MAX_CONCURRENCY, userStreamMaxConcurrencyStr),
+      );
+      const userFailureCooldownMs = normalizeDownloadConfigNumber(
+        d.USER_FAILURE_COOLDOWN_SECONDS,
+        userFailureCooldownStr,
+      ) * 1000;
       this.resources.configure({
         minFreeBytes: this.minFreeDiskBytes,
         maxReservedBytes: maxReservedGb > 0 ? maxReservedGb * 1024 * 1024 * 1024 : 0,
@@ -423,6 +431,8 @@ export class FileCacheService implements OnApplicationShutdown {
         directWaitMs: this.directWaitMs,
         taskRetentionMs: this.taskRetentionMs,
         upstreamQueuePolicy,
+        userStreamMaxConcurrency,
+        userFailureCooldownMs,
       });
 
       // 无缓存模式翻转：false → true 时中止所有进行中的缓存构建
@@ -450,6 +460,7 @@ export class FileCacheService implements OnApplicationShutdown {
         // 同卷部署时该值决定「缓存侧给 workdir 留多少余量」，是磁盘叠加风险的唯一闸门，
         // 必须出现在启动日志里（默认为 0 时明确标注，避免被当成已配置）
         `, 同卷邻近目录预留 ${volumePeerReserveGb > 0 ? `${volumePeerReserveGb}GB` : '未配置(0)'}`,
+        `, user 账号并发上限 ${userStreamMaxConcurrency}, 瞬时失败冷却 ${userFailureCooldownMs / 1000}s`,
       );
       if (!prevNoCacheMode && this.noCacheMode) {
         this.logger.warn('无缓存模式已启用：中止所有进行中的缓存构建，后续下载实时回源直通');
@@ -490,14 +501,14 @@ export class FileCacheService implements OnApplicationShutdown {
    * 获取缓存的读取流。命中返回 Readable，未命中返回 null。
    * 检查文件大小一致性和 TTL 过期。
    */
-  getCachedReadStream(fileId: string, expectedSize: number): Readable | null {
+  async getCachedReadStream(fileId: string, expectedSize: number): Promise<Readable | null> {
     this.validateFileId(fileId);
     this.sessionCoordinator.assertFileNotInvalidating(fileId);
     if (this.noCacheMode) return null;
     const cachePath = this.getCachePath(fileId);
 
     try {
-      const stat = require('fs').statSync(cachePath);
+      const stat = await fsp.stat(cachePath);
       if (stat.size !== expectedSize || stat.size <= 0) {
         this.logger.debug(`缓存大小不匹配: ${fileId} (期望 ${expectedSize}, 实际 ${stat.size})`);
         // 删除的同时扣减内存计数，避免缓存总量漂移（plan 3.9）
@@ -565,13 +576,26 @@ export class FileCacheService implements OnApplicationShutdown {
       );
     }
 
-    const cached = this.getCachedReadStream(fileId, expectedSize);
+    const cached = await this.getCachedReadStream(fileId, expectedSize);
     if (cached) return { stream: cached, fromCache: true };
 
     return this.sessionCoordinator.withSessionLock(
       this.sessionCoordinator.sessionKeyFor(fileId, contentVersion),
-      () => this.startOrJoinBuildSession(fileId, expectedSize, fetchFn, contentVersion, options?.waitTimeoutMs),
-    );
+      async () => {
+        const joined = await this.startOrJoinBuildSession(
+          fileId, expectedSize, fetchFn, contentVersion, options?.waitTimeoutMs,
+        );
+        return joined;
+      },
+    ).then(async joined => {
+      // 首字节等待必须在会话锁之外：否则一个冷文件请求会持锁到首字节到达
+      // （首字节超时默认 210s），同 fileId 的其它请求全部堵在选举队列上。
+      // 早期返回的缓存/降级流没有待等待的构建会话，直接放行。
+      if (joined.pendingSession) {
+        await this.sessionCoordinator.waitForSessionReadable(joined.pendingSession);
+      }
+      return { stream: joined.stream, fromCache: joined.fromCache };
+    });
   }
 
   /**
@@ -583,50 +607,47 @@ export class FileCacheService implements OnApplicationShutdown {
     return explicit ?? this.directWaitMs;
   }
 
-  /** 锁内执行：复查会话/缓存 → 容量准备 → 申请资源 → 创建或合流会话 */
-  private async startOrJoinBuildSession(
+  /**
+   * A-15：冷 Range 与全量下载共用的领导者选举核心。
+   *
+   * 此前两条路径各写一遍「锁内复查缓存/会话 → prepareCacheCapacity →
+   * noCacheMode 复查 → acquireSessionResources → INSUFFICIENT_STORAGE 降级」，
+   * 降级策略改动极易只改一侧。
+   *
+   * 差异通过 view 回调保留，**不强行统一**：
+   * - 缓存命中探针与 Range 区间开流方式不同；
+   * - 全量路径合流前会 waitForSessionReadable，Range 路径不等（首块即可 seek）；
+   * - 降级时全量走 0..size-1，Range 走 start..end 以保持 206 语义。
+   */
+  private async leadOrJoin(
     fileId: string,
     expectedSize: number,
     fetchFn: () => Promise<{ stream: Readable; info: { file_size: number } }>,
-    contentVersion?: string | number,
-    waitTimeoutMs?: number,
-  ): Promise<{ stream: Readable; fromCache: boolean }> {
+    contentVersion: string | number | undefined,
+    waitTimeoutMs: number,
+    view: {
+      probeCache: () => Promise<Readable | null> | Readable | null;
+      joinExisting: (session: CacheBuildSession) => Promise<Readable> | Readable;
+      degrade: (reason: 'capacity' | 'oversize') => Promise<Readable>;
+      noCache: () => Promise<Readable>;
+      joinNew: (session: CacheBuildSession) => Promise<Readable> | Readable;
+    },
+  ): Promise<{ stream: Readable; session?: CacheBuildSession }> {
     // 锁内复查：等待期间可能已有 leader 建好会话，或缓存已被其他请求发布
-    const cachedInLock = this.getCachedReadStream(fileId, expectedSize);
-    if (cachedInLock) return { stream: cachedInLock, fromCache: true };
+    const cached = await view.probeCache();
+    if (cached) return { stream: cached };
 
     const existing = this.buildSessions.get(fileId);
     if (existing && sameContentVersion(existing.contentVersion, contentVersion)) {
-      await this.sessionCoordinator.waitForSessionReadable(existing);
-      return { stream: this.sessionCoordinator.createFollowerStream(existing), fromCache: false };
+      return { stream: await view.joinExisting(existing), session: existing };
     }
 
     if (!(await this.prepareCacheCapacity(expectedSize))) {
-      // 容量/磁盘不足：改用可重放 spool（C-04 修复），迟到消费者从 offset 0 完整重放
-      this.logger.warn(`缓存容量或磁盘余量不足，文件 ${fileId} 走可重放 spool`);
-      return this.getDegradableSpooledStream(
-        fileId,
-        expectedSize,
-        fetchFn,
-        0,
-        expectedSize - 1,
-        contentVersion,
-        this.resolveWaitTimeout(waitTimeoutMs),
-      );
+      return { stream: await view.degrade('capacity') };
     }
 
     // 容量准备期间模式可能已翻转，复查避免在无缓存模式下新建构建会话
-    if (this.noCacheMode) {
-      // 与入口同一口径：模式翻转后同样要保留「结构性不足 → 受限直通」的降级能力，
-      // 否则翻转瞬间的请求会绕过降级直接失败（与入口行为不一致、难以复现）
-      return this.getDegradableNoCacheStream(
-        fileId,
-        expectedSize,
-        fetchFn,
-        contentVersion,
-        this.resolveWaitTimeout(waitTimeoutMs),
-      );
-    }
+    if (this.noCacheMode) return { stream: await view.noCache() };
 
     let lease: SessionResourceLease;
     try {
@@ -634,21 +655,12 @@ export class FileCacheService implements OnApplicationShutdown {
       lease = await this.sessionCoordinator.acquireSessionResources(fileId, expectedSize, {
         countsTowardCache: true,
         contentVersion,
-        waitTimeoutMs: this.resolveWaitTimeout(waitTimeoutMs),
+        waitTimeoutMs,
       });
     } catch (error) {
       if (isInsufficientStorage(error)) {
-        // 单文件超过缓存容量上限：降级 spool/直通，绝不因此拒绝下载（网盘文件必须可下载）
-        this.logger.warn(`文件 ${fileId} 超过缓存容量上限，降级为 spool/直通`);
-        return this.getDegradableSpooledStream(
-          fileId,
-          expectedSize,
-          fetchFn,
-          0,
-          expectedSize - 1,
-          contentVersion,
-          this.resolveWaitTimeout(waitTimeoutMs),
-        );
+        // 单文件超过缓存容量上限：降级 spool/直通，绝不因此拒绝下载
+        return { stream: await view.degrade('oversize') };
       }
       throw error;
     }
@@ -660,8 +672,56 @@ export class FileCacheService implements OnApplicationShutdown {
       lease,
       contentVersion,
     );
-    await this.sessionCoordinator.waitForSessionReadable(session);
-    return { stream: this.sessionCoordinator.createFollowerStream(session), fromCache: false };
+    return { stream: await view.joinNew(session), session };
+  }
+
+  /**
+   * 锁内执行：复查会话/缓存 → 容量准备 → 申请资源 → 创建或合流会话。
+   *
+   * 返回的 `pendingSession` 由调用方在**会话锁外**等待就绪：完整下载需要等到
+   * 首字节落盘，而这段等待可能长达首字节超时（默认 210s）；放在锁内会让同
+   * fileId 的其它请求全部堵在选举队列上。
+   */
+  private async startOrJoinBuildSession(
+    fileId: string,
+    expectedSize: number,
+    fetchFn: () => Promise<{ stream: Readable; info: { file_size: number } }>,
+    contentVersion?: string | number,
+    waitTimeoutMs?: number,
+  ): Promise<{ stream: Readable; fromCache: boolean; pendingSession?: CacheBuildSession }> {
+    const resolvedWait = this.resolveWaitTimeout(waitTimeoutMs);
+    let fromCache = false;
+    const joined = await this.leadOrJoin(fileId, expectedSize, fetchFn, contentVersion, resolvedWait, {
+      probeCache: async () => {
+        const cached = await this.getCachedReadStream(fileId, expectedSize);
+        if (cached) fromCache = true;
+        return cached;
+      },
+      joinExisting: (session) => this.sessionCoordinator.createFollowerStream(session),
+      degrade: async (reason) => {
+        this.logger.warn(
+          reason === 'capacity'
+            ? `缓存容量或磁盘余量不足，文件 ${fileId} 走可重放 spool`
+            : `文件 ${fileId} 超过缓存容量上限，降级为 spool/直通`,
+        );
+        const result = await this.getDegradableSpooledStream(
+          fileId, expectedSize, fetchFn, 0, expectedSize - 1, contentVersion, resolvedWait,
+        );
+        return result.stream;
+      },
+      noCache: async () => {
+        const result = await this.getDegradableNoCacheStream(
+          fileId, expectedSize, fetchFn, contentVersion, resolvedWait,
+        );
+        return result.stream;
+      },
+      joinNew: (session) => this.sessionCoordinator.createFollowerStream(session),
+    });
+    return {
+      stream: joined.stream,
+      fromCache,
+      pendingSession: joined.session,
+    };
   }
 
   /**
@@ -780,7 +840,7 @@ export class FileCacheService implements OnApplicationShutdown {
       return result.stream;
     }
 
-    const cachedPath = this.getCachedPath(fileId);
+    const cachedPath = await this.getCachedPath(fileId, expectedSize);
     if (cachedPath) {
       this.fileAccessMap.set(fileId, Date.now());
       return this.withCachePin(fileId, createReadStream(cachedPath, { start, end }));
@@ -795,60 +855,36 @@ export class FileCacheService implements OnApplicationShutdown {
     // 避免两个冷请求各自申请完整磁盘预约（Range 冷回源仍需完整回源与完整写盘）
     return this.sessionCoordinator.withSessionLock(
       this.sessionCoordinator.sessionKeyFor(fileId, contentVersion),
-      async (): Promise<Readable | null> => {
-        const cachedInLock = this.getCachedPath(fileId);
-        if (cachedInLock) {
-          this.fileAccessMap.set(fileId, Date.now());
-          return this.withCachePin(fileId, createReadStream(cachedInLock, { start, end }));
-        }
-        const existingInLock = this.buildSessions.get(fileId);
-        if (existingInLock && sameContentVersion(existingInLock.contentVersion, contentVersion)) {
-          return this.sessionCoordinator.createFollowerStream(existingInLock, start, end);
-        }
-        if (!(await this.prepareCacheCapacity(expectedSize))) {
-          // 无法建立正式缓存时仍保持 Range 语义：使用可重放 spool / 有界直通，而不是回退 200。
-          const result = await this.getDegradableSpooledStream(fileId, expectedSize, fetchFn, start, end, contentVersion);
-          return result.stream;
-        }
-        // 容量准备期间模式可能翻转；无缓存模式由协调器提供 spool/直通 Range。
-        if (this.noCacheMode) {
-          const result = await this.sessionCoordinator.getNoCacheStream(
-            fileId,
-            expectedSize,
-            fetchFn,
-            start,
-            end,
-            contentVersion,
-            { waitTimeoutMs },
-          );
-          return result.stream;
-        }
-
-        let lease: SessionResourceLease;
-        try {
-          lease = await this.sessionCoordinator.acquireSessionResources(fileId, expectedSize, {
-            countsTowardCache: true,
-            contentVersion,
-            waitTimeoutMs,
-          });
-        } catch (error) {
-          if (isInsufficientStorage(error)) {
-            this.logger.warn(`文件 ${fileId}（Range）超过缓存容量上限，降级为 spool/直通`);
-            const result = await this.getDegradableSpooledStream(fileId, expectedSize, fetchFn, start, end, contentVersion);
+      async (): Promise<Readable | null> => (await this.leadOrJoin(
+        fileId, expectedSize, fetchFn, contentVersion, waitTimeoutMs,
+        {
+          probeCache: async () => {
+            const cachedPath = await this.getCachedPath(fileId, expectedSize);
+            if (!cachedPath) return null;
+            this.fileAccessMap.set(fileId, Date.now());
+            return this.withCachePin(fileId, createReadStream(cachedPath, { start, end }));
+          },
+          // Range 不等 waitForSessionReadable：已写入区间即可 seek
+          joinExisting: (session) => this.sessionCoordinator.createFollowerStream(session, start, end),
+          degrade: async (reason) => {
+            if (reason === 'oversize') {
+              this.logger.warn(`文件 ${fileId}（Range）超过缓存容量上限，降级为 spool/直通`);
+            }
+            // 无法建立正式缓存时仍保持 Range 语义：可重放 spool / 有界直通，而不是回退 200
+            const result = await this.getDegradableSpooledStream(
+              fileId, expectedSize, fetchFn, start, end, contentVersion, waitTimeoutMs,
+            );
             return result.stream;
-          }
-          throw error;
-        }
-
-        const session = this.sessionCoordinator.getOrCreateBuildSession(
-          fileId,
-          expectedSize,
-          fetchFn,
-          lease,
-          contentVersion,
-        );
-        return this.sessionCoordinator.createFollowerStream(session, start, end);
-      },
+          },
+          noCache: async () => {
+            const result = await this.sessionCoordinator.getNoCacheStream(
+              fileId, expectedSize, fetchFn, start, end, contentVersion, { waitTimeoutMs },
+            );
+            return result.stream;
+          },
+          joinNew: (session) => this.sessionCoordinator.createFollowerStream(session, start, end),
+        },
+      )).stream,
     );
   }
 
@@ -1146,92 +1182,6 @@ export class FileCacheService implements OnApplicationShutdown {
   }
 
   /**
-   * 异步获取缓存流（Promise 版本）
-   * @deprecated Use getCachedReadStream for sync access
-   */
-  async getCachedStream(
-    fileId: string,
-    expectedSize: number,
-    fetchFn: () => Promise<{ stream: Readable; info: { file_id: string; file_path: string; file_size: number } }>,
-  ): Promise<{ stream: Readable; fromCache: boolean }> {
-    this.validateFileId(fileId);
-    const cachePath = this.getCachePath(fileId);
-
-    // 缓存命中校验
-    try {
-      const stat = await fsp.stat(cachePath);
-      if (stat.size === expectedSize && stat.size > 0) {
-        this.logger.debug(`缓存命中: ${fileId} (${stat.size} bytes)`);
-        return { stream: createReadStream(cachePath), fromCache: true };
-      }
-      // 大小不一致 = 缓存失效
-      this.logger.debug(`缓存失效: ${fileId} (期望 ${expectedSize}, 实际 ${stat.size})`);
-    } catch {
-      // 缓存不存在，正常回源
-    }
-
-    // 回源获取
-    const { stream, info } = await fetchFn();
-    this.logger.debug(`缓存回源: ${fileId} (${info.file_size} bytes)`);
-
-    return { stream, fromCache: false };
-  }
-
-  /**
-   * 缓存文件到本地
-   * @param fileId 文件 UUID
-   * @param buffer 文件内容
-   */
-  async cacheFile(fileId: string, buffer: Buffer): Promise<void> {
-    this.validateFileId(fileId);
-    if (this.noCacheMode) return;
-
-    // 缓存总大小检查：超限时尝试 LRU 淘汰
-    const totalSize = await this.getTotalCacheSize();
-    if (totalSize + buffer.length > this.maxCacheSizeBytes) {
-      const needFree = totalSize + buffer.length - this.maxCacheSizeBytes;
-      this.logger.warn(`缓存总量超限，尝试 LRU 淘汰 (需释放 ${(needFree / 1024 / 1024).toFixed(0)}MB)`);
-      await this.evictLRU(needFree);
-      // 淘汰后再次检查
-      const newTotal = await this.getTotalCacheSize();
-      if (newTotal + buffer.length > this.maxCacheSizeBytes) {
-        this.logger.warn(`LRU 淘汰后仍超限，跳过缓存 ${fileId}`);
-        return;
-      }
-    }
-
-    // 磁盘空间检查：不足时尝试 LRU 淘汰
-    if (!this.diskManager.hasEnoughDiskSpace(this.minFreeDiskBytes)) {
-      this.logger.warn(`磁盘空间不足，尝试 LRU 淘汰`);
-      await this.evictLRU(this.minFreeDiskBytes);
-      if (!this.diskManager.hasEnoughDiskSpace(this.minFreeDiskBytes)) {
-        this.logger.warn(`磁盘剩余空间仍不足，跳过缓存 ${fileId}`);
-        return;
-      }
-    }
-
-    const reservation = await this.tryReserveForWarmup(fileId, buffer.length);
-    if (!reservation) return;
-
-    const cachePath = this.getCachePath(fileId);
-
-    // 原子写入：临时文件 + rename
-    const tmpPath = cachePath + '.tmp';
-    try {
-      await fsp.writeFile(tmpPath, buffer);
-      await fsp.rename(tmpPath, cachePath);
-      this.diskManager.registerCache(fileId, buffer.length);
-      reservation.consume(buffer.length);
-    } catch (err) {
-      // 清理临时文件
-      await fsp.unlink(tmpPath).catch(() => {});
-      throw err;
-    } finally {
-      reservation.release();
-    }
-  }
-
-  /**
    * 预热/非关键路径的预约尝试：取不到预约（空间不足/队列满/服务关闭）直接跳过缓存写入，
    * 绝不与正在进行的下载任务争抢磁盘预算。
    */
@@ -1258,10 +1208,13 @@ export class FileCacheService implements OnApplicationShutdown {
    * @param fileId 文件 UUID
    * @param sourcePath 源文件路径
    * @param expectedSize 期望的文件大小，用于拷贝后验证
+   * @param uploadVersion 上传源的版本
    */
-  async cacheFileFromPath(fileId: string, sourcePath: string, expectedSize: number): Promise<void> {
+  async cacheFileFromPath(fileId: string, sourcePath: string, expectedSize: number, uploadVersion: number): Promise<void> {
     this.validateFileId(fileId);
     if (this.noCacheMode) return;
+    const invalidationAtStart = this.cacheInvalidations.get(fileId);
+    if (invalidationAtStart && uploadVersion <= invalidationAtStart.rolledBackUploadVersion) return;
 
     // 缓存总大小检查：超限时尝试 LRU 淘汰
     const totalSize = await this.getTotalCacheSize();
@@ -1290,38 +1243,52 @@ export class FileCacheService implements OnApplicationShutdown {
     if (!reservation) return;
 
     const cachePath = this.getCachePath(fileId);
-    const tmpPath = cachePath + '.tmp';
-    const { createReadStream, createWriteStream } = require('fs');
-    const { pipeline } = require('stream/promises');
+    const tmpPath = `${cachePath}.${randomUUID()}.tmp`;
+    this.warmupTempPaths.add(tmpPath);
+    let published = false;
 
     try {
+      if (this.cacheInvalidations.get(fileId) !== invalidationAtStart) return;
       await pipeline(
         createReadStream(sourcePath),
         createWriteStream(tmpPath),
       );
       const stat = await fsp.stat(tmpPath);
       if (stat.size !== expectedSize) {
-        await fsp.unlink(tmpPath).catch(() => {});
         this.logger.warn(`缓存文件大小不一致 ${fileId}: 期望 ${expectedSize}, 实际 ${stat.size}`);
         return;
       }
-      await fsp.rename(tmpPath, cachePath);
-      this.diskManager.registerCache(fileId, expectedSize);
-      reservation.consume(expectedSize);
-      this.logger.log(`缓存预热完成: ${fileId} (${(stat.size / 1024 / 1024).toFixed(1)}MB)`);
+      await this.sessionCoordinator.withCachePublication(fileId, async () => {
+        if (this.cacheInvalidations.get(fileId) !== invalidationAtStart) return;
+        await fsp.rename(tmpPath, cachePath);
+        published = true;
+        this.diskManager.registerCache(fileId, expectedSize);
+        reservation.consume(expectedSize);
+        this.logger.log(`缓存预热完成: ${fileId} (${(stat.size / 1024 / 1024).toFixed(1)}MB)`);
+      });
     } catch (err) {
-      await fsp.unlink(tmpPath).catch(() => {});
       this.logger.warn(`缓存预热失败 ${fileId}: ${(err as Error).message}`);
     } finally {
+      if (!published) await fsp.unlink(tmpPath).catch(() => {});
+      this.warmupTempPaths.delete(tmpPath);
       reservation.release();
     }
   }
 
   /**
    * 使缓存失效（文件删除/更新时调用）
+   * 回滚覆盖时废弃指定上传版本，并要求正式缓存已删除才返回。
    */
-  async invalidate(fileId: string): Promise<void> {
+  async invalidate(fileId: string, options?: { rolledBackUploadVersion: number }): Promise<void> {
     this.validateFileId(fileId);
+    const rolledBackUploadVersion = options?.rolledBackUploadVersion;
+    const requireCommittedRemoval = rolledBackUploadVersion !== undefined;
+    this.cacheInvalidations.set(fileId, {
+      rolledBackUploadVersion: Math.max(
+        this.cacheInvalidations.get(fileId)?.rolledBackUploadVersion ?? 0,
+        rolledBackUploadVersion ?? 0,
+      ),
+    });
     await this.sessionCoordinator.withFileInvalidation(fileId, async () => {
       const session = this.buildSessions.get(fileId);
       if (session) {
@@ -1338,36 +1305,17 @@ export class FileCacheService implements OnApplicationShutdown {
       const spool = this.spoolSessions.get(fileId);
       if (spool) await this.sessionCoordinator.teardownSpoolSession(spool);
     }, async () => {
+      // 已中止的构建可能仍在等上游返回。恢复后不能再让下载加入此会话。
+      if (requireCommittedRemoval) this.buildSessions.delete(fileId);
       const hasActiveSession = this.buildSessions.has(fileId) || this.spoolSessions.has(fileId);
-      if (!hasActiveSession) {
-        // 失效栅栏阻止新的 build/spool 会话登记，直到固定缓存和所有临时兄弟文件删完。
-        await this.diskManager.unlinkAllCacheFiles(fileId);
+      const skipUnlink = hasActiveSession && !requireCommittedRemoval;
+      if (!skipUnlink) {
+        // 已排空发布锁。回滚时即使中止的会话仍在收尾，也要先删除正式缓存。
+        await this.diskManager.unlinkAllCacheFiles(fileId, { requireCommittedRemoval });
       }
       this.fileAccessMap.delete(fileId);
-      this.logger.debug(`缓存失效: ${fileId}${hasActiveSession ? '（存在活动会话，跳过 unlink）' : ''}`);
+      this.logger.debug(`缓存失效: ${fileId}${skipUnlink ? '（存在活动会话，跳过 unlink）' : ''}`);
     });
-  }
-
-  /**
-   * 批量使缓存失效
-   */
-  async invalidateMany(fileIds: string[]): Promise<void> {
-    for (const id of fileIds) {
-      await this.invalidate(id);
-    }
-  }
-
-  /**
-   * 获取缓存文件大小（用于统计），不存在返回 0
-   */
-  async getCacheSize(fileId: string): Promise<number> {
-    this.validateFileId(fileId);
-    try {
-      const stat = await fsp.stat(this.getCachePath(fileId));
-      return stat.size;
-    } catch {
-      return 0;
-    }
   }
 
   /** UUID 格式 + 路径穿越双重校验（委托磁盘管理器） */
@@ -1378,25 +1326,59 @@ export class FileCacheService implements OnApplicationShutdown {
   /**
    * 获取已缓存文件的磁盘路径
    * 文件存在且未过期时返回路径，否则返回 null。
+   *
+   * 传入 expectedSize 时额外校验长度一致：覆盖上传竞态或外部截断会让缓存长度与
+   * 文件记录不符，Range 命中后会返回短于 Content-Length 的 206 正文（表现为下载/播放损坏）。
+   * 全量读取路径 getCachedReadStream 一直有该校验，Range 路径此前缺失（历史 M-01）。
    */
-  getCachedPath(fileId: string): string | null {
+  async getCachedPath(fileId: string, expectedSize?: number): Promise<string | null> {
     this.validateFileId(fileId);
     if (this.noCacheMode) return null;
     const cachePath = this.getCachePath(fileId);
     try {
-      const stat = require('fs').statSync(cachePath);
-      if (stat.size <= 0) return null;
-      // 检查 TTL 是否过期（过期即删除并扣减计数，避免总量漂移）
-      if (Date.now() - stat.mtimeMs > this.cacheTtlMs) {
-        this.diskManager.unregisterCache(fileId, stat.size);
-        void fsp.unlink(cachePath).catch(() => {});
-        return null;
-      }
-      this.fileAccessMap.set(fileId, Date.now());
-      return cachePath;
+      return this.resolveCachedPath(fileId, cachePath, await fsp.stat(cachePath), expectedSize);
     } catch {
       return null;
     }
+  }
+
+  /**
+   * 同步变体，仅供本身是同步契约的调用方（下载任务 evaluate 的状态机推进）。
+   * 请求热路径一律用异步 getCachedPath，避免 statSync 阻塞事件循环（C-10）。
+   */
+  getCachedPathSync(fileId: string, expectedSize?: number): string | null {
+    this.validateFileId(fileId);
+    if (this.noCacheMode) return null;
+    const cachePath = this.getCachePath(fileId);
+    try {
+      return this.resolveCachedPath(fileId, cachePath, statSync(cachePath), expectedSize);
+    } catch {
+      return null;
+    }
+  }
+
+  private resolveCachedPath(
+    fileId: string,
+    cachePath: string,
+    stat: { size: number; mtimeMs: number },
+    expectedSize?: number,
+  ): string | null {
+    if (stat.size <= 0) return null;
+    if (expectedSize !== undefined && stat.size !== expectedSize) {
+      this.logger.debug(`缓存大小不匹配: ${fileId} (期望 ${expectedSize}, 实际 ${stat.size})`);
+      // 删除的同时扣减内存计数，避免缓存总量漂移
+      this.diskManager.unregisterCache(fileId, stat.size);
+      void fsp.unlink(cachePath).catch(() => {});
+      return null;
+    }
+    // 检查 TTL 是否过期（过期即删除并扣减计数，避免总量漂移）
+    if (Date.now() - stat.mtimeMs > this.cacheTtlMs) {
+      this.diskManager.unregisterCache(fileId, stat.size);
+      void fsp.unlink(cachePath).catch(() => {});
+      return null;
+    }
+    this.fileAccessMap.set(fileId, Date.now());
+    return cachePath;
   }
 
   private getCachePath(fileId: string): string {

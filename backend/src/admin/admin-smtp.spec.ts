@@ -11,9 +11,11 @@ import { validate } from 'class-validator';
 jest.mock('../file/file.service', () => ({ FileService: class FileService {} }));
 
 import { AdminService } from './admin.service';
+import { AdminConfigService } from './admin-config.service';
+import { AdminAnalyticsService } from './admin-analytics.service';
 import { SmtpTestDto, SmtpConfigDto } from './admin.dto';
 
-/** AdminService 依赖较多，此处仅关心 SMTP 相关逻辑，其余依赖用空 mock 占位 */
+/** 配置域已拆出 AdminConfigService；此处只构造它，依赖用空 mock 占位 */
 function buildAdminService() {
   const repoMock = () => ({}) as any;
   const configCacheService = {
@@ -23,8 +25,13 @@ function buildAdminService() {
   };
   const auditService = { log: jest.fn() };
   const mailerService = { sendTestEmail: jest.fn(async () => undefined) };
-  const service = new AdminService(
+  const config = new AdminConfigService(
     repoMock(), // systemConfigRepository
+    configCacheService as any,
+    auditService as any,
+    mailerService as any,
+  );
+  const service = new AdminService(
     repoMock(), // bannedIPRepository
     repoMock(), // fileRepository
     repoMock(), // userRepository
@@ -32,12 +39,11 @@ function buildAdminService() {
     repoMock(), // accessLogRepo
     repoMock(), // auditLogRepo
     {} as any, // fileService
-    configCacheService as any,
     auditService as any,
     {} as any, // exportService
-    mailerService as any,
+    {} as any, // fileQuery
   );
-  return { service, configCacheService, auditService, mailerService };
+  return { service, config, configCacheService, auditService, mailerService };
 }
 
 const mockUser = { id: 'user-1', email: 'admin@example.com' } as any;
@@ -62,12 +68,16 @@ describe('AdminService query condition branches', () => {
     return q;
   };
   const build = (raw: any[] = []) => {
-    const { service } = buildAdminService();
+    const { service, config } = buildAdminService();
     const access = (service as any).accessLogRepo;
     access.createQueryBuilder = jest.fn(() => chain(raw));
     (service as any).accessLogRepository.createQueryBuilder = jest.fn(() => chain(raw));
     (service as any).auditLogRepo.createQueryBuilder = jest.fn(() => chain(raw));
-    return { service, access };
+    const analytics = new AdminAnalyticsService(
+      (service as any).bannedIPRepository, (service as any).fileRepository, (service as any).userRepository,
+      (service as any).accessLogRepository, access, (service as any).auditLogRepo,
+    );
+    return { service, config, access, analytics };
   };
 
   it('covers access log optional filters and pagination clamps', async () => {
@@ -84,18 +94,18 @@ describe('AdminService query condition branches', () => {
 
   it('covers top file whitelist, filters and both sorting modes', async () => {
     let built = build([{fileId:'f',fileName:'n',mimeType:'x',fileSize:'2',accessCount:'3',totalBandwidth:'4'}]);
-    await expect(built.service.getTopFiles({sortBy:'invalid'} as any)).rejects.toThrow();
-    await built.service.getTopFiles({sortBy:'bandwidth',startDate:'2026-01-01',endDate:'2026-02-01',action:'download',limit:1} as any);
-    built = build([]); await built.service.getTopFiles({} as any);
+    await expect(built.analytics.getTopFiles({sortBy:'invalid'} as any)).rejects.toThrow();
+    await built.analytics.getTopFiles({sortBy:'bandwidth',startDate:'2026-01-01',endDate:'2026-02-01',action:'download',limit:1} as any);
+    built = build([]); await built.analytics.getTopFiles({} as any);
   });
 
   it('covers excluded paths, status filters and zero/error rates', async () => {
     let built = build([{path:'/x',requestCount:'2',totalBandwidth:'3',avgDuration:'4'}]);
-    await built.service.getTopPaths({excludePaths:'admin, %_'} as any);
+    await built.analytics.getTopPaths({excludePaths:'admin, %_'} as any);
     built = build([{path:'/x',count2xx:'1',count3xx:'0',count4xx:'1',count5xx:'1',totalCount:'2'}]);
-    const rows = await built.service.getStatusByPath({statusCode:0,minCount:0,limit:0} as any); expect(rows[0].errorRate).toBe(100);
+    const rows = await built.analytics.getStatusByPath({statusCode:0,minCount:0,limit:0} as any); expect(rows[0].errorRate).toBe(100);
     built = build([{path:'/x',count2xx:'0',count3xx:'0',count4xx:null,count5xx:null,totalCount:'0'}]);
-    expect((await built.service.getStatusByPath({} as any))[0].errorRate).toBe(0);
+    expect((await built.analytics.getStatusByPath({} as any))[0].errorRate).toBe(0);
   });
 
   it('covers latency sampled and unsampled query branches', async () => {
@@ -103,8 +113,8 @@ describe('AdminService query condition branches', () => {
     const access=(built.service as any).accessLogRepo; access.createQueryBuilder = jest.fn()
       .mockReturnValueOnce(Object.assign(chain(),{getCount:jest.fn().mockResolvedValue(1000001)}))
       .mockReturnValueOnce(Object.assign(chain(),{getRawOne:jest.fn().mockResolvedValue({avgDuration:'1'})}));
-    await expect(built.service.getLatencyStats({startDate:'2026-01-01',endDate:'2026-02-01'} as any)).resolves.toMatchObject({sampled:true,totalRequests:1000001});
-    built=build([]); await expect(built.service.getLatencyStats({} as any)).resolves.toMatchObject({avgDuration:0,totalRequests:0});
+    await expect(built.analytics.getLatencyStats({startDate:'2026-01-01',endDate:'2026-02-01'} as any)).resolves.toMatchObject({sampled:true,totalRequests:1000001});
+    built=build([]); await expect(built.analytics.getLatencyStats({} as any)).resolves.toMatchObject({avgDuration:0,totalRequests:0});
   });
 
   it('covers audit optional filters and username fallback', async () => {
@@ -127,25 +137,25 @@ describe('AdminService query condition branches', () => {
   });
 
   it('validates security config constraints atomically and saves valid entries', async () => {
-    const {service,configCacheService,auditService}=buildAdminService();
+    const {config,configCacheService,auditService}=buildAdminService();
     const meta=require('./security-config.defaults').SEC_CONFIG_META;
-    await expect(service.updateSecurityConfig(mockUser,[{key:'invalid',value:'1'}])).rejects.toThrow('无效');
+    await expect(config.updateSecurityConfig(mockUser,[{key:'invalid',value:'1'}])).rejects.toThrow('无效');
     const bounded=meta.find((m:any)=>m.min!==undefined&&m.max!==undefined);
-    await expect(service.updateSecurityConfig(mockUser,[{key:bounded.key,value:'NaN'}])).rejects.toThrow('有效数值');
-    await expect(service.updateSecurityConfig(mockUser,[{key:bounded.key,value:String(bounded.min-1)}])).rejects.toThrow('不能小于');
-    await expect(service.updateSecurityConfig(mockUser,[{key:bounded.key,value:String(bounded.max+1)}])).rejects.toThrow('不能大于');
-    await service.updateSecurityConfig(mockUser,[{key:bounded.key,value:String(bounded.min)}]);
+    await expect(config.updateSecurityConfig(mockUser,[{key:bounded.key,value:'NaN'}])).rejects.toThrow('有效数值');
+    await expect(config.updateSecurityConfig(mockUser,[{key:bounded.key,value:String(bounded.min-1)}])).rejects.toThrow('不能小于');
+    await expect(config.updateSecurityConfig(mockUser,[{key:bounded.key,value:String(bounded.max+1)}])).rejects.toThrow('不能大于');
+    await config.updateSecurityConfig(mockUser,[{key:bounded.key,value:String(bounded.min)}]);
     expect(configCacheService.setBatch).toHaveBeenCalled(); expect(auditService.log).toHaveBeenCalled();
-    configCacheService.get.mockResolvedValue(''); expect((await service.getSecurityConfig()).length).toBe(meta.length);
+    configCacheService.get.mockResolvedValue(''); expect((await config.getSecurityConfig()).length).toBe(meta.length);
   });
 
 });
 
 describe('AdminService.updateSMTPConfig 密码处理', () => {
   it('提供新密码时加密后写入', async () => {
-    const { service, configCacheService } = buildAdminService();
+    const { config, configCacheService } = buildAdminService();
 
-    await service.updateSMTPConfig(mockUser, { ...baseConfig, password: 'new-secret' });
+    await config.updateSMTPConfig(mockUser, { ...baseConfig, password: 'new-secret' });
 
     const saved = configCacheService.setBatch.mock.calls[0][0] as { key: string; value: string }[];
     const passwordEntry = saved.find((c) => c.key === 'SMTP_PASSWORD');
@@ -157,11 +167,11 @@ describe('AdminService.updateSMTPConfig 密码处理', () => {
   });
 
   it('密码留空时保留数据库中已有密文，不覆盖', async () => {
-    const { service, configCacheService } = buildAdminService();
+    const { config, configCacheService } = buildAdminService();
     const oldCipher = 'v2:iv:cipher:tag';
     configCacheService.get.mockResolvedValue(oldCipher);
 
-    await service.updateSMTPConfig(mockUser, { ...baseConfig, password: '' });
+    await config.updateSMTPConfig(mockUser, { ...baseConfig, password: '' });
 
     expect(configCacheService.get).toHaveBeenCalledWith('SMTP_PASSWORD', '');
     const saved = configCacheService.setBatch.mock.calls[0][0] as { key: string; value: string }[];
@@ -170,18 +180,18 @@ describe('AdminService.updateSMTPConfig 密码处理', () => {
   });
 
   it('密码字段未传（undefined）时同样保留旧密文', async () => {
-    const { service, configCacheService } = buildAdminService();
+    const { config, configCacheService } = buildAdminService();
     configCacheService.get.mockResolvedValue('v2:old');
 
-    await service.updateSMTPConfig(mockUser, { ...baseConfig });
+    await config.updateSMTPConfig(mockUser, { ...baseConfig });
 
     const saved = configCacheService.setBatch.mock.calls[0][0] as { key: string; value: string }[];
     expect(saved.find((c) => c.key === 'SMTP_PASSWORD')!.value).toBe('v2:old');
   });
 
   it('保存成功后记录审计日志', async () => {
-    const { service, auditService } = buildAdminService();
-    await service.updateSMTPConfig(mockUser, { ...baseConfig, password: 'p' });
+    const { config, auditService } = buildAdminService();
+    await config.updateSMTPConfig(mockUser, { ...baseConfig, password: 'p' });
     expect(auditService.log).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'smtp_config_change', userId: 'user-1' }),
     );
@@ -190,8 +200,8 @@ describe('AdminService.updateSMTPConfig 密码处理', () => {
 
 describe('AdminService.sendTestSMTPMail', () => {
   it('委托 MailerService 发送并记录审计日志', async () => {
-    const { service, mailerService, auditService } = buildAdminService();
-    await service.sendTestSMTPMail(mockUser, 'to@example.com');
+    const { config, mailerService, auditService } = buildAdminService();
+    await config.sendTestSMTPMail(mockUser, 'to@example.com');
     expect(mailerService.sendTestEmail).toHaveBeenCalledWith('to@example.com');
     expect(auditService.log).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'smtp_test_mail', metadata: { recipient: 'to@example.com' } }),
@@ -199,9 +209,9 @@ describe('AdminService.sendTestSMTPMail', () => {
   });
 
   it('MailerService 抛错时向上冒泡（由全局过滤器处理）', async () => {
-    const { service, mailerService } = buildAdminService();
+    const { config, mailerService } = buildAdminService();
     mailerService.sendTestEmail.mockRejectedValue(new Error('SMTP 认证失败'));
-    await expect(service.sendTestSMTPMail(mockUser, 'to@example.com')).rejects.toThrow('SMTP 认证失败');
+    await expect(config.sendTestSMTPMail(mockUser, 'to@example.com')).rejects.toThrow('SMTP 认证失败');
   });
 });
 

@@ -1,16 +1,16 @@
 import { Logger } from '@nestjs/common';
-import { FileService } from './file.service';
+import { FileObjectCleanupService } from './file-object-cleanup.service';
 
 /**
  * 非 TG 远端对象清理的共享引用检查（Spec：覆盖提交后/永久删除后，
  * 无其他 File 行引用同一 (storageAccountId, storageObjectRef) 才删；TG 维持不删）。
  */
 function makeService(opts: { sharedCount?: number } = {}) {
-  const service = Object.create(FileService.prototype) as FileService;
+  const service = Object.create(FileObjectCleanupService.prototype) as FileObjectCleanupService;
   const count = jest.fn().mockResolvedValue(opts.sharedCount ?? 0);
   const deleteRemoteObject = jest.fn().mockResolvedValue(true);
   Object.assign(service, {
-    logger: new Logger('FileServiceCleanupSpec'),
+    logger: new Logger('FileObjectCleanupSpec'),
     fileRepository: { count },
     storageRouter: { deleteRemoteObject },
   });
@@ -56,7 +56,7 @@ describe('cleanupNonTelegramObject 共享引用检查', () => {
     await service.cleanupNonTelegramObject({ storageBackend: 's3', storageAccountId: 'a', storageObjectRef: '  ' });
     expect(deleteRemoteObject).not.toHaveBeenCalled();
 
-    const noRouter = Object.create(FileService.prototype) as FileService;
+    const noRouter = Object.create(FileObjectCleanupService.prototype) as FileObjectCleanupService;
     Object.assign(noRouter, { logger: new Logger('x'), storageRouter: null, fileRepository: { count: jest.fn() } });
     await noRouter.cleanupNonTelegramObject(ref);
   });
@@ -66,7 +66,7 @@ describe('cleanupNonTelegramObject 共享引用检查', () => {
     deleteRemoteObject.mockResolvedValue(false);
     await expect(service.cleanupNonTelegramObject(ref)).resolves.toBeUndefined();
 
-    const broken = Object.create(FileService.prototype) as FileService;
+    const broken = Object.create(FileObjectCleanupService.prototype) as FileObjectCleanupService;
     Object.assign(broken, {
       logger: new Logger('x'),
       storageRouter: { deleteRemoteObject: jest.fn() },

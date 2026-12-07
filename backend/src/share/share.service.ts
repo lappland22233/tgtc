@@ -5,13 +5,13 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, TreeRepository } from 'typeorm';
+import { Not, Repository, TreeRepository } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
-import * as bcrypt from 'bcryptjs';
+import { hashPassword, comparePassword } from '../common/utils/bcrypt-pool';
 import { randomBytes } from 'crypto';
 import { Readable } from 'stream';
 import { ShareLink, ShareTargetType, ShareLinkStatus } from '../common/entities/share-link.entity';
-import { File } from '../common/entities/file.entity';
+import { File, FileAccessType } from '../common/entities/file.entity';
 import { Folder } from '../common/entities/folder.entity';
 import { AuditService } from '../common/services/audit.service';
 import { AuditAction, AuditStatus } from '../common/entities/audit-log.entity';
@@ -99,7 +99,7 @@ export class ShareService {
 
     // 3. bcrypt 加密密码（统一使用全局 BCRYPT_ROUNDS，避免轮数硬编码不一致）
     const password = dto.password
-      ? await bcrypt.hash(dto.password, BCRYPT_ROUNDS)
+      ? await hashPassword(dto.password, BCRYPT_ROUNDS)
       : null;
 
     // 4. 创建 ShareLink
@@ -207,7 +207,7 @@ export class ShareService {
       throw new BadRequestException('此分享无需密码');
     }
 
-    const valid = await bcrypt.compare(password, link.password);
+    const valid = await comparePassword(password, link.password);
     if (!valid) {
       if (ip) await this.passwordService.recordFailedAttempt(ip);
       // G5-08：token 维度失败累计锁定升级（IP 封禁可被分布式换 IP 绕过）
@@ -239,6 +239,7 @@ export class ShareService {
     ip: string | null,
     rangeHeader?: string,
     ifRange?: string,
+    visitorHash?: string,
   ): Promise<{
     stream: Readable;
     contentType: string;
@@ -254,7 +255,8 @@ export class ShareService {
     const link = await this.shareLinkRepo.findOne({ where: { token, isDeleted: false } });
     if (!link) throw new NotFoundException('分享不存在');
 
-    await this.assertShareUsable(link);
+    // 带访客会话的请求由会话事务判定额度，已扣次的会话仍可继续下载。
+    await this.assertShareUsable(link, Boolean(visitorHash));
 
     // 严格模式：密码校验
     if (link.password) {
@@ -267,16 +269,57 @@ export class ShareService {
 
     // 校验 fileId 是否属于此分享的 target 子树
     await this.folderBrowse.assertFileInShare(link, fileId);
-    await this.consumeShareAccess(link);
+
+    // 扣次顺序修复：**取流失败即退还**，而不是先扣次再不回退。
+    // 旧顺序下非法 Range（416）或上游取流失败会白白吃掉一次额度。
+    //
+    // 带 visitorHash 时复用预览路径的「逻辑访问」会话去重（同一分享 + 文件在窗口内只扣一次）：
+    // 多线程下载器 / 断点续传会对同一文件发多次 Range 请求，逐次扣次会让
+    // maxAccessCount=1 的链接在首段请求后即被耗尽。
+    let sessionExpiresAt: Date | null = null;
+    if (visitorHash) {
+      sessionExpiresAt = await this.consumeSharePreviewAccess(link, fileId, visitorHash);
+    } else {
+      await this.consumeShareAccess(link);
+    }
+
+    let opened: Awaited<ReturnType<typeof ShareService.prototype.openDownloadStream>>;
+    try {
+      opened = await this.openDownloadStream(link, fileId, ip, rangeHeader, ifRange);
+    } catch (error) {
+      if (visitorHash && sessionExpiresAt) {
+        await this.previewSessionService.refundConsumedSession(link.id, fileId, visitorHash, sessionExpiresAt);
+      } else if (!visitorHash) {
+        await this.refundShareAccess(link.id);
+      }
+      throw error;
+    }
 
     // 记录实际下载
     this.audit.log({
       action: 'share_link_download' as AuditAction,
       resourceType: 'share_link',
       resourceId: link.id,
-      metadata: { tokenPrefix: this.maskToken(token), fileId, ip: ip || null },
+      metadata: {
+        tokenPrefix: this.maskToken(token),
+        fileId,
+        ip: ip || null,
+        deduped: Boolean(visitorHash),
+        idempotent: Boolean(visitorHash) && sessionExpiresAt === null,
+      },
     });
 
+    return opened;
+  }
+
+  /** 取下载流（Range 优先，缓存未命中回退全量流） */
+  private async openDownloadStream(
+    link: ShareLink,
+    fileId: string,
+    ip: string | null,
+    rangeHeader?: string,
+    ifRange?: string,
+  ) {
     if (rangeHeader) {
       const rangeResult = await this.fileService.getShareDownloadStreamWithRange(
         fileId, rangeHeader, ip || undefined, ifRange,
@@ -284,6 +327,26 @@ export class ShareService {
       if (rangeResult) return rangeResult;
     }
     return this.fileService.getStreamForShareDownload(fileId, ip || undefined, link.token);
+  }
+
+  /**
+   * 退还一次下载额度（取流失败补偿）。
+   *
+   * 用条件自减保证不会减到负数，也不会把并发写入的其他计数覆盖掉——
+   * 绝不能改回整实体 save()，那正是并发丢失更新的来源。
+   *
+   * 注意：直接调用它只会退计数。走会话去重的路径必须改用
+   * `refundConsumedSession`，以便在同一事务中作废已消费会话。
+   */
+  async refundShareAccess(shareLinkId: string): Promise<void> {
+    await this.shareLinkRepo
+      .createQueryBuilder()
+      .update(ShareLink)
+      .set({ currentAccessCount: () => '"currentAccessCount" - 1' })
+      .where('id = :id', { id: shareLinkId })
+      .andWhere('"currentAccessCount" > 0')
+      .execute()
+      .catch(() => undefined);
   }
 
   /**
@@ -344,16 +407,25 @@ export class ShareService {
 
     // C-03 修复：无论 Range 命中还是回退全量流，在输出任何文件字节前完成会话确认。
     // 首次返回字节前原子扣次；同会话后续 Range/重连幂等免扣。
-    await this.consumeSharePreviewAccess(link, fileId, visitorHash);
+    const sessionExpiresAt = await this.consumeSharePreviewAccess(link, fileId, visitorHash);
 
-    if (rangeHeader) {
-      const rangeResult = await this.fileService.getSharePreviewStreamWithRange(
-        fileId, rangeHeader, ip || undefined, ifRange,
-      );
-      if (rangeResult) return rangeResult;
-      // 仅在缓存组件明确无法提供流时才允许内部降级；非法 Range 已由 FileService 抛出 416。
+    try {
+      if (rangeHeader) {
+        const rangeResult = await this.fileService.getSharePreviewStreamWithRange(
+          fileId, rangeHeader, ip || undefined, ifRange,
+        );
+        if (rangeResult) return rangeResult;
+        // 仅在缓存组件明确无法提供流时才允许内部降级；非法 Range 已由 FileService 抛出 416。
+      }
+      return await this.fileService.getStreamForShareDownload(fileId, ip || undefined, link.token);
+    } catch (error) {
+      // 与下载路径同口径：取流失败即退次。否则冷回源持续失败时，
+      // 用户每次重试预览都白吃一次 maxAccessCount（会话幂等只在 5 分钟窗口内缓解）。
+      if (sessionExpiresAt) {
+        await this.previewSessionService.refundConsumedSession(link.id, fileId, visitorHash, sessionExpiresAt);
+      }
+      throw error;
     }
-    return this.fileService.getStreamForShareDownload(fileId, ip || undefined, link.token);
   }
 
   /**
@@ -441,12 +513,17 @@ export class ShareService {
     return this.fileService.getExistingHdMediaThumbnailStream(fileId);
   }
 
-  /** 分享文件缓存状态：校验后返回是否已有正式缓存（不消费访问次数）。 */
+  /**
+   * 分享文件缓存状态：校验后返回是否已有可随机读的数据源（不消费访问次数）。
+   *
+   * `remote` 与 `cached` 同样解除前端的多段 Range 钳制：Google 缓存副本支持
+   * 真随机读，若只报 `cold` 则分享页视频仍然单连接。
+   */
   async getShareCacheStatus(
     token: string,
     fileId: string,
     accessJwt?: string,
-  ): Promise<{ status: 'cached' | 'cold' | 'unknown'; cached: boolean }> {
+  ): Promise<{ status: 'cached' | 'remote' | 'cold' | 'unknown'; cached: boolean }> {
     const link = await this.shareLinkRepo.findOne({ where: { token, isDeleted: false } });
     if (!link) throw new NotFoundException('分享不存在');
     await this.assertShareUsable(link);
@@ -456,8 +533,9 @@ export class ShareService {
       if (!ok) throw new ForbiddenException('访问凭证已失效，请重新输入密码');
     }
     await this.folderBrowse.assertFileInShare(link, fileId);
-    const cached = this.fileService.isFileCached(fileId);
-    return { status: cached ? 'cached' : 'cold', cached };
+    if (await this.fileService.isFileCached(fileId)) return { status: 'cached', cached: true };
+    if (await this.fileService.isRemoteRangeReadyById(fileId)) return { status: 'remote', cached: true };
+    return { status: 'cold', cached: false };
   }
 
   // ---------- 列出/更新/取消分享 ----------
@@ -505,30 +583,42 @@ export class ShareService {
 
   async updateShare(id: string, creatorId: string, dto: UpdateShareDto) {
     const link = await this.getShareByIdRaw(id, creatorId);
+    // 只收集真正变更的字段，最后用**字段级 UPDATE** 写回。
+    //
+    // 为什么不 save(link)：整实体写回会用「读取时」的快照覆盖整行。密码更新路径
+    // 中间要跑约 250ms 的 bcrypt，这段时间里并发下载可能已通过原子自增
+    // `currentAccessCount`，save() 会把这个增量抹掉，从而突破 maxAccessCount。
+    const patch: Partial<ShareLink> = {};
     if (dto.password !== undefined) {
-      link.password = dto.password ? await bcrypt.hash(dto.password, BCRYPT_ROUNDS) : null;
+      patch.password = dto.password ? await hashPassword(dto.password, BCRYPT_ROUNDS) : null;
     }
-    if (dto.maxAccessCount !== undefined) link.maxAccessCount = dto.maxAccessCount;
+    if (dto.maxAccessCount !== undefined) patch.maxAccessCount = dto.maxAccessCount;
     if (dto.expiresIn !== undefined) {
-      link.expiresIn = dto.expiresIn;
+      patch.expiresIn = dto.expiresIn;
       // 改变有效期时重置起始时间，让新有效期立即生效
-      link.expiresStartAt = dto.expiresIn ? new Date() : null;
+      patch.expiresStartAt = dto.expiresIn ? new Date() : null;
     }
 
     // 调大上限/延长有效期后，将 EXPIRED/EXHAUSTED 状态复位为 ACTIVE，
     // 避免残留状态导致分享逻辑混乱（DISABLED 由用户显式取消，不复位）。
     if (link.status === ShareLinkStatus.EXPIRED || link.status === ShareLinkStatus.EXHAUSTED) {
-      const stillExhausted = link.maxAccessCount >= 0 && link.currentAccessCount >= link.maxAccessCount;
+      const nextMaxAccessCount = patch.maxAccessCount ?? link.maxAccessCount;
+      const nextExpiresIn = patch.expiresIn !== undefined ? patch.expiresIn : link.expiresIn;
+      const nextExpiresStartAt = patch.expiresStartAt !== undefined ? patch.expiresStartAt : link.expiresStartAt;
+      const stillExhausted = nextMaxAccessCount >= 0 && link.currentAccessCount >= nextMaxAccessCount;
       let stillExpired = false;
-      if (link.expiresIn && link.expiresStartAt) {
-        stillExpired = new Date() > new Date(link.expiresStartAt.getTime() + link.expiresIn * 3600 * 1000);
+      if (nextExpiresIn && nextExpiresStartAt) {
+        stillExpired = new Date() > new Date(nextExpiresStartAt.getTime() + nextExpiresIn * 3600 * 1000);
       }
       if (!stillExhausted && !stillExpired) {
-        link.status = ShareLinkStatus.ACTIVE;
+        patch.status = ShareLinkStatus.ACTIVE;
       }
     }
 
-    const saved = await this.shareLinkRepo.save(link);
+    if (Object.keys(patch).length > 0) {
+      await this.shareLinkRepo.update({ id, creatorId, isDeleted: false }, patch);
+      await this.mirrorLegacyConstraintsToFile(link, patch);
+    }
 
     // 审计 metadata 剔除明文密码，仅记录是否设置密码
     const auditMeta: Partial<UpdateShareDto> = { ...dto };
@@ -538,18 +628,42 @@ export class ShareService {
       userId: creatorId,
       resourceType: 'share_link',
       resourceId: id,
-      metadata: { ...auditMeta, hasPassword: !!saved.password },
+      metadata: { ...auditMeta, hasPassword: Boolean(patch.password) },
     });
 
-    // 返回前去除 bcrypt 哈希，避免泄漏密码哈希
-    return this.sanitizeShareLink(saved);
+    // 返回前重新读一次以拿到最新行（含并发下载累加的 currentAccessCount），
+    // 并去除 bcrypt 哈希，避免泄漏密码哈希。
+    const updated = await this.getShareByIdRaw(id, creatorId);
+    return this.sanitizeShareLink(updated);
+  }
+
+  /**
+   * legacy 行（token = 文件 ID）是文件约束的权威载体，但 File 上的 5 个
+   * `@deprecated` 列仍是若干公开直链入口的快速拒绝依据。若这里只写权威侧，
+   * File 镜像会失真，公开媒体直链可能绕过刚设置的密码。
+   *
+   * 随机 token 的独立分享不镜像：它不承载文件级约束，也不该污染 File。
+   * 只透传真正出现在 patch 里的字段，避免用读快照覆盖并发写入。
+   */
+  private async mirrorLegacyConstraintsToFile(link: ShareLink, patch: Partial<ShareLink>): Promise<void> {
+    if (link.targetType !== ShareTargetType.FILE || link.token !== link.targetId) return;
+    const mirrored: Partial<File> = {};
+    if (patch.password !== undefined) mirrored.password = patch.password;
+    if (patch.maxAccessCount !== undefined) mirrored.maxAccessCount = patch.maxAccessCount;
+    if (patch.expiresIn !== undefined) mirrored.expiresIn = patch.expiresIn;
+    if (patch.expiresStartAt !== undefined) mirrored.expiresStartAt = patch.expiresStartAt;
+    if (Object.keys(mirrored).length === 0) return;
+    await this.fileRepo.update({ id: link.targetId }, mirrored);
   }
 
   async cancelShare(id: string, creatorId: string): Promise<void> {
-    const link = await this.getShareByIdRaw(id, creatorId);
-    link.isDeleted = true;
-    link.status = ShareLinkStatus.DISABLED;
-    await this.shareLinkRepo.save(link);
+    await this.getShareByIdRaw(id, creatorId);
+    // 字段级条件 UPDATE：整实体 save() 会用读快照覆盖并发下载自增的
+    // currentAccessCount 或并发改密的 password（与 updateShare 同一禁忌）。
+    await this.shareLinkRepo.update(
+      { id, creatorId, isDeleted: false },
+      { isDeleted: true, status: ShareLinkStatus.DISABLED },
+    );
     this.audit.log({
       action: 'share_link_delete' as AuditAction,
       userId: creatorId,
@@ -595,30 +709,49 @@ export class ShareService {
    *
    * 过期/耗尽会同步更新 status 字段（弱一致，可接受）。
    */
-  private async assertShareUsable(link: ShareLink, allowExistingPreview = false): Promise<void> {
+  private async assertShareUsable(link: ShareLink, deferQuotaToSession = false): Promise<void> {
     if (link.isDeleted || link.status === ShareLinkStatus.DISABLED) {
       throw new NotFoundException('分享已取消或不可用');
     }
+
+    // 纵深防御：legacy 行（token 就是文件 ID）是文件约束的镜像载体，不是用户创建的分享。
+    // 它可能因历史路径以 isDeleted=false 落库，而文件本身已转私有——
+    // 分享入口其余校验只看 link，不看 File.accessType，会零凭据放行私有文件。
+    // 这里对所有 legacy 行强制回查文件访问类型，随机 token 的显式分享不受影响。
+    if (link.targetType === ShareTargetType.FILE && link.token === link.targetId) {
+      const target = await this.fileRepo.findOne({
+        where: { id: link.targetId },
+        select: { id: true, accessType: true, isDeleted: true },
+      });
+      if (!target || target.isDeleted || target.accessType !== FileAccessType.PUBLIC) {
+        throw new NotFoundException('分享不存在或已被取消');
+      }
+    }
+
 
     // 过期检查
     if (link.expiresIn && link.expiresStartAt) {
       const expiresAt = new Date(link.expiresStartAt.getTime() + link.expiresIn * 3600 * 1000);
       if (new Date() > expiresAt) {
         if (link.status !== ShareLinkStatus.EXPIRED) {
+          // 字段级 update 而非 save(link)：读侧的快照可能已过期，
+          // 整实体写回会覆盖并发 updateShare 刚改的密码或有效期。
           link.status = ShareLinkStatus.EXPIRED;
-          await this.shareLinkRepo.save(link).catch(() => {});
+          await this.shareLinkRepo
+            .update({ id: link.id, status: Not(ShareLinkStatus.EXPIRED) }, { status: ShareLinkStatus.EXPIRED })
+            .catch(() => undefined);
         }
         throw new NotFoundException('分享已过期');
       }
     }
 
-    // 次数耗尽的读侧快速拦截（仅用于下载等不递增计数的路径）。
-    // 真正的原子强制在 tryIncrementAccessCount 中完成；此处只读不写，
-    // 即便并发下偶发漏判，也会由递增路径的原子 UPDATE 兜底，不构成超发。
-    if (!allowExistingPreview && link.maxAccessCount >= 0 && link.currentAccessCount >= link.maxAccessCount) {
+    // 无会话路径在此快速检查额度。会话路径交给事务区分幂等访问和需要扣次的访问。
+    if (!deferQuotaToSession && link.maxAccessCount >= 0 && link.currentAccessCount >= link.maxAccessCount) {
       if (link.status !== ShareLinkStatus.EXHAUSTED) {
         link.status = ShareLinkStatus.EXHAUSTED;
-        await this.shareLinkRepo.save(link).catch(() => {});
+        await this.shareLinkRepo
+          .update({ id: link.id, status: Not(ShareLinkStatus.EXHAUSTED) }, { status: ShareLinkStatus.EXHAUSTED })
+          .catch(() => undefined);
       }
       throw new NotFoundException('分享访问次数已耗尽');
     }
@@ -662,14 +795,16 @@ export class ShareService {
    *
    * 由 ShareController 在调用预览流前派生 visitorHash 并传入。
    */
-  async consumeSharePreviewAccess(link: ShareLink, fileId: string, visitorHash: string): Promise<void> {
+  async consumeSharePreviewAccess(link: ShareLink, fileId: string, visitorHash: string): Promise<Date | null> {
     // 与下载路径一致：首次预览消费前原子启动有效期时钟，保证仅预览的分享也会过期。
     await this.startExpiryClock(link);
     const result = await this.previewSessionService.consumePreviewAccess(link, fileId, visitorHash);
-    if (result === 'exhausted') {
+    if (result.status === 'exhausted') {
       await this.shareLinkRepo.update(link.id, { status: ShareLinkStatus.EXHAUSTED }).catch(() => {});
       throw new NotFoundException('分享访问次数已耗尽');
     }
+    // 仅本次扣次返回窗口标识，取流失败时按该标识退款。
+    return result.status === 'consumed' ? result.expiresAt : null;
   }
 
   /**

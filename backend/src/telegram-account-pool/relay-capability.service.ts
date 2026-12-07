@@ -1,12 +1,12 @@
-import { Injectable, Logger, Optional } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { TelegramMirrorRule } from '../common/entities/telegram-mirror-rule.entity';
 import { TelegramAccountError, TelegramAccountClientService } from './telegram-account-client.service';
-import { TelegramAccountPoolService } from './telegram-account-pool.service';
 import { TelegramUserClientService } from '../telegram-user/telegram-user-client.service';
 import { UserAccountDirectoryService } from './user-account-directory.service';
 import { UserRelayService } from './user-relay.service';
+import { ACCOUNT_POOL_PORT, AccountPoolPort } from './account-pool.port';
 
 /**
  * 单项能力探测结论。
@@ -103,7 +103,7 @@ export class RelayCapabilityService {
     private readonly relay: UserRelayService,
     private readonly userClient: TelegramUserClientService,
     private readonly directory: UserAccountDirectoryService,
-    private readonly pool: TelegramAccountPoolService,
+    @Inject(ACCOUNT_POOL_PORT) private readonly pool: AccountPoolPort,
     private readonly accountClient: TelegramAccountClientService,
     /** 镜像规则仓库：源群与目标群的事实来源（与 `UserRelayService` 同一张表） */
     @Optional() @InjectRepository(TelegramMirrorRule)
