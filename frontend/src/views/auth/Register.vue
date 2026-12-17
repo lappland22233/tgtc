@@ -83,7 +83,7 @@
 import { ref, reactive, onMounted, onUnmounted, computed, nextTick } from 'vue';
 import { useRouter } from 'vue-router';
 import MessagePlugin from '@/utils/message';
-import { useAuthStore } from '../../stores/auth';
+import { useAuthStore, getAuthResponseData } from '../../stores/auth';
 import { api } from '../../stores/auth';
 import { getErrorMessage } from '../../utils/error';
 import type { AuthStatus } from '../../types/config';
@@ -294,7 +294,7 @@ async function handleSubmit() {
   try {
     const code = authStatus.value.emailVerificationEnabled ? form.code : '';
     const res = await authStore.register(form.email, form.password, code);
-    const data = res.data;
+    const data = getAuthResponseData(res);
     if (data?.needVerification) {
       MessagePlugin.success('注册成功，请前往邮箱查收验证码并完成验证');
       router.push('/login');

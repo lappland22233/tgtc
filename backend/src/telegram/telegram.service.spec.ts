@@ -1121,4 +1121,40 @@ describe('TelegramService realtime stream', () => {
       expect(source.destroyed).toBe(true);
     });
   });
+
+  describe('telegramRequest streamed error bodies', () => {
+    it('parses a streamed 500 local-file error and classifies it as recoverable', async () => {
+      const body = Readable.from([JSON.stringify({
+        ok: false,
+        error_code: 500,
+        description: 'Failed to open TDLib local file: x',
+      })]);
+      const service = createService();
+      await expect((service as any).telegramRequest(
+        () => Promise.reject({ response: { status: 500, data: body, headers: {} } }),
+        'getRealtimeFileStream',
+      )).rejects.toBeInstanceOf(TelegramStreamPathError);
+      expect(body.destroyed).toBe(true);
+    });
+
+    it('parses a streamed 404 invalid file_id error as a permanent file error', async () => {
+      const body = Readable.from([JSON.stringify({ ok: false, description: 'Bad Request: invalid file_id' })]);
+      const service = createService();
+      await expect((service as any).telegramRequest(
+        () => Promise.reject({ response: { status: 404, data: body, headers: {} } }),
+        'getFileStream',
+      )).rejects.toBeInstanceOf(TelegramFileNotFoundError);
+      expect(body.destroyed).toBe(true);
+    });
+
+    it('destroyed oversized streamed body falls back to a generic error', async () => {
+      const body = Readable.from([Buffer.alloc(9_000, 0x61)]);
+      const service = createService();
+      await expect((service as any).telegramRequest(
+        () => Promise.reject({ response: { status: 500, data: body, headers: {} } }),
+        'getRealtimeFileStream',
+      )).rejects.not.toBeInstanceOf(TelegramStreamPathError);
+      expect(body.destroyed).toBe(true);
+    });
+  });
 });

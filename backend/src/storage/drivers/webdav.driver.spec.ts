@@ -140,7 +140,7 @@ describe('WebDavStorageDriver（mock webdav 客户端）', () => {
     expect(createClient).toHaveBeenCalledTimes(1);
     expect(createClient).toHaveBeenCalledWith(
       'https://dav.example.com/remote.php/dav/files/user',
-      { username: 'user', password: 'pass' },
+      expect.objectContaining({ username: 'user', password: 'pass', httpAgent: expect.anything(), httpsAgent: expect.anything() }),
     );
   });
 

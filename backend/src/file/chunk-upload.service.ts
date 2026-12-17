@@ -182,6 +182,8 @@ export class ChunkUploadService implements OnModuleInit {
   private static readonly SESSION_PENDING_MAX_IDLE = CHUNK_SESSION_PENDING_MAX_IDLE_MS;
   private static readonly MERGE_TIMEOUT_MS = 30 * 60 * 1000;
   private static readonly MERGE_ABORT_GRACE_MS = 5000;
+  /** 分片下限：防止 chunkSize=1 产生大量小文件耗尽 inode（小文件允许单分片）。 */
+  private static readonly MIN_CHUNK_SIZE_BYTES = 256 * 1024;
 
   constructor(
     private fileService: FileService,
@@ -305,6 +307,16 @@ export class ChunkUploadService implements OnModuleInit {
     }
     if (fileSize > maxFileSize) {
       throw new BadRequestException(`文件大小不能超过 ${maxFileSize / 1024 / 1024}MB`);
+    }
+
+    // 分片下限：小文件允许单分片（chunkSize 至少覆盖 fileSize），超过下限的文件禁止
+    // 用极小分片制造数万个小文件耗尽 inode。
+    if (!Number.isSafeInteger(chunkSize) || !Number.isSafeInteger(totalChunks) || chunkSize < 1 || totalChunks < 1) {
+      throw new BadRequestException('非法的分片参数');
+    }
+    const minChunkSize = Math.min(ChunkUploadService.MIN_CHUNK_SIZE_BYTES, fileSize);
+    if (chunkSize < minChunkSize) {
+      throw new BadRequestException(`chunkSize 不能小于 ${minChunkSize} 字节`);
     }
 
     // 交叉校验：totalChunks * chunkSize 必须能容纳声明的 fileSize，且不为溢出值
@@ -512,8 +524,9 @@ export class ChunkUploadService implements OnModuleInit {
     try {
       const files = await fsp.readdir(dir);
       for (const f of files) {
-        const idx = parseInt(f, 10);
-        if (!isNaN(idx) && idx >= 0 && idx < session.totalChunks) {
+        if (!/^\d+$/.test(f)) continue;
+        const idx = Number(f);
+        if (idx >= 0 && idx < session.totalChunks) {
           const stat = await fsp.stat(path.join(dir, f));
           if (stat.size > 0) {
             uploaded.push(idx);
@@ -615,6 +628,7 @@ export class ChunkUploadService implements OnModuleInit {
         this.doMerge(session, uploadFn, controller.signal),
         ChunkUploadService.MERGE_TIMEOUT_MS,
         controller,
+        ChunkUploadService.MERGE_ABORT_GRACE_MS,
       );
       if (controller.signal.aborted) return;
       session.mergeResult = result;
@@ -964,16 +978,31 @@ export class ChunkUploadService implements OnModuleInit {
     promise: Promise<T>,
     timeoutMs: number,
     controller: AbortController,
+    abortGraceMs = ChunkUploadService.MERGE_ABORT_GRACE_MS,
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      let timeoutError: Error | undefined;
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (graceTimer) clearTimeout(graceTimer);
+        fn();
+      };
       const timer = setTimeout(() => {
         controller.abort();
-        reject(new Error(`分片合并超时（${timeoutMs}ms）`));
+        timeoutError = new Error(`分片合并超时（${timeoutMs}ms）`);
+        // 超时后不立刻 reject：等待 doMerge 在 abort 检查点收敛，避免底层仍在下
+        // 建库/入队时外层提前释放信号量与清理会话。底层迟迟不退出时最多等宽限期。
+        graceTimer = setTimeout(() => finish(() => reject(timeoutError)), abortGraceMs);
+        graceTimer.unref?.();
       }, timeoutMs);
       timer.unref?.();
       promise.then(
-        value => { clearTimeout(timer); resolve(value); },
-        error => { clearTimeout(timer); reject(error); },
+        value => finish(() => (timeoutError ? reject(timeoutError) : resolve(value))),
+        error => finish(() => reject(timeoutError ?? error)),
       );
     });
   }

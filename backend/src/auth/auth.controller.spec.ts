@@ -32,7 +32,8 @@ describe('AuthController', () => {
 
   it.each([
     [{ secure: true }, true],
-    [{ headers: { 'x-forwarded-proto': 'https' } }, true],
+    // 直接读取 x-forwarded-proto 会绕过 trust proxy；未受信代理时不得据此下发 Secure
+    [{ headers: { 'x-forwarded-proto': 'https' } }, false],
   ])('login derives secure cookie from request', async (overrides, secure) => {
     authService.login.mockResolvedValue({ accessToken: 'jwt', user: { id: 'u' } });
     const res = response();

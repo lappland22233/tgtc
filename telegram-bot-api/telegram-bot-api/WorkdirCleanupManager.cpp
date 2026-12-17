@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <limits>
 #include <system_error>
+#include <thread>
 
 namespace telegram_bot_api {
 namespace {
@@ -115,7 +116,13 @@ WorkdirSpaceCheck check_workdir_space(td::int64 free_bytes, td::int64 min_free_b
 
 bool WorkdirDownloadBudget::reserve(td::int64 &held, td::int64 free_bytes, td::int64 min_free_bytes,
                                     td::int64 wanted) {
+  if (wanted < 0 || held < 0 || free_bytes < 0 || min_free_bytes < 0) {
+    return false;
+  }
   const auto other = reserved_ - held;
+  if (other < 0 || other > std::numeric_limits<td::int64>::max() - wanted) {
+    return false;
+  }
   const auto available = free_bytes < other ? -1 : free_bytes - other;
   if (!check_workdir_space(available, min_free_bytes, wanted, 0, 0).allowed) {
     return false;
@@ -145,8 +152,18 @@ bool is_workdir_cleanup_candidate(td::Slice workdir, td::Slice path) {
     return false;
   }
   auto relative = td::Slice(candidate).substr(root.size()).str();
-  if (relative.find("..") != td::string::npos) {
-    return false;
+  // 只拒绝真正的 ".." 路径分量：像 "a..b.tar.gz" 这类合法文件名不应被误判。
+  td::size_t segment_start = 0;
+  while (segment_start <= relative.size()) {
+    auto segment_end = relative.find(TD_DIR_SLASH, segment_start);
+    auto length = segment_end == td::string::npos ? relative.size() - segment_start : segment_end - segment_start;
+    if (length == 2 && relative.compare(segment_start, 2, "..") == 0) {
+      return false;
+    }
+    if (segment_end == td::string::npos) {
+      break;
+    }
+    segment_start = segment_end + 1;
   }
   // Client stores the uploaded webhook certificate at <workdir>/<bot>/cert.pem.
   const auto bot_dir_end = relative.find(TD_DIR_SLASH);
@@ -166,6 +183,9 @@ bool delete_workdir_file_with_retries(const td::string &path, const WorkdirDelet
   for (td::int32 attempt = 0; attempt <= max_retries; attempt++) {
     if (function(path)) {
       return true;
+    }
+    if (attempt < max_retries) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20 * (attempt + 1)));
     }
   }
   return false;
@@ -242,8 +262,8 @@ WorkdirCleanupResult run_workdir_cleanup(const WorkdirCleanupConfig &config,
                                        ? result.free_bytes
                                        : get_free_space(config.database_dir);
   result.disk_emergency = config.min_free_bytes > 0 &&
-                          ((result.free_bytes >= 0 && result.free_bytes < config.min_free_bytes) ||
-                           (database_free_bytes >= 0 && database_free_bytes < config.min_free_bytes));
+                          (result.free_bytes < config.min_free_bytes ||
+                           database_free_bytes < config.min_free_bytes);
   return result;
 }
 

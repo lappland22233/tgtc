@@ -5,6 +5,7 @@ import { Repository } from 'typeorm';
 import { JwtService } from '@nestjs/jwt';
 import * as jwt from 'jsonwebtoken';
 import * as crypto from 'crypto';
+import { timingSafeEqualString } from '../common/utils/xsrf';
 import { BannedIP } from '../common/entities/banned-ip.entity';
 import { RateLimitService } from '../common/services/rate-limit.service';
 import { ConfigCacheService } from '../common/services/config-cache.service';
@@ -189,10 +190,11 @@ export class SharePasswordService {
    */
   async verifyAccessJwt(token: string, expectedShareId: string, passwordHash: string): Promise<boolean> {
     try {
-      const payload = jwt.verify(token, this.getJwtSecret()) as { sid?: string; typ?: string; pv?: string };
+      const payload = jwt.verify(token, this.getJwtSecret(), { algorithms: ['HS256'] }) as { sid?: string; typ?: string; pv?: string };
       return payload.typ === 'share-access'
         && payload.sid === expectedShareId
-        && payload.pv === this.passwordVersion(passwordHash);
+        && typeof payload.pv === 'string'
+        && timingSafeEqualString(payload.pv, this.passwordVersion(passwordHash));
     } catch {
       return false;
     }

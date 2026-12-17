@@ -22,7 +22,7 @@
     "check:style": "node scripts/check-style-hygiene.mjs",
     "check:bundle": "node scripts/check-bundle-size.mjs",
     "check:bundle:update": "node scripts/check-bundle-size.mjs --write",
-    "check:ci": "npm ls --all && npm audit --omit=dev --audit-level=high && npm run build && npm run check:bundle && npm run test:cov"
+    "check:ci": "npm ls --all && npm audit --omit=dev --audit-level=high && npm run build && npm run check:bundle && npm run check:style && npm run test:cov"
   },
   "dependencies": {
     "axios": "1.21.1",

@@ -34,7 +34,8 @@ const RESERVED_DEVICE_NAME_PATTERN = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)
 @Injectable()
 export class FolderService {
   private readonly logger = new Logger(FolderService.name);
-  private sqliteCreateChain: Promise<void> = Promise.resolve();
+  /** SQLite 下串行化目录创建/移动的进程内队列（SQLite 无行锁，避免并发成环/重名竞态）。 */
+  private sqliteFolderChain: Promise<void> = Promise.resolve();
 
   constructor(
     @InjectRepository(Folder)
@@ -147,17 +148,22 @@ export class FolderService {
 
   // ---------- 写操作 ----------
 
+  /** 在 SQLite 进程内串行链上执行目录写操作（createFolder / moveFolder 共用）。 */
+  private async withSqliteFolderChain<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.sqliteFolderChain;
+    let release!: () => void;
+    this.sqliteFolderChain = new Promise<void>((resolve) => { release = resolve; });
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
   async createFolder(ownerId: string, dto: CreateFolderDto): Promise<Folder> {
     if (getDatabaseType() === 'sqlite') {
-      const previous = this.sqliteCreateChain;
-      let release!: () => void;
-      this.sqliteCreateChain = new Promise<void>((resolve) => { release = resolve; });
-      await previous;
-      try {
-        return await this.createFolderInternal(ownerId, dto);
-      } finally {
-        release();
-      }
+      return this.withSqliteFolderChain(() => this.createFolderInternal(ownerId, dto));
     }
     return this.createFolderInternal(ownerId, dto);
   }
@@ -275,6 +281,13 @@ export class FolderService {
   }
 
   async moveFolder(ownerId: string, id: string, dto: MoveFolderDto): Promise<Folder> {
+    if (getDatabaseType() === 'sqlite') {
+      return this.withSqliteFolderChain(() => this.moveFolderInternal(ownerId, id, dto));
+    }
+    return this.moveFolderInternal(ownerId, id, dto);
+  }
+
+  private async moveFolderInternal(ownerId: string, id: string, dto: MoveFolderDto): Promise<Folder> {
     const newParentId = dto.parentId ?? null;
 
     // 事务内完成「校验 + 保存」，避免 check-then-act 竞态：
@@ -282,6 +295,17 @@ export class FolderService {
     // 防止两个并发 move 交换父子关系后形成 parentId 互指环。
     const { saved, oldParentId } = await this.folderRepo.manager.transaction(async (manager) => {
       const dbType = getDatabaseType();
+      // 0. PostgreSQL：按 ownerId 取事务级咨询锁，把同一用户的目录移动串行化。
+      // 仅锁 {id, newParentId} 不足以阻止「两对互不重叠的移动」各自通过环检测后
+      // 合并成环（祖先链上的节点未被锁定，READ COMMITTED 下看不到对方未提交的修改）。
+      if (dbType === 'postgres') {
+        await databaseQuery<Array<Record<string, unknown>>>(
+          manager,
+          'SELECT pg_advisory_xact_lock(hashtext($1)::bigint)',
+          [`folder-move:${ownerId}`],
+          dbType,
+        );
+      }
       // 1. 一次性按 **ID 升序** 锁定涉及的节点。
       //
       // 为什么必须排序：并发执行「移 A 入 B」与「移 B 入 A」时，若各自先锁自己再锁对方，
@@ -312,6 +336,7 @@ export class FolderService {
           throw new NotFoundException('文件夹不存在或无权访问');
         }
         // 3. 循环检测：新父级不能是当前文件夹的后代（沿 parentId 上溯，不依赖闭包表）
+        // PG 已在步骤 0 串行化同一用户；SQLite 已在 withSqliteFolderChain 上串行化。
         if (await this.isDescendantOfInManager(manager, newParentId, id)) {
           throw new BadRequestException('不能把文件夹移入其自身子树');
         }
@@ -550,7 +575,6 @@ export class FolderService {
   // ---------- 文件移动 ----------
 
   async moveFile(ownerId: string, fileId: string, dto: MoveFileDto): Promise<File> {
-    if (dto.folderId) await this.assertFolderOwned(dto.folderId, ownerId);
     const { saved, previous } = await this.fileRepo.manager.transaction(async (manager) => {
       const repo = manager.getRepository(File);
       const file = await repo.findOne({
@@ -558,6 +582,10 @@ export class FolderService {
         ...databasePessimisticWriteLock(),
       });
       if (!file) throw new NotFoundException('文件不存在');
+      // 目标目录校验必须在事务内并与文件行锁一并完成，避免校验后目录被并发软删。
+      if (dto.folderId) {
+        await this.assertFolderOwnedInManager(manager, dto.folderId, ownerId);
+      }
       const previous = file.folderId;
       file.folderId = dto.folderId ?? null;
       await repo.update(fileId, { folderId: file.folderId });
@@ -642,9 +670,6 @@ export class FolderService {
     if (source.status !== 'ready') {
       throw new ConflictException('仅就绪状态的文件可以复制，请等待处理完成或稍后重试');
     }
-    if (dto.folderId) {
-      await this.assertFolderOwned(dto.folderId, ownerId);
-    }
 
     const copyName = await this.buildCopyName(source.originalName, ownerId, dto.folderId ?? null);
     const copy = this.fileRepo.create({
@@ -675,6 +700,10 @@ export class FolderService {
     });
     // v1.2.6：副本记录与名称占用同事务（副本名已按跨表命名空间探测，并发时由唯一索引兜底）
     const saved = await this.fileRepo.manager.transaction(async (manager) => {
+      // 目标目录在事务内重新校验，避免校验后目录被并发软删。
+      if (dto.folderId) {
+        await this.assertFolderOwnedInManager(manager, dto.folderId, ownerId);
+      }
       const current = await manager.getRepository(File).findOne({
         where: { id: source.id, uploaderId: ownerId, isDeleted: false },
         ...databasePessimisticWriteLock(),
@@ -762,6 +791,21 @@ export class FolderService {
    */
   private async assertFolderOwned(folderId: string, ownerId: string): Promise<Folder> {
     const folder = await this.folderRepo.findOne({
+      where: { id: folderId, ownerId, isDeleted: false },
+    });
+    if (!folder) {
+      throw new NotFoundException('文件夹不存在或无权访问');
+    }
+    return folder;
+  }
+
+  /** 事务内版本：校验目标目录存在、未删除且归属当前用户。 */
+  private async assertFolderOwnedInManager(
+    manager: import('typeorm').EntityManager,
+    folderId: string,
+    ownerId: string,
+  ): Promise<Folder> {
+    const folder = await manager.getRepository(Folder).findOne({
       where: { id: folderId, ownerId, isDeleted: false },
     });
     if (!folder) {

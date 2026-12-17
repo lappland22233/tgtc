@@ -1,4 +1,5 @@
-import { classifyDegradableFields, isNonDegradableBadRequest, isPermanentRejection } from './telegram.errors';
+import { Readable } from 'node:stream';
+import { classifyDegradableFields, isNonDegradableBadRequest, isPermanentRejection, readTelegramErrorBody, readTelegramRetryAfter } from './telegram.errors';
 
 /**
  * 这三个判定共同决定「收到 400 后能不能换格式重发」。
@@ -76,6 +77,31 @@ describe('Telegram 400 分类', () => {
     it('与载荷无关的错误不产生归因', () => {
       expect(classifyDegradableFields('Forbidden: bot was blocked by the user')).toEqual([]);
       expect(classifyDegradableFields('Bad Request: chat not found')).toEqual([]);
+    });
+  });
+
+  describe('readTelegramErrorBody / readTelegramRetryAfter', () => {
+    it('解析流式 JSON 并销毁流', async () => {
+      const body = Readable.from(['{"description":', '"Bad Request: invalid file_id"}']);
+      await expect(readTelegramErrorBody({ data: body }))
+        .resolves.toEqual({ description: 'Bad Request: invalid file_id' });
+      expect(body.destroyed).toBe(true);
+    });
+
+    it('超限流返回 null 且销毁流', async () => {
+      const body = Readable.from([Buffer.alloc(9_000, 0x61)]);
+      await expect(readTelegramErrorBody({ data: body })).resolves.toBeNull();
+      expect(body.destroyed).toBe(true);
+    });
+
+    it('超时后销毁流并回退 headers 中的 retry-after', async () => {
+      jest.useFakeTimers();
+      const body = new Readable({ read() { /* never produces */ } });
+      const pending = readTelegramRetryAfter({ data: body, headers: { 'retry-after': '7' } });
+      jest.advanceTimersByTime(1_000);
+      await expect(pending).resolves.toBe(7);
+      expect(body.destroyed).toBe(true);
+      jest.useRealTimers();
     });
   });
 });

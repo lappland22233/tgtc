@@ -199,7 +199,7 @@ export class AdminController {
 
   // 测试发送使用当前生效配置（含刚保存未重启的 DB 配置），先自检连通性再发送
   @Post('smtp/test')
-  @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
+  @Roles(UserRole.SUPER_ADMIN)
   async sendTestSMTPMail(
     @CurrentUser() user: User,
     @Body() dto: SmtpTestDto,

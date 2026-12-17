@@ -90,6 +90,67 @@ export interface StorageBackendView {
  * DNS 解析才能识别，而本函数是同步校验；DNS rebinding 属残留风险，需在发起请求处
  * 另行固定解析结果才能彻底关闭。
  */
+/** 解析 IPv4 点为 4 个八位组；非法返回 null */
+function parseIpv4Literal(host: string): number[] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const value = Number(part);
+    if (value < 0 || value > 255) return null;
+    octets.push(value);
+  }
+  return octets;
+}
+
+/** 展开 IPv6 字面量（含 :: 压缩，URL 已转为小写压缩形式）为 8 个 16-bit 组 */
+function parseIpv6Literal(host: string): number[] | null {
+  if (!host.includes(':')) return null;
+  const [left, right, extra] = host.split('::');
+  if (extra !== undefined) return null;
+  const parseGroups = (part: string): number[] | null => {
+    if (!part) return [];
+    const groups: number[] = [];
+    for (const piece of part.split(':')) {
+      if (!/^[0-9a-f]{1,4}$/i.test(piece)) return null;
+      groups.push(parseInt(piece, 16));
+    }
+    return groups;
+  };
+  const leftGroups = parseGroups(left ?? '');
+  const rightGroups = parseGroups(right ?? '');
+  if (!leftGroups || !rightGroups) return null;
+  if (host.includes('::')) {
+    if (leftGroups.length + rightGroups.length > 7) return null;
+    const zeros = 8 - leftGroups.length - rightGroups.length;
+    return [...leftGroups, ...Array<number>(zeros).fill(0), ...rightGroups];
+  }
+  return [...leftGroups, ...rightGroups].length === 8 ? [...leftGroups, ...rightGroups] : null;
+}
+
+function ipv4FromGroups(high: number, low: number): number[] {
+  return [high >> 8, high & 0xff, low >> 8, low & 0xff];
+}
+
+function ipv4IsLinkLocal(octets: number[]): boolean {
+  return octets[0] === 169 && octets[1] === 254;
+}
+
+function ipv4IsLoopback(octets: number[]): boolean {
+  return octets[0] === 127;
+}
+
+function ipv4IsPrivate(octets: number[]): boolean {
+  return octets[0] === 10
+    || (octets[0] === 192 && octets[1] === 168)
+    || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31);
+}
+
+function ipv4IsUnspecified(octets: number[]): boolean {
+  return octets.every((octet) => octet === 0);
+}
+
 export function assertEndpointNotInternal(rawUrl: string, label: string): void {
   let host: string;
   try {
@@ -101,17 +162,52 @@ export function assertEndpointNotInternal(rawUrl: string, label: string): void {
   if (metadataHosts.has(host)) {
     throw new BadRequestException(`${label} 不得指向云元数据服务`);
   }
-  const isLinkLocal = /^169\.254\./.test(host) || /^fe80:/i.test(host);
-  if (isLinkLocal) {
-    throw new BadRequestException(`${label} 不得指向链路本地/云元数据地址（169.254.0.0/16、fe80::/10）`);
+
+  // 先尝试把字面量解析成 IP；IPv4 直接判定，IPv6 同时覆盖 IPv4-mapped（::ffff:a.b.c.d）
+  // 与完整 fe80::/10 区间。域名仍走同步路径（DNS rebinding 由驱动层解析校验补强）。
+  let ipv4: number[] | null = parseIpv4Literal(host);
+  let isLinkLocal = false;
+  let isLoopback = false;
+  let isPrivate = false;
+  let isUnspecified = false;
+  const ipv6 = ipv4 ? null : parseIpv6Literal(host);
+  if (ipv6) {
+    const allZero = ipv6.every((group) => group === 0);
+    const loopbackV6 = ipv6.slice(0, 7).every((group) => group === 0) && ipv6[7] === 1;
+    // ::ffff:0:0/96 与 ::a.b.c.d（已废弃但系统仍可能按 IPv4 解释）
+    if (ipv6[0] === 0 && ipv6[1] === 0 && ipv6[2] === 0 && ipv6[3] === 0 && ipv6[4] === 0
+      && (ipv6[5] === 0xffff || (ipv6[5] === 0 && !loopbackV6 && !allZero))) {
+      ipv4 = ipv4FromGroups(ipv6[6], ipv6[7]);
+    }
+    // fe80::/10: 前 10 位固定为 1111111010
+    const linkLocalV6 = (ipv6[0] & 0xffc0) === 0xfe80;
+    // fc00::/7 唯一本地地址
+    const uniqueLocalV6 = (ipv6[0] & 0xfe00) === 0xfc00;
+    isUnspecified = allZero || isUnspecified;
+    isLoopback = loopbackV6 || isLoopback;
+    isLinkLocal = linkLocalV6 || isLinkLocal;
+    isPrivate = uniqueLocalV6 || isPrivate;
+    if (linkLocalV6) {
+      throw new BadRequestException(`${label} 不得指向链路本地/云元数据地址（169.254.0.0/16、fe80::/10）`);
+    }
   }
-  if (process.env.STORAGE_ALLOW_PRIVATE_ENDPOINT === 'true') return;
-  const isLoopback = host === 'localhost' || /^127\./.test(host) || host === '::1';
-  const isPrivate = /^10\./.test(host)
-    || /^192\.168\./.test(host)
-    || /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-    || /^f[cd][0-9a-f]{2}:/i.test(host);
-  if (isLoopback || isPrivate) {
+  if (ipv4) {
+    isUnspecified = ipv4IsUnspecified(ipv4);
+    isLinkLocal = ipv4IsLinkLocal(ipv4);
+    isLoopback = ipv4IsLoopback(ipv4);
+    isPrivate = ipv4IsPrivate(ipv4);
+    if (isUnspecified) {
+      throw new BadRequestException(`${label} 不得指向未指定地址（0.0.0.0/::）`);
+    }
+    if (isLinkLocal) {
+      throw new BadRequestException(`${label} 不得指向链路本地/云元数据地址（169.254.0.0/16、fe80::/10）`);
+    }
+  }
+  if (isUnspecified) {
+    throw new BadRequestException(`${label} 不得指向未指定地址（0.0.0.0/::）`);
+  }
+  if (host === 'localhost' || isLoopback || isPrivate) {
+    if (process.env.STORAGE_ALLOW_PRIVATE_ENDPOINT === 'true') return;
     throw new BadRequestException(
       `${label} 指向环回/私网地址。内网 MinIO 或局域网 WebDAV 属合法部署，`
       + '请显式设置 STORAGE_ALLOW_PRIVATE_ENDPOINT=true 后重试',
@@ -408,6 +504,7 @@ export class StorageBackendsService implements OnModuleInit {
     row.updatedBy = adminId;
     const saved = await this.repo.save(row);
     await this.refresh();
+    this.registry.get(row.type)?.evictAccount?.(id);
     return this.toView(saved);
   }
 

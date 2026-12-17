@@ -3,7 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { OnEvent } from '@nestjs/event-emitter';
 import { randomUUID } from 'crypto';
 import { Readable } from 'stream';
-import { createReadStream, createWriteStream, statSync, constants as fsConstants } from 'fs';
+import { createReadStream, createWriteStream, statSync, unlinkSync, constants as fsConstants } from 'fs';
 import { promises as fsp } from 'fs';
 import { pipeline } from 'stream/promises';
 import * as path from 'path';
@@ -111,6 +111,8 @@ export class FileCacheService implements OnApplicationShutdown {
 
   /** 失效时替换记录。预热发布前复核记录身份，回滚版本的迟到预热也要跳过。 */
   private readonly cacheInvalidations = new Map<string, { rolledBackUploadVersion: number }>();
+  /** 失效记录上限（LRU 淘汰最旧条目），防止长期运行内存单调增长。 */
+  private static readonly MAX_CACHE_INVALIDATION_ENTRIES = 10_000;
   private readonly warmupTempPaths = new Set<string>();
 
   /** 最近一次缓存目录占用扫描结果（启动、定时清理与手动查询时刷新） */
@@ -1283,12 +1285,19 @@ export class FileCacheService implements OnApplicationShutdown {
     this.validateFileId(fileId);
     const rolledBackUploadVersion = options?.rolledBackUploadVersion;
     const requireCommittedRemoval = rolledBackUploadVersion !== undefined;
+    const previousRolledBackVersion = this.cacheInvalidations.get(fileId)?.rolledBackUploadVersion ?? 0;
+    this.cacheInvalidations.delete(fileId);
     this.cacheInvalidations.set(fileId, {
       rolledBackUploadVersion: Math.max(
-        this.cacheInvalidations.get(fileId)?.rolledBackUploadVersion ?? 0,
+        previousRolledBackVersion,
         rolledBackUploadVersion ?? 0,
       ),
     });
+    while (this.cacheInvalidations.size > FileCacheService.MAX_CACHE_INVALIDATION_ENTRIES) {
+      const oldest = this.cacheInvalidations.keys().next().value;
+      if (oldest === undefined) break;
+      this.cacheInvalidations.delete(oldest);
+    }
     await this.sessionCoordinator.withFileInvalidation(fileId, async () => {
       const session = this.buildSessions.get(fileId);
       if (session) {
@@ -1351,7 +1360,7 @@ export class FileCacheService implements OnApplicationShutdown {
     if (this.noCacheMode) return null;
     const cachePath = this.getCachePath(fileId);
     try {
-      return this.resolveCachedPath(fileId, cachePath, statSync(cachePath), expectedSize);
+      return this.resolveCachedPath(fileId, cachePath, statSync(cachePath), expectedSize, true);
     } catch {
       return null;
     }
@@ -1362,19 +1371,40 @@ export class FileCacheService implements OnApplicationShutdown {
     cachePath: string,
     stat: { size: number; mtimeMs: number },
     expectedSize?: number,
+    sync = false,
   ): string | null {
+    const removeCache = () => {
+      if (sync) {
+        try {
+          unlinkSync(cachePath);
+        } catch {
+          // 已不存在或无法删除时忽略
+        }
+      } else {
+        void fsp.unlink(cachePath).catch(() => {});
+      }
+    };
     if (stat.size <= 0) return null;
     if (expectedSize !== undefined && stat.size !== expectedSize) {
       this.logger.debug(`缓存大小不匹配: ${fileId} (期望 ${expectedSize}, 实际 ${stat.size})`);
+      if (this.isPinnedCache(fileId)) {
+        // 仍有在途读者：不物理删除，避免中断 Range/follower 与计数漂移
+        this.logger.debug(`缓存不匹配但仍有活跃引用，跳过删除: ${fileId}`);
+        return null;
+      }
       // 删除的同时扣减内存计数，避免缓存总量漂移
       this.diskManager.unregisterCache(fileId, stat.size);
-      void fsp.unlink(cachePath).catch(() => {});
+      removeCache();
       return null;
     }
     // 检查 TTL 是否过期（过期即删除并扣减计数，避免总量漂移）
     if (Date.now() - stat.mtimeMs > this.cacheTtlMs) {
+      if (this.isPinnedCache(fileId)) {
+        this.logger.debug(`缓存已过期但仍有活跃引用，跳过删除: ${fileId}`);
+        return null;
+      }
       this.diskManager.unregisterCache(fileId, stat.size);
-      void fsp.unlink(cachePath).catch(() => {});
+      removeCache();
       return null;
     }
     this.fileAccessMap.set(fileId, Date.now());

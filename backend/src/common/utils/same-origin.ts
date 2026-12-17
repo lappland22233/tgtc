@@ -18,12 +18,12 @@ export function assertSameOriginWrite(req: Request): void {
   if (!raw) return;
   let originHost: string | undefined;
   try {
-    originHost = new URL(raw).host;
+    originHost = new URL(raw).hostname;
   } catch {
     throw new ForbiddenException('非法的 Origin/Referer');
   }
   if (!originHost) return;
-  if (originHost === req.hostname) return;
+  if (originHost.toLowerCase() === String(req.hostname).toLowerCase()) return;
   if (isConfiguredCorsHost(originHost)) return;
   throw new ForbiddenException('跨站请求被拒绝');
 }
@@ -42,7 +42,7 @@ export function isConfiguredCorsHost(host: string): boolean {
   push(process.env.APP_URL);
   for (const origin of configured) {
     try {
-      if (new URL(origin).host === host) return true;
+      if (new URL(origin).hostname.toLowerCase() === host.toLowerCase()) return true;
     } catch {
       // 配置项非法时忽略（env-validation 已对关键项做格式校验）
     }

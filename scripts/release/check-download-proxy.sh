@@ -35,6 +35,8 @@ EXIT_PRECHECK=3
 NGINX_BIN="${TGTC_NGINX_BIN:-nginx}"
 CURL_BIN="${TGTC_CURL_BIN:-curl}"
 MIN_FREE_GB="${TGTC_MIN_FREE_GB:-5}"
+PROBE_MAX_TIME="${TGTC_PROBE_MAX_TIME:-15}"
+PROBE_MAX_FILESIZE="${TGTC_PROBE_MAX_FILESIZE:-1048576}"
 
 info() { printf '[信息] %s\n' "$*"; }
 ok() { printf '[通过] %s\n' "$*"; }
@@ -57,11 +59,57 @@ verify_nginx_text() {
 
   # 只截取 /api/bot-dl/ 所在 location 块，避免被其它 location 的同名指令误判为通过。
   # 用 index() 而非正则做定位：location 行含 `^~` 与 `/`，不同 awk 实现对转义的处理不一致。
+  # 通过大括号深度计数定位块结束（缩进 `}` 也能命中），并跳过注释行（注释里提到
+  # location /api/bot-dl/ 或 {} 不能影响提取）。
   local block
   block=$(printf '%s\n' "$text" | awk '
-    index($0, "location") > 0 && index($0, "/api/bot-dl/") > 0 { inside = 1 }
-    inside { print }
-    inside && substr($0, 1, 1) == "}" { exit }
+    function strip_comment(s,    i, c, quote, out) {
+      quote = ""
+      out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (quote == "") {
+          if (c == "#") break
+          if (c == "\"" || c == "\047") quote = c
+        } else if (c == quote) {
+          quote = ""
+        }
+        out = out c
+      }
+      return out
+    }
+    function brace_delta(s,    i, c, quote, d) {
+      quote = ""
+      d = 0
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (quote == "") {
+          if (c == "\"" || c == "\047") quote = c
+          else if (c == "{") d++
+          else if (c == "}") d--
+        } else if (c == quote) {
+          quote = ""
+        }
+      }
+      return d
+    }
+    {
+      line = strip_comment($0)
+      trimmed = line
+      sub(/^[[:space:]]+/, "", trimmed)
+      if (!inside) {
+        if (index(trimmed, "location") == 1 && index(trimmed, "/api/bot-dl/") > 0) {
+          depth = brace_delta(trimmed)
+          inside = 1
+          if (depth > 0) print trimmed
+          if (depth <= 0) exit
+        }
+        next
+      }
+      depth += brace_delta(line)
+      if (depth > 0) print line
+      if (depth <= 0) exit
+    }
   ')
   if [[ -z "$block" ]]; then
     problems+='/api/bot-dl/ location 块未找到'$'\n'
@@ -86,9 +134,22 @@ verify_nginx_text() {
   if [[ -n "$enabled_cache" ]]; then
     problems+="/api/bot-dl/ 启用了 proxy_cache（大文件下载必须关闭缓存）：${enabled_cache}"$'\n'
   fi
-  # 读超时必须大于后端 Node 空闲超时（默认 180s）
+  # 读超时必须大于后端 Node 空闲超时（默认 180s）；支持 nginx 时间单位 s/m/h/d。
   local read_timeout
-  read_timeout=$(printf '%s\n' "$directives" | grep -Eo 'proxy_read_timeout[[:space:]]+[0-9]+' | grep -Eo '[0-9]+' | head -n1 || true)
+  read_timeout=$(printf '%s\n' "$directives" \
+    | grep -Eo 'proxy_read_timeout[[:space:]]+[0-9]+[smhd]?' \
+    | awk '{
+        v = $2
+        unit = substr(v, length(v), 1)
+        if (unit ~ /^[smhd]$/) {
+          num = substr(v, 1, length(v) - 1)
+        } else {
+          unit = "s"
+          num = v
+        }
+        mult = (unit == "s") ? 1 : (unit == "m") ? 60 : (unit == "h") ? 3600 : 86400
+        last = num * mult
+      } END { if (last != "") print last }' || true)
   if [[ -z "$read_timeout" ]]; then
     problems+='/api/bot-dl/ 未显式配置 proxy_read_timeout（无法保证大于后端空闲超时）'$'\n'
   elif (( read_timeout < 200 )); then
@@ -194,7 +255,8 @@ check_http_contract() {
 
   # 1) 单区间 Range：必须 206 + Content-Range + Accept-Ranges + 强 ETag
   local headers body_size
-  headers=$("$CURL_BIN" -sS -o /dev/null -D - -H 'Range: bytes=0-0' "$TGTC_TEST_DOWNLOAD_URL" || true)
+  headers=$("$CURL_BIN" -sS --max-time "$PROBE_MAX_TIME" --max-filesize "$PROBE_MAX_FILESIZE" \
+    -o /dev/null -D - -H 'Range: bytes=0-0' "$TGTC_TEST_DOWNLOAD_URL" || true)
   if [[ -z "$headers" ]]; then
     mark_failed "Range 探针无响应：$TGTC_TEST_DOWNLOAD_URL"
     return 0
@@ -208,7 +270,8 @@ check_http_contract() {
   fi
 
   # 2) 实际取回 1 字节，确认分段长度正确（避免代理把 206 当整体响应转成 200）
-  body_size=$("$CURL_BIN" -sS -o /dev/null -w '%{size_download}' -H 'Range: bytes=0-0' "$TGTC_TEST_DOWNLOAD_URL" || echo '')
+  body_size=$("$CURL_BIN" -sS --max-time "$PROBE_MAX_TIME" --max-filesize "$PROBE_MAX_FILESIZE" \
+    -o /dev/null -w '%{size_download}' -H 'Range: bytes=0-0' "$TGTC_TEST_DOWNLOAD_URL" || echo '')
   if [[ "$body_size" == '1' ]]; then
     ok 'Range 分段体长度正确（1 字节）'
   else
@@ -216,8 +279,9 @@ check_http_contract() {
   fi
 
   # 3) If-Range 不匹配：必须忽略 Range，返回完整 200
-  headers=$("$CURL_BIN" -sS -o /dev/null -D - \
-    -H 'Range: bytes=0-0' -H 'If-Range: "tgtc-stale-version"' "$TGTC_TEST_DOWNLOAD_URL" || true)
+  # 该探针可能触发完整文件响应，必须限制时长与字节量，避免把大文件拉满。
+  headers=$("$CURL_BIN" -sS --max-time "$PROBE_MAX_TIME" --max-filesize "$PROBE_MAX_FILESIZE" \
+    -o /dev/null -D - -H 'Range: bytes=0-0' -H 'If-Range: "tgtc-stale-version"' "$TGTC_TEST_DOWNLOAD_URL" || true)
   local mismatch
   if mismatch=$(verify_probe_if_range_mismatch "$headers"); then
     ok 'If-Range 不匹配时回完整 200'

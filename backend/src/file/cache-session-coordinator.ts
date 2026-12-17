@@ -17,6 +17,7 @@
  */
 import { Logger, ServiceUnavailableException } from '@nestjs/common';
 import { Readable } from 'stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createWriteStream } from 'fs';
 import {
   DOWNLOAD_ERROR_CODES,
@@ -155,6 +156,8 @@ export interface SessionResourceLease {
  * 1MiB 把往返次数降到 1/4，且单块仍是可接受的瞬时内存（每路最多两块在飞）。
  */
 const FOLLOWER_READ_CHUNK_BYTES = 1024 * 1024;
+/** follower 声称有数据但读出 0 字节时的退避重试间隔；超过次数视为文件可见性异常。 */
+const FOLLOWER_ZERO_READ_RETRY_DELAYS_MS = [10, 25, 50];
 
 /** direct（有界滚动直通）窗口下限（字节） */
 const DIRECT_WINDOW_MIN_BYTES = 1 * 1024 * 1024;
@@ -167,7 +170,7 @@ const DIRECT_WINDOW_MIN_BYTES = 1 * 1024 * 1024;
 const DIRECT_WINDOW_MAX_BYTES = 4 * 1024 * 1024;
 
 /** direct 流释放原因（首个生效者被记录，用于解释租约何时归还） */
-type DirectReleaseReason = 'relay_completed' | 'upstream_error' | 'stream_closed' | 'caller';
+type DirectReleaseReason = 'relay_completed' | 'upstream_error' | 'stream_closed' | 'caller' | 'idle_timeout';
 
 /**
  * follower 读句柄缓存。
@@ -260,6 +263,10 @@ export class CacheSessionCoordinator {
    * 需要绝对上限的场景再显式配置。
    */
   buildTotalTimeoutMs = this.readNonNegativeTimeout('FILE_CACHE_BUILD_TOTAL_TIMEOUT_MS', 0);
+  /** 直通流首字节超时（毫秒，0 表示禁用） */
+  directFirstByteTimeoutMs = this.readNonNegativeTimeout('FILE_CACHE_DIRECT_FIRST_BYTE_TIMEOUT_MS', 210_000);
+  /** 直通流传输空闲超时（毫秒）：每收到数据即刷新 */
+  directIdleTimeoutMs = this.readPositiveTimeout('FILE_CACHE_DIRECT_IDLE_TIMEOUT_MS', 150_000);
   /** spool 宽限期显式覆盖值（测试/诊断使用；未设置时取资源协调器配置，支持热更新） */
   private spoolGraceOverrideMs: number | null = null;
   /** 领导者选举串行化锁（会话键 → 排队链尾） */
@@ -1239,11 +1246,29 @@ export class CacheSessionCoordinator {
       );
     };
 
+    const coordinator = this;
     const stream = Readable.from((async function* relay(): AsyncGenerator<Buffer> {
       let offset = 0;
+      let seenByte = false;
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+      const armTimeout = () => {
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        const ms = seenByte ? coordinator.directIdleTimeoutMs : coordinator.directFirstByteTimeoutMs;
+        if (!(ms > 0)) return;
+        timeoutTimer = setTimeout(() => {
+          coordinator.logger.warn(
+            `有界滚动缓冲直通超时（${seenByte ? '空闲' : '首字节'} ${ms}ms），释放上游: ${fileId}`,
+          );
+          release('idle_timeout');
+        }, ms);
+        timeoutTimer.unref?.();
+      };
+      armTimeout();
       try {
         for await (const raw of upstream) {
           const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+          seenByte = true;
+          armTimeout();
           const chunkStart = offset;
           offset += chunk.length;
           // 已越过请求范围末尾：停止后续读取（上游随之释放）
@@ -1261,6 +1286,7 @@ export class CacheSessionCoordinator {
         release('upstream_error');
         throw error;
       } finally {
+        if (timeoutTimer) clearTimeout(timeoutTimer);
         release('relay_completed');
       }
     })(), {
@@ -1470,6 +1496,7 @@ export class CacheSessionCoordinator {
     let pumping = false;
     let finished = false;
     let destroyed = false;
+    let zeroReadAttempts = 0;
     /**
      * 取消通道：流销毁时中止 `waitForChange` 的等待。
      *
@@ -1513,6 +1540,7 @@ export class CacheSessionCoordinator {
             return;
           }
           const limit = source.readLimit();
+          let zeroRead = false;
           if (offset < limit) {
             const available = Math.min(FOLLOWER_READ_CHUNK_BYTES, limit - offset, source.end - offset + 1);
             if (available > 0) {
@@ -1522,11 +1550,15 @@ export class CacheSessionCoordinator {
               const bytesRead = await source.readInto(buffer, offset, available);
               if (destroyed || finished) return;
               if (bytesRead > 0) {
+                zeroReadAttempts = 0;
                 offset += bytesRead;
                 // 直接把该块内存的视图交给下游（不再 Buffer.from(subarray) 复制）
                 if (!readable.push(buffer.subarray(0, bytesRead))) return; // 背压：等下一次 _read
                 continue;
               }
+              // offset < readLimit 却读到 0 字节：不能直接进入 waitForChange（其 isReady
+              // 条件 `offset < bytesWritten` 会立即成立，导致 100% CPU 忙循环与缓冲风暴）。
+              zeroRead = true;
             }
           }
           const error = source.getError();
@@ -1535,6 +1567,21 @@ export class CacheSessionCoordinator {
             finish();
             return;
           }
+          if (zeroRead) {
+            zeroReadAttempts += 1;
+            if (zeroReadAttempts > FOLLOWER_ZERO_READ_RETRY_DELAYS_MS.length) {
+              throw new Error(`follower 读取连续 ${zeroReadAttempts} 次返回 0 字节（offset=${offset}, limit=${limit}）`);
+            }
+            const waitMs = FOLLOWER_ZERO_READ_RETRY_DELAYS_MS[zeroReadAttempts - 1];
+            try {
+              await delay(waitMs, undefined, { signal: waiterAbort.signal });
+            } catch {
+              return;
+            }
+            if (destroyed || finished) return;
+            continue;
+          }
+          zeroReadAttempts = 0;
           // 没有新数据可用：等待 progress/complete/failed 事件，绝不忙轮询。
           // 传取消信号：流销毁后立即结束等待，不留悬挂的闭包与监听器
           await source.waitForChange(offset, waiterAbort.signal);
@@ -1705,11 +1752,8 @@ export class CacheSessionCoordinator {
       session.abort(upstreamAbortedError('应用关闭，缓存构建已中止'));
       session.completion.catch(() => {});
     }
-    // 等待活跃上游收尾（spool 与 build 共用租约计数）
-    const deadline = Date.now() + 3000;
-    while (this.resources.activeUpstreamCount > 0 && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
+    // 先拆除 spool 会话（销毁其上游流会同步释放活跃上游计数），再等待收尾，
+    // 避免等待循环在活跃 spool 流上空耗到 3s 截止时间。
     for (const session of this.spoolSessions.values()) {
       if (session.teardownTimer) {
         clearTimeout(session.teardownTimer);
@@ -1724,6 +1768,11 @@ export class CacheSessionCoordinator {
       session.events.removeAllListeners();
     }
     this.spoolSessions.clear();
+    // 等待活跃上游收尾（spool 与 build 共用租约计数）
+    const deadline = Date.now() + 3000;
+    while (this.resources.activeUpstreamCount > 0 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
     this.logger.log('缓存服务关闭完成');
   }
 }

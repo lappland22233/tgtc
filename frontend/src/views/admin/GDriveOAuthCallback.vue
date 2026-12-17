@@ -29,7 +29,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { useRouter } from 'vue-router';
 
 export type CallbackStatus = 'pending' | 'success' | 'error';
@@ -38,6 +38,7 @@ const router = useRouter();
 const status = ref<CallbackStatus>('pending');
 const errorMessage = ref('');
 const isPopup = ref(false);
+let autoCloseTimer: ReturnType<typeof setTimeout> | null = null;
 
 const titleText = computed(() => {
   if (status.value === 'success') return '已收到 Google Drive 授权码';
@@ -101,11 +102,19 @@ onMounted(() => {
 
   // 如果是在弹窗中打开的，1.2 秒后自动关闭
   if (isPopup.value) {
-    setTimeout(() => {
+    autoCloseTimer = setTimeout(() => {
+      autoCloseTimer = null;
       try {
         window.close();
       } catch {}
     }, 1200);
+  }
+});
+
+onUnmounted(() => {
+  if (autoCloseTimer) {
+    clearTimeout(autoCloseTimer);
+    autoCloseTimer = null;
   }
 });
 </script>

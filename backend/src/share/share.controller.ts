@@ -19,6 +19,7 @@ import { JwtOrApiKeyAuthGuard } from '../api-key/jwt-or-api-key.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { User } from '../common/entities/user.entity';
 import { getClientIp } from '../common/utils/client-ip';
+import { isSecureRequest } from '../common/utils/secure-request';
 import { sanitizePreviewContentType } from '../common/utils/preview-content-type';
 import { buildContentDisposition } from '../common/utils/content-disposition';
 import { RateLimitService } from '../common/services/rate-limit.service';
@@ -47,7 +48,7 @@ const SHARE_VISITOR_TTL_MS = 5 * 60 * 1000;
 function shareAccessCookieOptions(req: Request): CookieOptions {
   return {
     httpOnly: true,
-    secure: process.env.SECURE_COOKIE === 'true' || req.secure || req.headers['x-forwarded-proto'] === 'https',
+    secure: isSecureRequest(req),
     sameSite: 'lax',
     path: '/api/s/',
     maxAge: SHARE_ACCESS_TTL_MS,
@@ -58,7 +59,7 @@ function shareAccessCookieOptions(req: Request): CookieOptions {
 function shareVisitorCookieOptions(req: Request): CookieOptions {
   return {
     httpOnly: true,
-    secure: process.env.SECURE_COOKIE === 'true' || req.secure || req.headers['x-forwarded-proto'] === 'https',
+    secure: isSecureRequest(req),
     sameSite: 'lax',
     path: '/api/s/',
     maxAge: SHARE_VISITOR_TTL_MS,
@@ -399,6 +400,8 @@ export class ShareController {
   @Get('media/share-ticket')
   async previewShareWithMediaTicket(@Query('ticket') ticket: string, @Req() req: Request, @Res() res: Response) {
     try {
+      const ticketKey = createHash('sha256').update(typeof ticket === 'string' ? ticket : '').digest('hex');
+      await this.assertSharePreviewRateLimit(ticketKey, req);
       const payload = this.mediaTicketService.verify(ticket);
       if (payload.scope !== 'share' || payload.purpose !== 'preview') {
         throw new HttpException('媒体票据用途不匹配', HttpStatus.BAD_REQUEST);

@@ -90,17 +90,35 @@ bool is_private_or_loopback(const td::IPAddress &addr) {
   if (v6.size() != 16) {
     return false;
   }
+  auto is_private_v4 = [](td::uint32 ip) {
+    return (ip >> 24) == 0 || (ip >> 24) == 10 || (ip >> 24) == 127 || (ip >> 16) == 0xA9FE ||
+           ((ip >> 20) & 0xFFF) == 0xAC1 || (ip >> 16) == 0xC0A8;
+  };
+  const auto *raw = reinterpret_cast<const unsigned char *>(v6.data());
+  // ::ffff:a.b.c.d 与 ::a.b.c.d（已废弃形式）按内嵌 IPv4 判定，避免绕过默认私网策略。
+  bool ipv4_mapped = true;
+  for (std::size_t i = 0; i < 10; i++) {
+    if (raw[i] != 0) {
+      ipv4_mapped = false;
+      break;
+    }
+  }
+  if (ipv4_mapped && ((raw[10] == 0xff && raw[11] == 0xff) || (raw[10] == 0 && raw[11] == 0))) {
+    td::uint32 ip = (static_cast<td::uint32>(raw[12]) << 24) | (static_cast<td::uint32>(raw[13]) << 16) |
+                    (static_cast<td::uint32>(raw[14]) << 8) | static_cast<td::uint32>(raw[15]);
+    return is_private_v4(ip);
+  }
   bool all_zero_except_last = true;
   for (std::size_t i = 0; i < 15; i++) {
-    if (v6[i] != 0) {
+    if (raw[i] != 0) {
       all_zero_except_last = false;
       break;
     }
   }
-  if (all_zero_except_last && v6[15] == 1) {
+  if (all_zero_except_last && raw[15] == 1) {
     return true;  // ::1
   }
-  return (v6[0] & 0xFE) == 0xFC;  // fc00::/7
+  return (raw[0] & 0xFE) == 0xFC;  // fc00::/7
 }
 
 bool ipv4_matches(const IpPrefix &prefix, td::uint32 ip) {

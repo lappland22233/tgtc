@@ -613,7 +613,7 @@ export class FileUploadProcessor {
 
     const readyRows = await databaseQuery<Array<{ id: string }>>(
       this.fileRepository.manager,
-      'UPDATE files SET status = $1, "uploadFailureReason" = NULL, "overwriteSnapshot" = NULL WHERE id = $2 AND status IN ($3, $4) AND "uploadVersion" = $5 RETURNING id',
+      'UPDATE files SET status = $1, "uploadFailureReason" = NULL, "overwriteSnapshot" = NULL WHERE id = $2 AND status IN ($3, $4) AND "uploadVersion" = $5 AND "isDeleted" = false RETURNING id',
       ['ready', fileId, 'processing', 'error', uploadVersion],
       getDatabaseType(),
     );

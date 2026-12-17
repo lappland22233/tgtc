@@ -53,7 +53,7 @@ class FileStreamConnection final : public td::Actor {
                      bool is_completed, bool is_downloading_active);
   // Asks TDLib to (re)check the local location and download the file again; used when the local
   // copy TDLib reported as downloaded turns out to be unusable.
-  void request_file_redownload();
+  bool request_file_redownload();
   void on_file_progress(td::int64 reported_total_size, td::string local_path,
                         td::int64 download_offset, td::int64 downloaded_prefix_size,
                         bool is_completed, bool is_downloading_active);
@@ -84,9 +84,8 @@ class FileStreamConnection final : public td::Actor {
   bool download_completed_ = false;
   bool first_byte_sent_ = false;
   bool completed_ok_ = false;
-  // Set once this stream has asked TDLib to re-download its file, so a file that can never become
-  // available does not make the stream re-request the download over and over again.
-  bool redownload_requested_ = false;
+  // Number of re-download requests sent for this stream (bounded, see FileStreamRecovery.h).
+  int redownload_requests_ = 0;
   td::int64 pending_write_offset_ = -1;
   td::int64 pending_write_size_ = 0;
   bool finished_ = false;

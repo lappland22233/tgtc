@@ -89,21 +89,22 @@ export class AuthService {
     // 邮箱规范化（小写 + 去空白），与登录查找约定保持一致，避免大小写差异导致重复账户/验证码错配
     const email = registerDto.email.toLowerCase().trim();
 
-    const existingUser = await this.userRepository.findOne({
-      where: { email },
-    });
-
-    if (existingUser) {
-      throw new BadRequestException('该邮箱已被注册');
-    }
-
-    // 检查是否允许注册（超级管理员注册后，注册功能默认关闭）
+    // 注册开关与邮箱查重顺序：先检查是否允许注册，避免在注册关闭时通过
+    // “该邮箱已被注册” 与 “注册功能已关闭” 的差异枚举已存在邮箱。
     const registrationEnabled = await this.getConfigValue('REGISTRATION_ENABLED', 'false');
     if (registrationEnabled !== 'true') {
       const userCount = await this.userRepository.count();
       if (userCount > 0) {
         throw new BadRequestException('注册功能已关闭，请联系管理员');
       }
+    }
+
+    const existingUser = await this.userRepository.findOne({
+      where: { email },
+    });
+
+    if (existingUser) {
+      throw new BadRequestException('该邮箱已被注册');
     }
 
     // 检查是否需要邮箱验证码
@@ -369,17 +370,15 @@ export class AuthService {
       throw new BadRequestException('邮箱验证码功能未开启');
     }
 
-    // 注册发送验证码前必须完成 Turnstile 服务端校验；重置密码流程保持原有行为。
-    if (type === 'register') {
-      const turnstileEnabled = await this.getConfigValue('TURNSTILE_ENABLED', 'false');
-      if (turnstileEnabled === 'true') {
-        const configuredHostnames = (await this.getConfigValue('TURNSTILE_HOSTNAMES', process.env.TURNSTILE_HOSTNAMES || ''))
-          .split(',')
-          .map((hostname) => hostname.trim().toLowerCase())
-          .filter(Boolean);
-        if (!(await this.turnstileService.verify(sendCodeDto.turnstileToken, 'register', configuredHostnames))) {
-          throw new BadRequestException('安全校验失败，请刷新页面后重试');
-        }
+    // 验证码发送必须完成 Turnstile 服务端校验（注册与重置密码一致，避免重置入口绕过）。
+    const turnstileEnabled = await this.getConfigValue('TURNSTILE_ENABLED', 'false');
+    if (turnstileEnabled === 'true') {
+      const configuredHostnames = (await this.getConfigValue('TURNSTILE_HOSTNAMES', process.env.TURNSTILE_HOSTNAMES || ''))
+        .split(',')
+        .map((hostname) => hostname.trim().toLowerCase())
+        .filter(Boolean);
+      if (!(await this.turnstileService.verify(sendCodeDto.turnstileToken, type, configuredHostnames))) {
+        throw new BadRequestException('安全校验失败，请刷新页面后重试');
       }
     }
 
@@ -399,10 +398,10 @@ export class AuthService {
     }
 
     const user = await this.userRepository.findOne({ where: { email } });
-    // 统一模糊化错误响应：无论邮箱是否已注册，均返回相同文案，
-    // 避免攻击者通过差异化错误消息枚举有效邮箱（保留 400 行为以维持原有限流/流程）
+    // 枚举防护：邮箱是否可用不通过响应状态差异暴露。存在性不匹配时按同一成功响应返回
+    // （不生成验证码、不发邮件）；后续注册/重置步骤仍会执行各自校验。
     if ((type === 'register' && user) || (type === 'reset_password' && !user)) {
-      throw new BadRequestException('当前邮箱暂无法发送验证码，请核对邮箱后重试');
+      return;
     }
 
     // 限流检查：同一邮箱 60 秒内只能发送一次

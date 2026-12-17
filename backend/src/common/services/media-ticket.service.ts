@@ -42,7 +42,7 @@ export class MediaTicketService {
     let payload: MediaTicketPayload;
     try {
       const [ivPart, encryptedPart, tagPart] = parts;
-      const decipher = createDecipheriv('aes-256-gcm', this.key, Buffer.from(ivPart, 'base64url'));
+      const decipher = createDecipheriv('aes-256-gcm', this.key, Buffer.from(ivPart, 'base64url'), { authTagLength: 16 });
       decipher.setAuthTag(Buffer.from(tagPart, 'base64url'));
       const plain = Buffer.concat([
         decipher.update(Buffer.from(encryptedPart, 'base64url')),

@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, ForbiddenException, Get, Param, Post, Put, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, ForbiddenException, Get, Header, Param, Post, Put, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { User, UserRole } from '../common/entities/user.entity';
@@ -72,6 +72,8 @@ export class ApiKeyController {
 
   /** 所有者重显完整明文（响应禁止缓存；仅登录会话） */
   @Get(':id/reveal')
+  @Header('Cache-Control', 'no-store, no-cache, must-revalidate')
+  @Header('Pragma', 'no-cache')
   async reveal(@Param('id') id: string, @CurrentUser() user: User) {
     const result = await this.apiKeyService.reveal(user, id);
     return { key: result.key };

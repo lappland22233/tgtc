@@ -15,6 +15,7 @@ import { validateEnv } from './config/env-validation';
 import { evaluateDeploymentPreflight } from './config/deployment-preflight';
 import { FileLogger } from './common/file-logger';
 import { isLegacyEncrypted } from './common/utils/crypto.util';
+import { sanitizeUrlForLog } from './common/utils/sensitive-data';
 
 async function bootstrap() {
   const fileLogger = new FileLogger();
@@ -234,7 +235,7 @@ async function bootstrap() {
         }
         return;
       }
-      const safeUrl = ((req.originalUrl || req.url || '/').split('#')[0] ?? '/');
+      const safeUrl = sanitizeUrlForLog(req.originalUrl || req.url || '/');
       const detail = err instanceof Error ? err.message : String(err);
       logger.error(`[Express 中间件异常] ${req.method} ${safeUrl}: ${detail}`);
       res.status(500).json({ code: 500, message: '服务器内部错误', data: null });

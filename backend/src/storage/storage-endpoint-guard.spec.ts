@@ -57,6 +57,17 @@ describe('assertEndpointNotInternal（C-06）', () => {
     expect(() => assertEndpointNotInternal('https://minio.example.com:9000', '端点')).not.toThrow();
   });
 
+  it.each([
+    'http://[::ffff:127.0.0.1]:9000',
+    'http://[::ffff:169.254.169.254]/',
+    'http://0.0.0.0:9000',
+    'http://[::]:9000',
+    'http://[fe81::1]:9000',
+  ])('补齐 IPv4-mapped / 未指定 / 完整链路本地段：%s', (url) => {
+    delete process.env.STORAGE_ALLOW_PRIVATE_ENDPOINT;
+    expect(() => assertEndpointNotInternal(url, '端点')).toThrow(BadRequestException);
+  });
+
   it('非法 URL 抛 BadRequest 而不是让 URL 构造异常冒泡', () => {
     expect(() => assertEndpointNotInternal('not-a-url', '端点')).toThrow(BadRequestException);
   });

@@ -141,7 +141,7 @@ export class ExportService {
       if (/^[=+\-@\t\r]/.test(s)) {
         s = `'${s}`;
       }
-      return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
+      return s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r') ? `"${s.replace(/"/g, '""')}"` : s;
     };
     return [
       '\uFEFF' + headers.join(','), // BOM for Excel UTF-8 compatibility

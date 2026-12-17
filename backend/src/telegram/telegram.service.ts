@@ -7,7 +7,7 @@ import { constants, promises as fs } from 'fs';
 import type { FileHandle } from 'fs/promises';
 import * as path from 'path';
 import FormData from 'form-data';
-import { readTelegramRetryAfter, TelegramFileNotFoundError, TelegramRateLimitError, TelegramRequestRejectedError, TelegramStreamPathError, classifyDegradableFields } from './telegram.errors';
+import { classifyDegradableFields, readTelegramErrorBody, readTelegramRetryAfter, TelegramFileNotFoundError, TelegramRateLimitError, TelegramRequestRejectedError, TelegramStreamPathError } from './telegram.errors';
 import type { TelegramSendMessageResult, TelegramTextSendOptions, TelegramUpdate } from './telegram.types';
 
 interface TelegramMedia {
@@ -243,10 +243,20 @@ export class TelegramService {
         // 在所有分支前记录安全摘要，便于区分 ECONNREFUSED、超时、连接重置和 HTTP 错误。
         this.redactError(error);
         const axiosError = error && typeof error === 'object'
-          ? error as { response?: { status?: number; data?: { description?: string; parameters?: { retry_after?: number } } }; message?: string; code?: string; config?: { url?: string } }
+          ? error as { response?: { status?: number; data?: { description?: string; parameters?: { retry_after?: number } }; headers?: Record<string, unknown> }; message?: string; code?: string; config?: { url?: string } }
           : undefined;
         const status = axiosError?.response?.status;
-        const description = axiosError?.response?.data?.description || '';
+        // 流式端点的错误体是 Readable：先按字节上限/超时解析一次，供下方全部状态分支
+        // 使用同一份 JSON；流本体在解析函数内无条件 destroy，避免 socket/缓冲区泄漏。
+        let errorBody: Record<string, unknown> | null = null;
+        if (axiosError?.response) {
+          const rawBody = axiosError.response.data;
+          errorBody = await readTelegramErrorBody(axiosError.response);
+          if (rawBody instanceof Readable) {
+            (axiosError.response as { data?: unknown }).data = errorBody ?? {};
+          }
+        }
+        const description = typeof errorBody?.description === 'string' ? errorBody.description : '';
         const errorCode = axiosError?.code || 'UNKNOWN';
         const errorErrno = axiosError && 'errno' in axiosError ? String((axiosError as { errno?: unknown }).errno ?? '') : '';
         const errorSyscall = axiosError && 'syscall' in axiosError ? String((axiosError as { syscall?: unknown }).syscall ?? '') : '';
@@ -718,6 +728,14 @@ export class TelegramService {
   async getFile(file_id: string): Promise<Buffer> {
     const fileInfo = await this.getFileInfo(file_id);
     const filePath = fileInfo.file_path;
+    // 整文件读入内存的上限：远程 arraybuffer 与本地 readFile 同样受限，防止大文件 OOM。
+    const configuredMax = Number(process.env.TELEGRAM_GET_FILE_MAX_BYTES);
+    const maxBytes = Number.isSafeInteger(configuredMax) && configuredMax > 0
+      ? configuredMax
+      : 512 * 1024 * 1024;
+    if (typeof fileInfo.file_size === 'number' && fileInfo.file_size > maxBytes) {
+      throw new Error(`文件过大（${fileInfo.file_size} 字节），请使用流式下载接口`);
+    }
 
     // 远程路径穿越校验
     if (!this.isLocalPath(filePath) && (filePath.includes('..') || filePath.includes('\\'))) {
@@ -728,8 +746,13 @@ export class TelegramService {
     if (this.isLocalPath(filePath)) {
       const handle = await this.openLocalFile(filePath);
       try {
+        const stat = await handle.stat();
+        if (stat.size > maxBytes) {
+          throw new Error(`文件过大（${stat.size} 字节），请使用流式下载接口`);
+        }
         return await handle.readFile();
-      } catch {
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith('文件过大')) throw error;
         throw new Error('本地文件读取失败');
       } finally {
         await handle.close();
@@ -742,6 +765,8 @@ export class TelegramService {
       () => axios.get(fileUrl, {
         responseType: 'arraybuffer',
         timeout: 5 * 60 * 1000,
+        maxContentLength: maxBytes,
+        maxBodyLength: maxBytes,
       }),
       'getFile',
     );

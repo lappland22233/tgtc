@@ -1,7 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { InjectRepository, InjectDataSource } from '@nestjs/typeorm';
 import { Repository, DataSource } from 'typeorm';
-import * as bcrypt from 'bcryptjs';
+import { comparePassword, hashPassword } from '../common/utils/bcrypt-pool';
 import { User, UserRole } from '../common/entities/user.entity';
 import { File } from '../common/entities/file.entity';
 import { Folder } from '../common/entities/folder.entity';
@@ -101,7 +101,7 @@ export class UserService {
       role = UserRole.USER;
     }
 
-    const hashedPassword = await bcrypt.hash(data.password, BCRYPT_ROUNDS);
+    const hashedPassword = await hashPassword(data.password, BCRYPT_ROUNDS);
 
     const user = this.userRepository.create({
       email,
@@ -317,12 +317,12 @@ export class UserService {
       throw new NotFoundException('用户不存在');
     }
 
-    const isOldPasswordValid = await bcrypt.compare(oldPassword, user.password);
+    const isOldPasswordValid = await comparePassword(oldPassword, user.password);
     if (!isOldPasswordValid) {
       throw new BadRequestException('原密码错误');
     }
 
-    const hashedPassword = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
+    const hashedPassword = await hashPassword(newPassword, BCRYPT_ROUNDS);
     // 同步更新 passwordUpdatedAt：该字段用于 JWT 吊销检测，
     // 改密后使旧 token 失效（如账号被盗后改密可立即踢下旧会话）。
     await this.userRepository.update(id, {
