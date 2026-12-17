@@ -1208,11 +1208,42 @@ export class CacheSessionCoordinator {
       bytes: options?.expectedSize,
     });
     let upstream: Readable;
+    let pendingFetch: Promise<{ stream: Readable; info: { file_size: number } }> | undefined;
+    let fetchTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let fetchAbortListener: (() => void) | undefined;
     try {
-      upstream = (await fetchFn()).stream;
+      pendingFetch = fetchFn();
+      const firstByteMs = this.directFirstByteTimeoutMs;
+      const raceList: Array<Promise<{ stream: Readable; info: { file_size: number } }>> = [pendingFetch];
+      if (firstByteMs > 0) {
+        raceList.push(new Promise<never>((_, reject) => {
+          fetchTimeoutTimer = setTimeout(() => {
+            reject(upstreamTimeoutError(`直通流等待上游首字节超时（${firstByteMs}ms）`));
+          }, firstByteMs);
+          fetchTimeoutTimer.unref?.();
+        }));
+      }
+      if (options?.signal) {
+        raceList.push(new Promise<never>((_, reject) => {
+          if (options.signal!.aborted) {
+            reject(upstreamAbortedError('直通流请求已取消'));
+            return;
+          }
+          fetchAbortListener = () => reject(upstreamAbortedError('直通流请求已取消'));
+          options.signal!.addEventListener('abort', fetchAbortListener, { once: true });
+        }));
+      }
+      upstream = (await Promise.race(raceList)).stream;
     } catch (error) {
       lease.release();
+      // fetchFn 不支持 signal：超时/取消后它仍可能在稍后返回流，必须销毁避免连接泄漏。
+      if (pendingFetch) {
+        void pendingFetch.then((res) => res.stream.destroy()).catch(() => {});
+      }
       throw error;
+    } finally {
+      if (fetchTimeoutTimer) clearTimeout(fetchTimeoutTimer);
+      if (fetchAbortListener) options?.signal?.removeEventListener('abort', fetchAbortListener);
     }
 
     this.logger.log(

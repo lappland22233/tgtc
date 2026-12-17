@@ -30,6 +30,7 @@ describe('assertEndpointNotInternal（C-06）', () => {
     'http://127.0.0.1:9000',
     'http://localhost:9000',
     'http://[::1]:9000',
+    'http://[::ffff:10.0.0.1]:9000',
     'http://10.0.0.5:9000',
     'http://192.168.1.10:9000',
     'http://172.16.0.1:9000',
@@ -59,11 +60,14 @@ describe('assertEndpointNotInternal（C-06）', () => {
 
   it.each([
     'http://[::ffff:127.0.0.1]:9000',
+    'http://[::ffff:10.0.0.1]:9000',
     'http://[::ffff:169.254.169.254]/',
     'http://0.0.0.0:9000',
     'http://[::]:9000',
     'http://[fe81::1]:9000',
-  ])('补齐 IPv4-mapped / 未指定 / 完整链路本地段：%s', (url) => {
+    'http://127.0.0.1.:9000',
+    'http://localhost.:9000',
+  ])('补齐 IPv4-mapped / 未指定 / 完整链路本地段 / FQDN 尾点：%s', (url) => {
     delete process.env.STORAGE_ALLOW_PRIVATE_ENDPOINT;
     expect(() => assertEndpointNotInternal(url, '端点')).toThrow(BadRequestException);
   });

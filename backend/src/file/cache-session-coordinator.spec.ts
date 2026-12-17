@@ -597,4 +597,30 @@ describe('CacheSessionCoordinator direct 直通流（字节模式与窗口约束
     await new Promise((resolve) => setImmediate(resolve));
     expect(releaseLease).toHaveBeenCalledTimes(1);
   });
+
+  it('fetch 建连/等响应头卡住时受首字节超时约束并释放上游租约', async () => {
+    const releaseLease = jest.fn();
+    jest.spyOn(resources, 'acquireUpstreamSlot').mockResolvedValue({
+      id: 'lease-timeout',
+      weight: 1,
+      active: true,
+      release: releaseLease,
+    } as never);
+    coordinator.directFirstByteTimeoutMs = 20;
+    const lateStream = upstreamOf(makePayload(16));
+    let resolveFetch!: (value: { stream: Readable; info: { file_size: number } }) => void;
+    const fetchFn = jest.fn(() => new Promise<{ stream: Readable; info: { file_size: number } }>((resolve) => {
+      resolveFetch = resolve;
+    }));
+
+    await expect(coordinator.getDirectStream('direct-fetch-timeout', fetchFn, 0, undefined))
+      .rejects.toThrow('首字节超时');
+    expect(releaseLease).toHaveBeenCalledTimes(1);
+
+    // 超时后迟到的上游流必须被销毁，避免连接泄漏
+    resolveFetch({ stream: lateStream, info: { file_size: 16 } });
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(lateStream.destroyed).toBe(true);
+  });
 });

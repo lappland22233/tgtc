@@ -91,7 +91,8 @@ export interface StorageBackendView {
  * 另行固定解析结果才能彻底关闭。
  */
 /** 解析 IPv4 点为 4 个八位组；非法返回 null */
-function parseIpv4Literal(host: string): number[] | null {
+function parseIpv4Literal(rawHost: string): number[] | null {
+  const host = rawHost.replace(/^\[|\]$/g, '');
   const parts = host.split('.');
   if (parts.length !== 4) return null;
   const octets: number[] = [];
@@ -105,7 +106,8 @@ function parseIpv4Literal(host: string): number[] | null {
 }
 
 /** 展开 IPv6 字面量（含 :: 压缩，URL 已转为小写压缩形式）为 8 个 16-bit 组 */
-function parseIpv6Literal(host: string): number[] | null {
+function parseIpv6Literal(rawHost: string): number[] | null {
+  const host = rawHost.replace(/^\[|\]$/g, '');
   if (!host.includes(':')) return null;
   const [left, right, extra] = host.split('::');
   if (extra !== undefined) return null;
@@ -158,6 +160,8 @@ export function assertEndpointNotInternal(rawUrl: string, label: string): void {
   } catch {
     throw new BadRequestException(`${label} 不是合法 URL`);
   }
+  // FQDN 尾点等价于不带尾点（127.0.0.1. / localhost. 仍会解析到同一地址），先归一化
+  host = host.replace(/\.+$/, '');
   const metadataHosts = new Set(['metadata.google.internal', 'metadata', 'instance-data']);
   if (metadataHosts.has(host)) {
     throw new BadRequestException(`${label} 不得指向云元数据服务`);

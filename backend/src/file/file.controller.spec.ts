@@ -50,6 +50,43 @@ describe('FileController download-link 路由（P1-10 CSRF 回归）', () => {
         assertSameOriginWrite(makeRequest({ origin: 'not-a-url' }, 'files.example.com')),
       ).toThrow(ForbiddenException);
     });
+
+    it('非默认端口同源放行；同主机不同端口拒绝（403）', () => {
+      expect(() =>
+        assertSameOriginWrite(makeRequest({
+          origin: 'https://files.example.com:8443',
+          host: 'files.example.com:8443',
+        }, 'files.example.com')),
+      ).not.toThrow();
+      expect(() =>
+        assertSameOriginWrite(makeRequest({
+          origin: 'https://files.example.com:8443',
+          host: 'files.example.com:3000',
+        }, 'files.example.com')),
+      ).toThrow(ForbiddenException);
+    });
+
+    it('CORS 白名单按 host:port 精确匹配，不同端口不视为同源', () => {
+      const original = process.env.CORS_ORIGINS;
+      process.env.CORS_ORIGINS = 'http://localhost:5173';
+      try {
+        expect(() =>
+          assertSameOriginWrite(makeRequest({
+            origin: 'http://localhost:5173',
+            host: 'localhost:3000',
+          }, 'localhost')),
+        ).not.toThrow();
+        expect(() =>
+          assertSameOriginWrite(makeRequest({
+            origin: 'http://localhost:5174',
+            host: 'localhost:3000',
+          }, 'localhost')),
+        ).toThrow(ForbiddenException);
+      } finally {
+        if (original === undefined) delete process.env.CORS_ORIGINS;
+        else process.env.CORS_ORIGINS = original;
+      }
+    });
   });
 });
 
