@@ -2,16 +2,20 @@ import { IsString, MaxLength, IsOptional, IsUUID, IsBoolean, IsNotEmpty, Matches
 import { Transform as ClassTransform } from 'class-transformer';
 
 /**
- * 文件夹名称合法字符集：字母（含中文）/数字/连接符标点（下划线等）/空格/半角点/半角连字符，
- * 全角空格\u3000、全角点\uFF0E，以及半角括号 ( ) [ ] { } 与 @ # % $ &
- * 及其对应全角形式 \uFF08\uFF09 \uFF3B\uFF3D \uFF5B\uFF5D \uFF20 \uFF03 \uFF05 \uFF04 \uFF06。
- * 封堵 `/ \ : * ? " < > |` 等路径穿越与 Windows 非法字符。
- * 保留名称（'.'/'..'/CON 等设备名）能通过字符集校验，由服务层 assertFolderNameAllowed 拒绝。
- * 注意：@Matches 校验的是 class-transformer 处理后的值，下方 Transform 已先 trim，
+ * 名称最小黑名单（不再使用字符白名单）：整串匹配不含以下禁止字符即通过。
+ * - `<` `>` `"` `'`：HTML/脚本敏感字符，保留为显式防 XSS 注入约束；
+ * - `:` `*` `?` `|` `"` `<` `>`：Windows 非法文件名字符（下载落盘/压缩导出兼容）；
+ * - `/` `\`：路径分隔符，防路径穿越与跨平台兼容；
+ * - 控制字符（\u0000-\u001F 含 \t \n \r、\u007F）：防响应头/日志注入。
+ * 其余字符一律允许（emoji、Unicode 标点、`; + ! ~` 等）。
+ * 保留名称（'.'/'..' 与 Windows 设备名 CON/PRN/AUX/NUL/COM1-9/LPT1-9）
+ * 能通过字符集校验，由服务层 assertFolderNameAllowed 拒绝。
+ * 注意：@Matches 要求 test() 返回 true，故使用否定字符类的整串匹配（^[^...]*$）；
+ * @Matches 校验的是 class-transformer 处理后的值，下方 Transform 已先 trim，
  * 故首尾空格不会误伤也不会漏检。
- * 此正则必须与前端 frontend/src/utils/folder-name.ts 的 FOLDER_NAME_WHITELIST 逐字符一致。
+ * 禁止字符集必须与前端 frontend/src/utils/folder-name.ts 的 FOLDER_NAME_FORBIDDEN_CHARS 逐字符一致。
  */
-const FOLDER_NAME_PATTERN = /^[\p{L}\p{N}\p{Pc} .\-()\[\]{}@#%$&\u3000\uFF0E\uFF08\uFF09\uFF3B\uFF3D\uFF5B\uFF5D\uFF20\uFF03\uFF05\uFF04\uFF06]+$/u;
+const FOLDER_NAME_PATTERN = /^[^\u0000-\u001F\u007F<>"'\/\\:*?|]*$/;
 const FOLDER_NAME_MESSAGE = '文件夹名称包含非法字符';
 
 export class CreateFolderDto {
@@ -54,9 +58,9 @@ export class MoveFileDto {
 export class RenameFileDto {
   /**
    * 新的文件显示名（originalName）。
-   * G6-11：与文件夹名一致的白名单（封堵 `/ \ : * ? " < > |` 等路径穿越与
-   * Windows 非法字符），杜绝通过重命名在下载/打包出口注入非法字符（zip-slip 面）。
-   * 文件名同样可能作为下载文件名或打包条目名使用，故采用同一套严格字符集。
+   * 与文件夹名共用同一最小黑名单：拦截 `< > " '`（防 XSS 注入）、`: * ? |`（Windows
+   * 非法文件名字符，防下载落盘/压缩导出失败）、`/ \`（路径穿越）与控制字符（防响应头注入）；
+   * 其余字符（emoji、`; + ! ~` 等）允许。
    */
   @IsString()
   @IsNotEmpty({ message: '文件名不能为空' })

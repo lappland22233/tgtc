@@ -27,6 +27,7 @@ import { ref, reactive, watch } from 'vue';
 import MessagePlugin from '@/utils/message';
 import { getErrorMessage } from '@/utils/error';
 import { useFolderStore, type Folder } from '../../stores/folders';
+import { validateFolderSegment } from '../../utils/folder-name';
 
 const props = defineProps<{
   visible: boolean;
@@ -46,6 +47,13 @@ const rules = {
   name: [
     { required: true, message: '请输入文件夹名称', type: 'error' as const },
     { max: 255, message: '文件夹名称不能超过 255 个字符', type: 'error' as const },
+    {
+      // 与创建对话框共用文件夹段校验：拦截禁止字符（含 HTML 敏感字符与 Windows 非法字符）、保留名 '.' / '..' 与 Windows 设备名
+      validator: (val: string) => {
+        const reason = validateFolderSegment(val);
+        return reason ? { result: false, message: reason } : { result: true, message: '' };
+      },
+    },
   ],
 };
 

@@ -5,7 +5,7 @@
  * - renameFolder 曾在事务外读实体、事务内整实体 save()。陈旧快照会把并发软删写入的
  *   isDeleted / deleteScheduledAt 与并发移动写入的 parentId 一并回写 —— 表现为
  *   「已进回收站的目录被重命名复活」或「并发移动被回滚到旧父级」。
- * - renameFile 曾只做 DTO 字符白名单，未过保留名/设备名拦截，可命名 `..` / `CON.txt`，
+ * - renameFile 曾只做 DTO 字符校验，未过保留名/设备名拦截，可命名 `..` / `CON.txt`，
  *   下载落盘与 Content-Disposition 在 Windows 上不可用。
  */
 import 'reflect-metadata';
@@ -119,6 +119,14 @@ describe('renameFile 保留名拦截（B-07）', () => {
     await expect(service.renameFile(ownerId, fileId, { newOriginalName: name } as any))
       .rejects.toBeInstanceOf(BadRequestException);
     expect(fileUpdate).not.toHaveBeenCalled();
+  });
+
+  it('放行 emoji 等非 Windows 保留字符的正常名称', async () => {
+    const { service, fileUpdate } = makeService();
+
+    await service.renameFile(ownerId, fileId, { newOriginalName: '🎉 报告.pptx' } as any);
+
+    expect(fileUpdate).toHaveBeenCalledWith(fileId, { originalName: '🎉 报告.pptx' });
   });
 
   it('合法名称正常重命名，且只写 originalName 字段', async () => {
