@@ -1,35 +1,35 @@
 /**
  * 文件夹名称 / 相对路径段校验工具。
  *
- * 用于"上传文件夹"入队前逐段校验目录名，避免把非法目录名提交给后端。
- * 校验规则同时覆盖 Windows / Linux 文件系统的保留字符与保留名称。
+ * 用于"上传文件夹"入队前逐段校验目录名、以及新建/重命名文件夹对话框的前端预校验。
+ * 规则为最小安全黑名单：仅拦截 HTML/脚本敏感字符、路径分隔符与控制字符，以及保留名 '.' / '..'；
+ * 其余字符（emoji、Unicode 标点、`: * ? |` 等）一律允许。
  */
 
 /**
- * 白名单：字母（含中日韩等 Unicode 字母）、数字、连接符标点（下划线等）、
- * 空格、点、连字符，以及全角空格 \u3000 与全角点 \uFF0E；
- * 另允许半角括号 ( ) [ ] { } 与 @ # % $ &，及其对应全角形式
- * \uFF08\uFF09 \uFF3B\uFF3D \uFF5B\uFF5D \uFF20 \uFF03 \uFF05 \uFF04 \uFF06。
- * 注意：与后端 backend/src/folder/folder.dto.ts 的 FOLDER_NAME_PATTERN 逐字符保持一致。
+ * 禁止字符（最小黑名单）：
+ * - `<` `>` `"` `'`：HTML/脚本敏感字符（保留为防 XSS 注入约束）；
+ * - `/` `\`：路径分隔符；
+ * - 控制字符 \u0000-\u001F（含 \t \n \r）与 \u007F：防响应头/日志注入。
+ * 注意：与后端 backend/src/folder/folder.dto.ts 的 FOLDER_NAME_PATTERN 禁止字符集逐字符保持一致
+ * （后端为 @Matches 的整串否定匹配 ^[^...]*$）。
  */
-export const FOLDER_NAME_WHITELIST =
-  /^[\p{L}\p{N}\p{Pc} .\-()\[\]{}@#%$&\u3000\uFF0E\uFF08\uFF09\uFF3B\uFF3D\uFF5B\uFF5D\uFF20\uFF03\uFF05\uFF04\uFF06]+$/u;
+export const FOLDER_NAME_FORBIDDEN_CHARS = /[\u0000-\u001F\u007F<>"'\/\\]/;
 
-/** 黑名单：Windows 文件名保留字符（<>:"/\|?*） */
-export const FOLDER_NAME_BLACKLIST_CHARS = /[<>:"/\\|?*]/;
-
-/** 特殊保留名称（精确匹配，一律拒绝） */
+/** 特殊保留名称（精确匹配，一律拒绝，防路径穿越） */
 export const RESERVED_FOLDER_NAMES = ['.', '..'];
 
-/** Windows 保留设备名前缀（不区分大小写、忽略扩展名，如 con.txt 也拒绝） */
-export const WINDOWS_RESERVED_DEVICE_NAMES = [
-  'CON', 'PRN', 'AUX', 'NUL',
-  'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
-  'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
-];
-
-/** 单个目录段的最大长度（与后端/常见文件系统 255 限制对齐） */
+/** 单个目录段的最大长度（与后端 255 限制对齐） */
 export const MAX_FOLDER_SEGMENT_LENGTH = 255;
+
+/** 将命中的禁止字符格式化为可读文案（控制字符显示为 \uXXXX 转义） */
+function describeForbiddenChar(c: string): string {
+  const code = c.charCodeAt(0);
+  if (code <= 0x1f || code === 0x7f) {
+    return `"\\u${code.toString(16).toUpperCase().padStart(4, '0')}"`;
+  }
+  return `"${c}"`;
+}
 
 /**
  * 校验单个目录段名称。
@@ -51,20 +51,9 @@ export function validateFolderSegment(name: string): string | null {
   }
 
   // 显式黑名单字符：给出精确提示（逐个列出命中的非法字符）
-  const badChars = [...new Set(name.match(new RegExp(FOLDER_NAME_BLACKLIST_CHARS.source, 'g')) ?? [])];
+  const badChars = [...new Set(name.match(new RegExp(FOLDER_NAME_FORBIDDEN_CHARS.source, 'g')) ?? [])];
   if (badChars.length > 0) {
-    return `目录名包含非法字符：${badChars.map((c) => `"${c}"`).join(' ')}`;
-  }
-
-  // Windows 保留设备名：不区分大小写、忽略扩展名（如 con.txt）
-  const baseName = name.split('.')[0].toUpperCase();
-  if (WINDOWS_RESERVED_DEVICE_NAMES.includes(baseName)) {
-    return `不允许使用保留名称 "${name}"（Windows 保留设备名）`;
-  }
-
-  // 白名单兜底：不在允许字符集内则拒绝
-  if (!FOLDER_NAME_WHITELIST.test(name)) {
-    return `目录名 "${name}" 包含不支持的字符`;
+    return `目录名包含非法字符：${badChars.map(describeForbiddenChar).join(' ')}`;
   }
 
   return null;
