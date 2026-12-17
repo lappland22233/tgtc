@@ -22,8 +22,14 @@ describe('validateFolderSegment - 最小安全黑名单', () => {
     expect(validateFolderSegment('a'.repeat(MAX_FOLDER_SEGMENT_LENGTH + 1))).toContain('255');
   });
 
-  it.each(['<', '>', '"', "'", '/', '\\'])('拒绝 HTML 敏感字符或路径分隔符 %s', (ch) => {
+  it.each(['<', '>', '"', "'", '/', '\\', ':', '*', '?', '|'])('拒绝 HTML 敏感字符、Windows 非法字符或路径分隔符 %s', (ch) => {
     expect(validateFolderSegment(`a${ch}b`)).toContain('非法字符');
+  });
+
+  it('拒绝 Windows 保留设备名（不区分大小写、忽略扩展名）', () => {
+    for (const name of ['CON', 'con', 'CON.txt', 'NUL', 'aux.pdf', 'COM1', 'lpt9.bak']) {
+      expect(validateFolderSegment(name)).toContain('Windows 保留设备名');
+    }
   });
 
   it('拒绝控制字符（\\n \\t NUL DEL），并转义展示', () => {
@@ -33,20 +39,14 @@ describe('validateFolderSegment - 最小安全黑名单', () => {
     expect(validateFolderSegment('a\u007Fb')).toContain('\\u007F');
   });
 
-  it('放行原白名单之外的字符：emoji、Unicode 标点与 : * ? | ; + ! ~', () => {
+  it('放行原白名单之外的字符：emoji、Unicode 标点与 ; + ! ~', () => {
     for (const name of [
       '🎉 测试 (2026)',
       '📁【重要】资料',
-      'a:b',
-      'a*b',
-      'a|b',
-      'a?b',
       'a;b',
       'a+b',
       'a!b',
       'a~b',
-      'CON.txt',
-      'NUL',
       '……—–「」',
     ]) {
       expect(validateFolderSegment(name)).toBeNull();
@@ -61,7 +61,8 @@ describe('validateFolderSegment - 最小安全黑名单', () => {
 
   it('禁止字符正则与规则一致（用于前后端同步核对）', () => {
     expect(FOLDER_NAME_FORBIDDEN_CHARS.test('a<b')).toBe(true);
-    expect(FOLDER_NAME_FORBIDDEN_CHARS.test('a:b')).toBe(false);
+    expect(FOLDER_NAME_FORBIDDEN_CHARS.test('a:b')).toBe(true);
+    expect(FOLDER_NAME_FORBIDDEN_CHARS.test('a;b')).toBe(false);
   });
 });
 

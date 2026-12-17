@@ -201,7 +201,7 @@ describe('FolderService - 特殊保留名称校验', () => {
   });
 
   it('createFolder 拒绝 ".."（防路径穿越）', async () => {
-    await expect(service.createFolder(ownerId, { name: '..' })).rejects.toThrow('名称不能为 "." 或 ".."');
+    await expect(service.createFolder(ownerId, { name: '..' })).rejects.toThrow('名称不允许使用保留名称');
     expect(folderRepo.findOne).not.toHaveBeenCalled();
     expect(folderRepo.save).not.toHaveBeenCalled();
   });
@@ -211,17 +211,17 @@ describe('FolderService - 特殊保留名称校验', () => {
     expect(folderRepo.save).not.toHaveBeenCalled();
   });
 
-  it('createFolder 放行 Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9 限制已放开）', async () => {
+  it('createFolder 拒绝 Windows 保留设备名（含扩展名，如 CON.txt）', async () => {
     for (const name of ['CON.txt', 'con', 'Nul', 'COM1', 'lpt9.bak']) {
-      const saved = await service.createFolder(ownerId, { name });
-      expect(saved.name).toBe(name);
+      await expect(service.createFolder(ownerId, { name })).rejects.toThrow('名称不允许使用保留名称');
     }
+    expect(folderRepo.save).not.toHaveBeenCalled();
   });
 
   it('renameFolder 同样拒绝保留名称', async () => {
     await expect(
       service.renameFolder(ownerId, '66666666-6666-4666-8666-666666666666', { name: '..' }),
-    ).rejects.toThrow('名称不能为 "." 或 ".."');
+    ).rejects.toThrow('名称不允许使用保留名称');
     expect(folderRepo.findOne).not.toHaveBeenCalled();
   });
 
@@ -233,8 +233,8 @@ describe('FolderService - 特殊保留名称校验', () => {
 });
 
 describe('CreateFolderDto / RenameFolderDto - 名称字符集校验', () => {
-  it('拒绝包含 HTML 敏感字符、路径分隔符或控制字符的名称（Create 与 Rename 规则一致）', async () => {
-    for (const name of ['../etc', 'a/b', 'a\\b', 'a"b', 'a<b', 'a>b', "a'b", 'a\u0000b', 'a\nb', 'a\tb', 'a\u007Fb']) {
+  it('拒绝 HTML 敏感字符、Windows 非法字符、路径分隔符与控制字符（Create 与 Rename 规则一致）', async () => {
+    for (const name of ['../etc', 'a/b', 'a\\b', 'a:b', 'a*b', 'a"b', 'a<b', 'a>b', "a'b", 'a|b', 'a?b', 'a\u0000b', 'a\nb', 'a\tb', 'a\u007Fb']) {
       const createDto = plainToInstance(CreateFolderDto, { name });
       const createErrors = await validate(createDto, { whitelist: true, forbidNonWhitelisted: true });
       expect(createErrors.map((e) => e.property)).toContain('name');
@@ -245,28 +245,15 @@ describe('CreateFolderDto / RenameFolderDto - 名称字符集校验', () => {
     }
   });
 
-  it('接受中英文、数字、空格、点、连字符、下划线与全角空格/点', async () => {
+  it('接受中英文、数字、空格、点、连字符、下划线与全角空格/点（设备名等保留名由服务层拦截）', async () => {
     for (const name of ['文档', 'My Files 2026', '备份-v2_final', '全角\u3000空格\uFF0E点', 'CON']) {
       const dto = plainToInstance(CreateFolderDto, { name });
       await expect(validate(dto, { whitelist: true, forbidNonWhitelisted: true })).resolves.toHaveLength(0);
     }
   });
 
-  it('放行原白名单之外的字符：emoji、Unicode 标点、: * ? | ; + ! ~ 与设备名', async () => {
-    for (const name of [
-      '🎉 测试 (2026)',
-      '📁【重要】资料',
-      'a:b',
-      'a*b',
-      'a|b',
-      'a?b',
-      'a;b',
-      'a+b',
-      'a!b',
-      'a~b',
-      'NUL.txt',
-      '……—–「」',
-    ]) {
+  it('放行原白名单之外的字符：emoji、Unicode 标点与 ; + ! ~', async () => {
+    for (const name of ['🎉 测试 (2026)', '📁【重要】资料', 'a;b', 'a+b', 'a!b', 'a~b', '……—–「」']) {
       const dto = plainToInstance(CreateFolderDto, { name });
       await expect(validate(dto, { whitelist: true, forbidNonWhitelisted: true })).resolves.toHaveLength(0);
     }
@@ -294,13 +281,13 @@ describe('CreateFolderDto / RenameFolderDto - 名称字符集校验', () => {
     expect(errors.map((e) => e.property)).toContain('name');
   });
 
-  it('RenameFileDto 共用最小黑名单：拒绝 HTML 敏感字符、路径分隔符与控制字符，放行 emoji 与 : * ? |', async () => {
-    for (const name of ['a<b', 'a>b', 'a"b', "a'b", 'a/b', 'a\\b', 'a\nb']) {
+  it('RenameFileDto 共用最小黑名单：拒绝 HTML 敏感字符、Windows 非法字符、路径分隔符与控制字符，放行 emoji 与 ; + ! ~', async () => {
+    for (const name of ['a<b', 'a>b', 'a"b', "a'b", 'a:b', 'a*b', 'a?b', 'a|b', 'a/b', 'a\\b', 'a\nb']) {
       const dto = plainToInstance(RenameFileDto, { newOriginalName: name });
       const errors = await validate(dto, { whitelist: true, forbidNonWhitelisted: true });
       expect(errors.map((e) => e.property)).toContain('newOriginalName');
     }
-    for (const name of ['🎉 报告.pptx', 'a:b*c?d|e', 'CON.txt']) {
+    for (const name of ['🎉 报告.pptx', 'a;b+c!d~e']) {
       const dto = plainToInstance(RenameFileDto, { newOriginalName: name });
       await expect(validate(dto, { whitelist: true, forbidNonWhitelisted: true })).resolves.toHaveLength(0);
     }

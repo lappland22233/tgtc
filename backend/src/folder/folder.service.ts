@@ -15,6 +15,9 @@ const SOFT_DELETE_GRACE_DAYS = 7;
 /** 文件夹最大嵌套深度（根目录子级为 0）。限制层级避免闭包表平方级膨胀与递归栈溢出 */
 const MAX_FOLDER_DEPTH = 20;
 
+/** Windows 保留设备名：不区分大小写、忽略扩展名（如 con.txt 也命中） */
+const RESERVED_DEVICE_NAME_PATTERN = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
 /**
  * 文件夹服务：网盘层级管理。
  *
@@ -160,7 +163,7 @@ export class FolderService {
   }
 
   private async createFolderInternal(ownerId: string, dto: CreateFolderDto): Promise<Folder> {
-    // 特殊保留名称拦截（'.'/'..'，防路径穿越），在任何持久化操作之前执行
+    // 特殊保留名称拦截（'.'/'..' 与 Windows 设备名），在任何持久化操作之前执行
     this.assertFolderNameAllowed(dto.name);
     // 保留 assertFolderOwned 返回的完整父实体，供下方 parent 关联使用；
     // 仅传 { id } 部分对象会让 TypeORM 闭包表插入时缺少必要的实体信息
@@ -584,8 +587,8 @@ export class FolderService {
    * 仅更新展示用名称，不改动底层存储的 filename / Telegram 引用。
    */
   async renameFile(ownerId: string, fileId: string, dto: RenameFileDto): Promise<File> {
-    // 与文件夹同一套保留名拦截：文件显示名会进入 Content-Disposition 与下载落盘，
-    // `..` 属于路径穿越语义，一律拒绝（项目已放开其余字符限制）。
+    // 与文件夹同一套保留名/设备名拦截：文件显示名会进入 Content-Disposition 与下载落盘，
+    // `..` / `CON.txt` 等属于路径穿越语义或在 Windows 上不可用（保留限制以兼容下载落盘/导出）。
     this.assertFolderNameAllowed(dto.newOriginalName);
     const { saved, previous } = await this.fileRepo.manager.transaction(async (manager) => {
       const repo = manager.getRepository(File);
@@ -731,13 +734,15 @@ export class FolderService {
 
   /**
    * 拒绝特殊保留名称：
-   * - '.' / '..' 一律拒绝（防路径穿越，用户明确要求）。
-   * 字符集层面的非法字符（`< > " '` `/ \` 与控制字符）由 DTO 层 @Matches 拦截
-   * （服务层内调兼容绕过管道的使用方）。Windows 设备名（CON/NUL 等）限制已放开。
+   * - '.' / '..' 一律拒绝（防路径穿越，用户明确要求）；
+   * - Windows 保留设备名 CON/PRN/AUX/NUL/COM1-9/LPT1-9（不区分大小写、忽略扩展名，
+   *   如 con.txt 也拒绝），避免下载/打包时在 Windows 上产生不可用文件。
+   * 字符集层面的非法字符（`< > " '` `: * ? |` `/ \` 与控制字符）由 DTO 层 @Matches
+   * 拦截（服务层内调兼容绕过管道的使用方）。
    */
   private assertFolderNameAllowed(name: string): void {
-    if (name === '.' || name === '..') {
-      throw new BadRequestException('名称不能为 "." 或 ".."');
+    if (name === '.' || name === '..' || RESERVED_DEVICE_NAME_PATTERN.test(name)) {
+      throw new BadRequestException('名称不允许使用保留名称');
     }
   }
 

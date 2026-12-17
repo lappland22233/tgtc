@@ -5,7 +5,8 @@
  * - renameFolder 曾在事务外读实体、事务内整实体 save()。陈旧快照会把并发软删写入的
  *   isDeleted / deleteScheduledAt 与并发移动写入的 parentId 一并回写 —— 表现为
  *   「已进回收站的目录被重命名复活」或「并发移动被回滚到旧父级」。
- * - renameFile 曾只做 DTO 字符校验，未过保留名拦截，可命名 `..`（路径穿越语义）。
+ * - renameFile 曾只做 DTO 字符校验，未过保留名/设备名拦截，可命名 `..` / `CON.txt`，
+ *   下载落盘与 Content-Disposition 在 Windows 上不可用。
  */
 import 'reflect-metadata';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
@@ -104,21 +105,15 @@ describe('renameFolder 并发安全（B-06）', () => {
     expect(folderUpdate).not.toHaveBeenCalled();
   });
 
-  it.each(['.', '..'])('保留名 %s 被拒绝', async (name) => {
+  it.each(['.', '..', 'CON', 'NUL.txt', 'aux'])('保留名 %s 被拒绝', async (name) => {
     const { service } = makeService();
     await expect(service.renameFolder(ownerId, folderId, { name } as any))
       .rejects.toBeInstanceOf(BadRequestException);
   });
-
-  it.each(['CON', 'NUL.txt', 'aux'])('设备名 %s 已放开', async (name) => {
-    const { service, folderUpdate } = makeService();
-    await service.renameFolder(ownerId, folderId, { name } as any);
-    expect(folderUpdate).toHaveBeenCalledWith(folderId, { name });
-  });
 });
 
 describe('renameFile 保留名拦截（B-07）', () => {
-  it.each(['.', '..'])('文件显示名 %s 被拒绝（与文件夹同一套规则）', async (name) => {
+  it.each(['.', '..', 'CON.txt', 'NUL', 'aux.pdf'])('文件显示名 %s 被拒绝（与文件夹同一套规则）', async (name) => {
     const { service, fileUpdate } = makeService();
 
     await expect(service.renameFile(ownerId, fileId, { newOriginalName: name } as any))
@@ -126,12 +121,12 @@ describe('renameFile 保留名拦截（B-07）', () => {
     expect(fileUpdate).not.toHaveBeenCalled();
   });
 
-  it.each(['CON.txt', 'NUL', 'aux.pdf', '🎉 报告.pptx'])('文件显示名 %s 正常重命名（设备名/emoji 已放开）', async (name) => {
+  it('放行 emoji 等非 Windows 保留字符的正常名称', async () => {
     const { service, fileUpdate } = makeService();
 
-    await service.renameFile(ownerId, fileId, { newOriginalName: name } as any);
+    await service.renameFile(ownerId, fileId, { newOriginalName: '🎉 报告.pptx' } as any);
 
-    expect(fileUpdate).toHaveBeenCalledWith(fileId, { originalName: name });
+    expect(fileUpdate).toHaveBeenCalledWith(fileId, { originalName: '🎉 报告.pptx' });
   });
 
   it('合法名称正常重命名，且只写 originalName 字段', async () => {
