@@ -36,7 +36,7 @@ export class SharePreviewSessionService {
 
   /**
    * 消费一次分享预览访问：
-   * - 返回 'consumed'：本次为首访（创建/续期了会话并扣减一次 maxAccessCount）。
+   * - 返回 'consumed' 与窗口的 expiresAt：本次为首访（创建或续期会话并扣次）。
    * - 返回 'idempotent'：同访客同窗口内已有有效会话，幂等免扣。
    * - 返回 'exhausted'：额度已耗尽（会话已回滚，不落库）。
    *
@@ -50,7 +50,7 @@ export class SharePreviewSessionService {
     link: ShareLink,
     fileId: string,
     visitorHash: string,
-  ): Promise<'consumed' | 'idempotent' | 'exhausted'> {
+  ): Promise<{ status: 'consumed'; expiresAt: Date } | { status: 'idempotent' | 'exhausted' }> {
     // 低频触发过期清理（走 expiresAt 索引，分批删除，禁止请求路径全表扫描）
     if (++this.sinceLastPrune >= PRUNE_CHANCE) {
       this.sinceLastPrune = 0;
@@ -82,7 +82,7 @@ export class SharePreviewSessionService {
       if (existing?.consumed && existing.expiresAt.getTime() > now) {
         // 命中即登记：leader 取流失败退款时据此放弃退款，否则会抹掉本次已消费的额度。
         await sessions.increment(identity, 'hitCount', 1);
-        return 'idempotent' as const;
+        return { status: 'idempotent' } as const;
       }
 
       const updated = await links.createQueryBuilder()
@@ -92,11 +92,12 @@ export class SharePreviewSessionService {
         .andWhere('"isDeleted" = false')
         .andWhere('("maxAccessCount" < 0 OR "currentAccessCount" < "maxAccessCount")')
         .execute();
-      if (!updated.affected) return 'exhausted' as const;
+      if (!updated.affected) return { status: 'exhausted' } as const;
 
       // save 不依赖驱动特定的 QueryBuilder.returning；失败时额度与会话一并回滚。
-      await sessions.save(sessions.create({ ...existing, ...identity, consumed: true, expiresAt }));
-      return 'consumed' as const;
+      // 续期沿用会话行，幂等命中次数从本次新扣次开始统计。
+      await sessions.save(sessions.create({ ...existing, ...identity, consumed: true, expiresAt, hitCount: 0 }));
+      return { status: 'consumed', expiresAt } as const;
     });
     if (this.dataSource.options.type !== 'better-sqlite3') return consume();
     return this.serialized(consume);
@@ -116,7 +117,7 @@ export class SharePreviewSessionService {
   }
 
   /**
-   * 取流失败时退还一次额度：**删会话与退计数同事务**，且只在会话未被幂等命中时执行。
+   * 取流失败时退还一次额度：**删会话与退计数同事务**，仅退回本次扣次且未被幂等命中的窗口。
    *
    * 两条不变量：
    * - 会话落库即代表「该访客已消费过」，后续同指纹请求命中 idempotent 免扣。只退计数不删会话
@@ -133,6 +134,7 @@ export class SharePreviewSessionService {
     shareLinkId: string,
     fileId: string,
     visitorHash: string,
+    expiresAt: Date,
   ): Promise<boolean> {
     const refund = () => this.dataSource.transaction(async (manager) => {
       const links = manager.getRepository(ShareLink);
@@ -145,7 +147,8 @@ export class SharePreviewSessionService {
       if (!current) return false;
 
       const sessions = manager.getRepository(SharePreviewSession);
-      const identity = { shareLinkId, fileId, visitorHash };
+      // 迟到的失败可能与续期交错。expiresAt 标识当初扣次的窗口。
+      const identity = { shareLinkId, fileId, visitorHash, expiresAt };
       const existing = await sessions.findOne({ where: identity });
       if (!existing || existing.hitCount > 0) return false;
 

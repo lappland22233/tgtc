@@ -7,7 +7,13 @@
  * 只有审计日志的 oldTelegramFileId 留有线索。
  */
 import 'reflect-metadata';
+import { promises as fsp } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { buffer } from 'node:stream/consumers';
 import { File } from '../common/entities/file.entity';
+import { FileCacheService } from './file-cache.service';
 import { FileService } from './file.service';
 
 const fileId = '22222222-2222-4222-8222-222222222222';
@@ -43,19 +49,25 @@ function makeProcessingRow(snapshot: string | null): Partial<File> {
   };
 }
 
-function makeService(row: Partial<File> | null, updateAffected = 1) {
+function makeService(
+  row: Partial<File> | null,
+  updateAffected = 1,
+  fileCache: Pick<FileCacheService, 'invalidate'> = { invalidate: jest.fn().mockResolvedValue(undefined) },
+) {
   const update = jest.fn().mockResolvedValue({ affected: updateAffected });
   const repo = { findOne: jest.fn().mockResolvedValue(row), update };
   const manager = { getRepository: jest.fn(() => repo) };
   const service = Object.create(FileService.prototype) as FileService;
   const directUpdate = jest.fn().mockResolvedValue({ affected: 1 });
   (service as any).fileRepository = {
+    findOne: repo.findOne,
     manager: { transaction: jest.fn(async (fn: any) => fn(manager)) },
     update: directUpdate,
   };
+  (service as any).fileCacheService = fileCache;
   (service as any).logger = { warn: jest.fn(), log: jest.fn(), error: jest.fn() };
   (service as any).namespaceService = { release: jest.fn().mockResolvedValue(undefined) };
-  return { service, repo, update, directUpdate };
+  return { service, repo, update, directUpdate, fileCache };
 }
 
 describe('覆盖上传失败回滚原内容引用（B-02）', () => {
@@ -83,11 +95,12 @@ describe('覆盖上传失败回滚原内容引用（B-02）', () => {
   });
 
   it('无快照（新建上传）时保持原有标记 error 行为', async () => {
-    const { service, update, directUpdate } = makeService(makeProcessingRow(null));
+    const { service, update, directUpdate, fileCache } = makeService(makeProcessingRow(null));
 
     await service.markProcessingFileFailed(fileId, uploadVersion);
 
     expect(update).not.toHaveBeenCalled();
+    expect(fileCache.invalidate).not.toHaveBeenCalled();
     expect(directUpdate).toHaveBeenCalledWith(
       { id: fileId, uploadVersion, status: 'processing' },
       expect.objectContaining({ status: 'error', uploadStage: 'failed' }),
@@ -156,6 +169,83 @@ describe('覆盖上传失败回滚原内容引用（B-02）', () => {
         storageObjectRef: 'prefix/old.pdf',
       }),
     );
+  });
+});
+
+describe('覆盖回滚丢弃替换内容的缓存', () => {
+  let directory: string;
+  let cache: FileCacheService;
+
+  beforeEach(async () => {
+    directory = await fsp.mkdtemp(join(tmpdir(), 'overwrite-rollback-cache-'));
+    await fsp.mkdir(join(directory, 'tmp', 'Cache'), { recursive: true });
+    jest.spyOn(process, 'cwd').mockReturnValue(directory);
+    cache = new FileCacheService({ get: async (_key: string, fallback: string) => fallback } as never);
+  });
+
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await cache.onApplicationShutdown();
+    await fsp.rm(directory, { recursive: true, force: true });
+  });
+
+  it.each(['markProcessingFileFailed', 'softDeleteProcessingFile'] as const)(
+    '%s 清除同大小的替换缓存，后续下载使用原引用',
+    async (rollback) => {
+      const original = Buffer.alloc(PREV.size, 'a');
+      const replacement = Buffer.alloc(PREV.size, 'b');
+      const sourcePath = join(directory, 'replacement.bin');
+      await fsp.writeFile(sourcePath, replacement);
+      const row = { ...makeProcessingRow(JSON.stringify(PREV)), size: replacement.length };
+      const { service, update } = makeService(row, 1, cache);
+      const openSourceStream = jest.fn(async () => ({
+        stream: Readable.from([original]),
+        info: { file_size: original.length, file_path: PREV.telegramFilePath },
+      }));
+      Object.assign(service, {
+        sourceRouter: { openSourceStream },
+        accessLogRepository: { save: jest.fn(async () => ({ id: 'download-log' })) },
+      });
+
+      await service.startCachePrewarm({ id: fileId, uploadVersion }, sourcePath, replacement.length);
+      const warmedPath = await cache.getCachedPath(fileId, replacement.length);
+      expect(warmedPath).not.toBeNull();
+      expect(await fsp.readFile(warmedPath!)).toEqual(replacement);
+      update.mockImplementationOnce(async (_where, patch) => {
+        expect(await cache.getCachedPath(fileId, original.length)).toBeNull();
+        Object.assign(row, patch);
+        return { affected: 1 };
+      });
+
+      await service[rollback](fileId, uploadVersion);
+
+      const { stream } = await service.getStreamForShareDownload(fileId);
+      expect(await buffer(stream)).toEqual(original);
+      expect(openSourceStream).toHaveBeenCalledWith(
+        expect.objectContaining({ telegramFileId: PREV.telegramFileId, status: 'ready' }),
+        original.length,
+        expect.anything(),
+      );
+      await cache.buildSessions.get(fileId)?.completion;
+    },
+  );
+
+  it('正式缓存删除失败时保持原引用未恢复，之后可重试回滚', async () => {
+    const cachePath = join(directory, 'tmp', 'Cache', fileId);
+    await fsp.writeFile(cachePath, Buffer.alloc(PREV.size, 'b'));
+    const { service, update } = makeService(makeProcessingRow(JSON.stringify(PREV)), 1, cache);
+    const unlink = fsp.unlink;
+    const busy = jest.spyOn(fsp, 'unlink').mockImplementation(async (target) => {
+      if (target === cachePath) throw Object.assign(new Error('cache is busy'), { code: 'EBUSY' });
+      await unlink(target);
+    });
+
+    await expect(service.rollbackOverwriteIfSnapshot(fileId, uploadVersion)).rejects.toThrow('cache is busy');
+    expect(update).not.toHaveBeenCalled();
+
+    busy.mockRestore();
+    await expect(service.rollbackOverwriteIfSnapshot(fileId, uploadVersion)).resolves.toBe(true);
+    expect(await cache.getCachedPath(fileId)).toBeNull();
   });
 });
 /**

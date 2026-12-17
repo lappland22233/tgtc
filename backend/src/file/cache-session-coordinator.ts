@@ -553,8 +553,14 @@ export class CacheSessionCoordinator {
     }
   }
 
+  /** 失效需要等待已经发出的 rename 完成，再删除正式缓存。 */
+  withCachePublication(fileId: string, publish: () => Promise<void>): Promise<void> {
+    return this.withSessionLock(`publish:${fileId}`, publish);
+  }
+
   private fileIdForSessionLockKey(key: string): string | undefined {
     if (key.startsWith('spool:')) return key.slice('spool:'.length);
+    if (key.startsWith('publish:')) return key.slice('publish:'.length);
     if (key.startsWith('file:')) {
       const separator = key.indexOf(':v', 'file:'.length);
       return separator < 0 ? key.slice('file:'.length) : key.slice('file:'.length, separator);
@@ -932,16 +938,18 @@ export class CacheSessionCoordinator {
         { resetIdle: resetIdleDeadline, stopIdle: () => { if (idleTimer) clearTimeout(idleTimer); } },
         '缓存文件大小不一致',
       );
-      // G4-06：Windows 下 follower 的读句柄可能仍短暂占用临时文件，
-      // rename 会抛 EPERM/EBUSY；做有限退避重试，避免整次回源失败。
-      await this.renameWithRetry(session.tmpPath, cachePath);
-      // 先登记已发布缓存、再释放缓存逻辑容量占位，保证计数切换无空窗
-      this.diskManager.registerCache(session.fileId, session.expectedSize);
-      this.fileAccessMap.set(session.fileId, Date.now());
-      session.completed = true;
-      session.events.emit('progress');
-      session.events.emit('complete');
-      this.logger.log(`实时缓存构建完成: ${session.fileId} (${session.expectedSize} bytes)`);
+      await this.withCachePublication(session.fileId, async () => {
+        if (session.error) throw session.error;
+        // Windows 下 follower 的读句柄可能仍短暂占用临时文件，rename 使用有限退避。
+        await this.renameWithRetry(session.tmpPath, cachePath);
+        // 先登记已发布缓存、再释放缓存逻辑容量占位，保证计数切换无空窗。
+        this.diskManager.registerCache(session.fileId, session.expectedSize);
+        this.fileAccessMap.set(session.fileId, Date.now());
+        session.completed = true;
+        session.events.emit('progress');
+        session.events.emit('complete');
+        this.logger.log(`实时缓存构建完成: ${session.fileId} (${session.expectedSize} bytes)`);
+      });
     } catch (error) {
       session.error = error instanceof Error ? error : new Error('缓存构建失败');
       // 总超时竞态：fetchFn 可能仍在飞行，settle 后立即销毁其 stream 防连接泄漏

@@ -927,7 +927,7 @@ export class FileService implements OnModuleInit {
     if (this.fileCacheService.isNoCacheMode() || !sourcePath || !fs.existsSync(sourcePath)) {
       return Promise.resolve();
     }
-    return this.fileCacheService.cacheFileFromPath(file.id, sourcePath, expectedSize ?? 0)
+    return this.fileCacheService.cacheFileFromPath(file.id, sourcePath, expectedSize ?? 0, file.uploadVersion)
       .then(() => {
         // 只记可观测性日志（运维需要知道缓存是否已热）；状态置位一律留给 Worker 收尾。
         this.logger.log(`文件缓存就绪: ${file.id}`);
@@ -1004,8 +1004,8 @@ export class FileService implements OnModuleInit {
    * 而不回滚，原文件就永久不可下载（旧远端对象成孤儿，只有审计日志留有旧引用）。
    *
    * 守卫 `status='processing'`：一旦置 ready 就不再回滚，避免成功后的迟到失败路径
-   * 把已提交的新内容误回滚成旧内容。uploadVersion 保持递增后的值（缓存键随之变化，
-   * 强制重新回源，不会命中旧版本缓存）。
+   * 把已提交的新内容误回滚成旧内容。正式缓存按文件 ID 寻址，必须先失效替换内容的缓存，
+   * 再恢复原引用和状态。uploadVersion 保持单调递增，废弃本次上传的预热。
    *
    * @returns 是否确实执行了回滚
    */
@@ -1024,6 +1024,7 @@ export class FileService implements OnModuleInit {
         this.logger.warn(`覆盖快照解析失败，跳过回滚 fileId=${id} v=${uploadVersion}`);
         return false;
       }
+      await this.fileCacheService.invalidate(id, { rolledBackUploadVersion: uploadVersion });
       const result = await repo.update(
         { id, uploadVersion, status: 'processing' },
         {

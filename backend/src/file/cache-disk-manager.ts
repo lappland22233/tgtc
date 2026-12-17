@@ -295,7 +295,7 @@ export class CacheDiskManager {
   }
 
   /** 失效文件：删除正式缓存 + 所有同名临时副本（幂等） */
-  async unlinkAllCacheFiles(fileId: string): Promise<void> {
+  async unlinkAllCacheFiles(fileId: string, options?: { requireCommittedRemoval: boolean }): Promise<void> {
     const cachePath = this.getCachePath(fileId);
     // 正式缓存删除前记录大小，供内存计数扣减（G4-03）
     let cacheSize: number | undefined;
@@ -304,7 +304,9 @@ export class CacheDiskManager {
       cacheSize = stat.size;
     } catch { /* 不存在则忽略 */ }
     await Promise.all([
-      fsp.unlink(cachePath).catch(() => {}),
+      fsp.unlink(cachePath).catch((error: NodeJS.ErrnoException) => {
+        if (options?.requireCommittedRemoval && error.code !== 'ENOENT') throw error;
+      }),
       fsp.unlink(cachePath + '.tmp').catch(() => {}),
       fsp.unlink(cachePath + '.spool').catch(() => {}),
     ]);

@@ -396,27 +396,10 @@ function shortExpiry(iso: string): string {
   return parsed.toISOString().slice(0, 16).replace('T', ' ');
 }
 
-/**
- * /links 与面板「有效直链」页共用的列表。
- *
- * 与旧 `/link_query` 的区别：分页而非一次 20 条截断；每行带撤销按钮（回调只携带 grantId），
- * 让管理员不需要复制 URL 就能撤销。
- */
 /** Telegram 对 callback_data 的硬上限（字节） */
 export const CALLBACK_DATA_MAX = 64;
 
-/**
- * 撤销确认的回调数据。
- *
- * 预算：`ba:rv:`(6) + grantId(36) + `:`(1) + page(≤4) = ≤47，留足余量。
- * 用户过滤条件（`:u:<tgId>`）只在总长仍 ≤64 时附加，否则退回全量列表——
- * 宁可返回时少一层过滤，也不能发出超限的按钮（Telegram 会整条消息拒收）。
- */
-function revokeCallbackData(grantId: string, page: number, scopeSuffix: string): string {
-  const base = `ba:rv:${grantId}:${page}${scopeSuffix}`;
-  return base.length <= CALLBACK_DATA_MAX ? base : `ba:rv:${grantId}:1`;
-}
-
+/** /links 与面板「有效直链」页共用的分页列表，每行可通过 grantId 撤销。 */
 export function renderAdminLinks(input: AdminLinksInput): RenderedMessage {
   const { scopeLabel, page, pageSize, total, rows, cryptoAvailable = true } = input;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -453,12 +436,12 @@ export function renderAdminLinks(input: AdminLinksInput): RenderedMessage {
   }
   blocks.push({ type: 'footer', text: [{ type: 'italic', text: `第 ${page}/${totalPages} 页 · 共 ${total} 条` }] });
 
-  // 按钮：每行一个撤销（只带 grantId + 返回页码，绝不带 URL/文件名），末行翻页 + 返回面板
+  // 撤销按钮用 :u 标记按 grant 所属用户返回，给较长的用户 ID 留出回调长度预算。
   const scopeSuffix = input.scopeLabel && input.scopeLabel !== '全部用户'
     ? `:u:${input.scopeLabel}` : '';
   const keyboard: BotInlineButton[][] = rows.map((row, index) => [{
     text: `撤销 #${(page - 1) * pageSize + index + 1}`,
-    callback_data: revokeCallbackData(row.grantId, page, scopeSuffix),
+    callback_data: `ba:rv:${row.grantId}:${page}${scopeSuffix ? ':u' : ''}`,
   }]);
   const navRow: BotInlineButton[] = [];
   if (page > 1) navRow.push({ text: '上一页', callback_data: `ba:lk:${page - 1}${scopeSuffix}` });
@@ -576,7 +559,7 @@ export function renderRevokeConfirm(input: RevokeConfirmInput): RenderedMessage 
     },
     replyMarkup: {
       inline_keyboard: [[
-        { text: '确认撤销', callback_data: `ba:rvy:${grantId}` },
+        { text: '确认撤销', callback_data: scopeSuffix ? `ba:rvy:${grantId}:${returnPage}:u` : `ba:rvy:${grantId}` },
         { text: '返回列表', callback_data: `ba:rvn:${returnPage}${scopeSuffix}` },
       ]],
     },

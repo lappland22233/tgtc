@@ -41,7 +41,7 @@ import { BotMessageDeliveryService } from './bot-message-delivery.service';
 import { BotCommandHandlerService } from './bot-command-handler.service';
 import {
   renderQueueNotice, renderQuotaDenied, renderLinkReady, renderWhitelistInput,
-  renderNotice, renderAdminLinks, renderRevokeConfirm, CALLBACK_DATA_MAX,
+  renderNotice, renderRevokeConfirm, CALLBACK_DATA_MAX,
 } from './telegram-bot.message-renderer';
 import { ADMIN_PAGE_SIZE } from './telegram-bot.commands';
 import type { TelegramTextSendOptions } from '../telegram/telegram.types';
@@ -77,8 +77,8 @@ export type AdminCallback =
   | { kind: 'limit'; value: number }
   | { kind: 'links'; page: number; targetUserId?: string }
   | { kind: 'whitelist'; page: number }
-  | { kind: 'revokeConfirm'; grantId: string; page: number; targetUserId?: string }
-  | { kind: 'revokeDo'; grantId: string; page: number };
+  | { kind: 'revokeConfirm'; grantId: string; page: number; targetUserId?: string; useGrantUser?: boolean }
+  | { kind: 'revokeDo'; grantId: string; page: number; useGrantUser?: boolean };
 
 /**
  * 解析 `ba:*` 回调数据。
@@ -123,7 +123,6 @@ export function parseAdminCallbackData(data: string): AdminCallback | null {
       if (parts.length !== 3) return null;
       return { kind: 'whitelist', page };
     }
-    if (kind === 'lk') return { kind: 'links', page, targetUserId: target };
     // rvn（取消撤销）返回列表，语义与打开列表一致
     return { kind: 'links', page, targetUserId: target };
   }
@@ -131,15 +130,18 @@ export function parseAdminCallbackData(data: string): AdminCallback | null {
   if (kind === 'rv' || kind === 'rvy') {
     const grantId = parts[2];
     if (!grantId || !/^[0-9a-fA-F-]{36}$/.test(grantId)) return null;
-    if (kind === 'rvy') {
-      return parts.length === 3 ? { kind: 'revokeDo', grantId, page: 1 } : null;
-    }
+    if (kind === 'rvy' && parts.length === 3) return { kind: 'revokeDo', grantId, page: 1 };
     const page = toPage(parts[3]);
     if (page === null) return null;
+    // :u 表示按 grant 的所属用户返回，回调无需携带用户 ID。
+    if (parts.length === 5 && parts[4] === 'u') {
+      return { kind: kind === 'rv' ? 'revokeConfirm' : 'revokeDo', grantId, page, useGrantUser: true };
+    }
+    if (kind === 'rvy') return null;
+    if (parts.length !== 4 && !(parts.length === 6 && parts[4] === 'u')) return null;
+    // 兼容已经发出的 :u:<tgId> 撤销按钮。
     const target = toTarget(parts[5]);
     if (target === null) return null;
-    if (parts.length === 5 && parts[4] !== 'u') return null;
-    if (parts.length !== 4 && parts.length !== 6) return null;
     return { kind: 'revokeConfirm', grantId, page, targetUserId: target };
   }
 
@@ -594,17 +596,8 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         return this.commands.buildAdminPanel();
       }
 
-      case 'links': {
-        const view = await this.adminService.listActiveLinksPage(parsed.page, ADMIN_PAGE_SIZE);
-        return renderAdminLinks({
-          scopeLabel: parsed.targetUserId ?? '全部用户',
-          page: parsed.page,
-          pageSize: ADMIN_PAGE_SIZE,
-          total: view.total,
-          rows: view.rows,
-          cryptoAvailable: view.cryptoAvailable,
-        });
-      }
+      case 'links':
+        return this.commands.buildLinksPanel(identity, parsed.page, { targetUserId: parsed.targetUserId });
 
       case 'whitelist': {
         const list = await this.adminService.listWhitelist();
@@ -620,13 +613,16 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
       case 'revokeConfirm': {
         const grant = await this.grantService.findById(parsed.grantId);
         if (!grant) return renderNotice('该直链不存在或已被清理。');
+        if (parsed.targetUserId && parsed.targetUserId !== grant.telegramUserId) {
+          return renderNotice('该直链不属于当前用户列表。');
+        }
         return renderRevokeConfirm({
           grantId: grant.id,
           fileName: grant.fileName || '(未命名)',
           telegramUserId: grant.telegramUserId,
           expiresAt: grant.expiresAt instanceof Date ? grant.expiresAt.toISOString() : String(grant.expiresAt),
           returnPage: parsed.page,
-          scopeLabel: parsed.targetUserId ?? '全部用户',
+          scopeLabel: parsed.useGrantUser || parsed.targetUserId ? grant.telegramUserId : undefined,
         });
       }
 
@@ -635,18 +631,11 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         if (!result.ok) {
           return renderNotice('该直链已不存在（可能已被清理）。');
         }
-        // 撤销后回到列表：用最新数据重建，撤销的那条自然消失
-        const view = await this.adminService.listActiveLinksPage(parsed.page, ADMIN_PAGE_SIZE);
-        const lastPage = Math.max(1, Math.ceil(view.total / ADMIN_PAGE_SIZE));
-        const page = Math.min(parsed.page, lastPage);
-        const refreshed = page === parsed.page ? view : await this.adminService.listActiveLinksPage(page, ADMIN_PAGE_SIZE);
-        return renderAdminLinks({
-          scopeLabel: '全部用户',
-          page,
-          pageSize: ADMIN_PAGE_SIZE,
-          total: refreshed.total,
-          rows: refreshed.rows,
-          cryptoAvailable: refreshed.cryptoAvailable,
+        const targetUserId = parsed.useGrantUser ? result.grant?.telegramUserId : undefined;
+        if (parsed.useGrantUser && !targetUserId) return renderNotice('已撤销直链。');
+        return this.commands.buildLinksPanel(identity, parsed.page, {
+          targetUserId,
+          clampPage: true,
         });
       }
 

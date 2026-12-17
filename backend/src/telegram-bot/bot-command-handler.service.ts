@@ -445,51 +445,52 @@ export class BotCommandHandlerService {
       targetUserId = undefined;
     }
     const page = Math.max(1, Number(pageRaw ?? '1') || 1);
-
-    if (targetUserId) {
-      // 单用户视图复用既有审计方法（记录命中条数，不记完整链接）
-      const results = await this.adminService.queryLinks(identity, targetUserId);
-      const start = (page - 1) * ADMIN_PAGE_SIZE;
-      const slice = results.slice(start, start + ADMIN_PAGE_SIZE);
-      await this.delivery.reply(
-        chatId,
-        renderAdminLinks({
-          scopeLabel: targetUserId,
-          page,
-          pageSize: ADMIN_PAGE_SIZE,
-          total: results.length,
-          rows: slice.map(item => ({
-            grantId: item.grant.id,
-            fileName: item.grant.fileName || '(未命名)',
-            expiresAt: item.grant.expiresAt instanceof Date
-              ? item.grant.expiresAt.toISOString()
-              : String(item.grant.expiresAt),
-            url: item.url,
-            prefix: item.prefix,
-            telegramUserId: item.grant.telegramUserId,
-          })),
-          cryptoAvailable: this.adminService.isCryptoAvailable(),
-        }),
-        replyToMessageId,
-        accountId,
-      );
-      return;
-    }
-
-    const view = await this.adminService.listActiveLinksPage(page, ADMIN_PAGE_SIZE);
     await this.delivery.reply(
       chatId,
-      renderAdminLinks({
-        scopeLabel: '全部用户',
-        page,
-        pageSize: ADMIN_PAGE_SIZE,
-        total: view.total,
-        rows: view.rows,
-        cryptoAvailable: view.cryptoAvailable,
-      }),
+      await this.buildLinksPanel(identity, page, { targetUserId }),
       replyToMessageId,
       accountId,
     );
+  }
+
+  async buildLinksPanel(
+    identity: TelegramBotIdentity,
+    page: number,
+    { targetUserId, clampPage = false }: { targetUserId?: string; clampPage?: boolean } = {},
+  ): Promise<RenderedMessage> {
+    if (targetUserId) {
+      // 单用户视图复用既有审计方法（记录命中条数，不记完整链接）
+      const results = await this.adminService.queryLinks(identity, targetUserId);
+      if (clampPage) page = Math.min(page, Math.max(1, Math.ceil(results.length / ADMIN_PAGE_SIZE)));
+      const start = (page - 1) * ADMIN_PAGE_SIZE;
+      return renderAdminLinks({
+        scopeLabel: targetUserId,
+        page,
+        pageSize: ADMIN_PAGE_SIZE,
+        total: results.length,
+        rows: results.slice(start, start + ADMIN_PAGE_SIZE).map(item => ({
+          grantId: item.grant.id,
+          fileName: item.grant.fileName || '(未命名)',
+          expiresAt: item.grant.expiresAt instanceof Date
+            ? item.grant.expiresAt.toISOString()
+            : String(item.grant.expiresAt),
+          url: item.url,
+          prefix: item.prefix,
+          telegramUserId: item.grant.telegramUserId,
+        })),
+        cryptoAvailable: this.adminService.isCryptoAvailable(),
+      });
+    }
+
+    const view = await this.adminService.listActiveLinksPage(page, ADMIN_PAGE_SIZE);
+    return renderAdminLinks({
+      scopeLabel: '全部用户',
+      page,
+      pageSize: ADMIN_PAGE_SIZE,
+      total: view.total,
+      rows: view.rows,
+      cryptoAvailable: view.cryptoAvailable,
+    });
   }
 
   private async handleRevokeCommand(

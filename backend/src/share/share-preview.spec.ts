@@ -26,6 +26,8 @@ function makeLink(overrides: Record<string, unknown> = {}) {
   };
 }
 
+const sessionExpiresAt = new Date('2026-01-01T00:00:00Z');
+
 function makeStream() {
   return new Readable({ read() {} });
 }
@@ -33,7 +35,7 @@ function makeStream() {
 /** 默认返回 consumed 的预览会话服务 mock */
 function makePreviewSessionService() {
   return {
-    consumePreviewAccess: jest.fn().mockResolvedValue('consumed'),
+    consumePreviewAccess: jest.fn().mockResolvedValue({ status: 'consumed', expiresAt: sessionExpiresAt }),
     pruneExpired: jest.fn().mockResolvedValue(0),
   };
 }
@@ -108,8 +110,8 @@ describe('ShareService 预览访问计数（持久化预览会话）', () => {
     const consumePreviewAccess = (service as any).previewSessionService.consumePreviewAccess;
     // 模拟数据库唯一约束：首次 consumed，之后 idempotent
     consumePreviewAccess
-      .mockResolvedValueOnce('consumed')
-      .mockResolvedValue('idempotent');
+      .mockResolvedValueOnce({ status: 'consumed', expiresAt: sessionExpiresAt })
+      .mockResolvedValue({ status: 'idempotent' });
 
     for (let i = 0; i < 3; i++) {
       const result = await service.getSharePreviewStream('tok123', 'file-id-1', undefined, null, 'bytes=0-99', 'visitor-hash-a');
@@ -128,7 +130,7 @@ describe('ShareService 预览访问计数（持久化预览会话）', () => {
     const service = makeService();
     (service as any).shareLinkRepo.findOne.mockResolvedValue(makeLink());
     (service as any).assertShareUsable = jest.fn().mockResolvedValue(undefined);
-    (service as any).previewSessionService.consumePreviewAccess.mockResolvedValue('consumed');
+    (service as any).previewSessionService.consumePreviewAccess.mockResolvedValue({ status: 'consumed', expiresAt: sessionExpiresAt });
     const refundSpy = jest.fn().mockResolvedValue(true);
     (service as any).previewSessionService.refundConsumedSession = refundSpy;
     (service as any).fileService.getSharePreviewStreamWithRange.mockResolvedValue(null);
@@ -139,14 +141,14 @@ describe('ShareService 预览访问计数（持久化预览会话）', () => {
     ).rejects.toThrow('冷回源失败');
 
     // 旧实现预览路径先扣次后取流且失败不退，冷回源持续失败时每次重试都白吃额度
-    expect(refundSpy).toHaveBeenCalledWith('share-id-1', 'file-id-1', 'visitor-a');
+    expect(refundSpy).toHaveBeenCalledWith('share-id-1', 'file-id-1', 'visitor-a', sessionExpiresAt);
   });
 
   it('B-16：幂等命中（未新扣次）时预览失败不得退款', async () => {
     const service = makeService();
     (service as any).shareLinkRepo.findOne.mockResolvedValue(makeLink());
     (service as any).assertShareUsable = jest.fn().mockResolvedValue(undefined);
-    (service as any).previewSessionService.consumePreviewAccess.mockResolvedValue('idempotent');
+    (service as any).previewSessionService.consumePreviewAccess.mockResolvedValue({ status: 'idempotent' });
     const refundSpy = jest.fn().mockResolvedValue(true);
     (service as any).previewSessionService.refundConsumedSession = refundSpy;
     (service as any).fileService.getSharePreviewStreamWithRange.mockResolvedValue(null);
@@ -168,9 +170,9 @@ describe('ShareService 预览访问计数（持久化预览会话）', () => {
 
     const consumePreviewAccess = (service as any).previewSessionService.consumePreviewAccess;
     consumePreviewAccess
-      .mockResolvedValueOnce('consumed')
-      .mockResolvedValueOnce('consumed')
-      .mockResolvedValue('idempotent');
+      .mockResolvedValueOnce({ status: 'consumed', expiresAt: sessionExpiresAt })
+      .mockResolvedValueOnce({ status: 'consumed', expiresAt: sessionExpiresAt })
+      .mockResolvedValue({ status: 'idempotent' });
 
     await service.getSharePreviewStream('tok123', 'file-id-1', undefined, null, undefined, 'visitor-a');
     await service.getSharePreviewStream('tok123', 'file-id-1', undefined, null, undefined, 'visitor-b');
@@ -188,7 +190,7 @@ describe('ShareService 预览访问计数（持久化预览会话）', () => {
     (service as any).fileService.getSharePreviewStreamWithRange.mockResolvedValue(null);
     stubFullStream(service);
 
-    (service as any).previewSessionService.consumePreviewAccess.mockResolvedValue('exhausted');
+    (service as any).previewSessionService.consumePreviewAccess.mockResolvedValue({ status: 'exhausted' });
 
     await expect(
       service.getSharePreviewStream('tok123', 'file-id-1', undefined, null, undefined, 'visitor-a'),

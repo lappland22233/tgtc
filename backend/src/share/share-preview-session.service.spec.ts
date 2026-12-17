@@ -101,6 +101,8 @@ describe('SharePreviewSessionService', () => {
   });
 
   describe('退款与幂等 follower 竞态（B-01 / B-05）', () => {
+    const expiresAt = new Date('2026-01-01T00:00:00Z');
+
     function makeHarness(opts: {
       hitCount: number | null;
       deleteAffected?: number;
@@ -142,7 +144,7 @@ describe('SharePreviewSessionService', () => {
     it('会话已被幂等命中（hitCount>0）时放弃退款：follower 已凭它取流，退款会抹掉其额度', async () => {
       const { service, sessions, countUpdate } = makeHarness({ hitCount: 2 });
 
-      await expect(service.refundConsumedSession('link-1', 'file-1', 'vh')).resolves.toBe(false);
+      await expect(service.refundConsumedSession('link-1', 'file-1', 'vh', expiresAt)).resolves.toBe(false);
       expect(sessions.delete).not.toHaveBeenCalled();
       expect(countUpdate.execute).not.toHaveBeenCalled();
     });
@@ -150,9 +152,9 @@ describe('SharePreviewSessionService', () => {
     it('无幂等命中时删会话与退计数同事务执行，且退计数带 >0 条件', async () => {
       const { service, sessions, countUpdate } = makeHarness({ hitCount: 0 });
 
-      await expect(service.refundConsumedSession('link-1', 'file-1', 'vh')).resolves.toBe(true);
+      await expect(service.refundConsumedSession('link-1', 'file-1', 'vh', expiresAt)).resolves.toBe(true);
       expect(sessions.delete).toHaveBeenCalledWith({
-        shareLinkId: 'link-1', fileId: 'file-1', visitorHash: 'vh',
+        shareLinkId: 'link-1', fileId: 'file-1', visitorHash: 'vh', expiresAt,
       });
       expect(countUpdate.andWhere).toHaveBeenCalledWith('"currentAccessCount" > 0');
       expect(countUpdate.execute).toHaveBeenCalledTimes(1);
@@ -161,14 +163,14 @@ describe('SharePreviewSessionService', () => {
     it('会话不存在（并发退款/已过期清理）时不退款，避免重复退', async () => {
       const { service, countUpdate } = makeHarness({ hitCount: null });
 
-      await expect(service.refundConsumedSession('link-1', 'file-1', 'vh')).resolves.toBe(false);
+      await expect(service.refundConsumedSession('link-1', 'file-1', 'vh', expiresAt)).resolves.toBe(false);
       expect(countUpdate.execute).not.toHaveBeenCalled();
     });
 
     it('会话删除失败时事务回滚，绝不退计数（旧实现吞失败仍退款＝免费窗口）', async () => {
       const { service, countUpdate } = makeHarness({ hitCount: 0, deleteThrows: true });
 
-      await expect(service.refundConsumedSession('link-1', 'file-1', 'vh'))
+      await expect(service.refundConsumedSession('link-1', 'file-1', 'vh', expiresAt))
         .rejects.toThrow('session delete failed');
       expect(countUpdate.execute).not.toHaveBeenCalled();
     });
@@ -176,14 +178,14 @@ describe('SharePreviewSessionService', () => {
     it('删除未命中任何行时不退计数', async () => {
       const { service, countUpdate } = makeHarness({ hitCount: 0, deleteAffected: 0 });
 
-      await expect(service.refundConsumedSession('link-1', 'file-1', 'vh')).resolves.toBe(false);
+      await expect(service.refundConsumedSession('link-1', 'file-1', 'vh', expiresAt)).resolves.toBe(false);
       expect(countUpdate.execute).not.toHaveBeenCalled();
     });
 
     it('退款与扣次共用同一把分享行锁（PG pessimistic_write）', async () => {
       const { service, links } = makeHarness({ hitCount: 0 });
 
-      await service.refundConsumedSession('link-1', 'file-1', 'vh');
+      await service.refundConsumedSession('link-1', 'file-1', 'vh', expiresAt);
       expect(links.findOne).toHaveBeenCalledWith(
         expect.objectContaining({ lock: { mode: 'pessimistic_write' } }),
       );
@@ -198,7 +200,7 @@ describe('SharePreviewSessionService', () => {
       // consumePreviewAccess 走同一 manager；分享行需处于可用状态
       await expect(
         service.consumePreviewAccess({ id: 'link-1' } as any, 'file-1', 'vh'),
-      ).resolves.toBe('idempotent');
+      ).resolves.toEqual({ status: 'idempotent' });
       expect(sessions.increment).toHaveBeenCalledWith(identity, 'hitCount', 1);
     });
   });
