@@ -198,6 +198,8 @@ export class CacheDiskManager {
       let freedBytes = 0;
       for (const entry of entries) {
         if (freedBytes >= targetFreeBytes) break;
+        // 收集候选后、真正删除前可能有新读者 pin 住该文件，与 TTL 清理同样二次确认。
+        if (isPinned?.(entry.name)) continue;
         try {
           await fsp.unlink(path.join(this.cacheDir, entry.name));
           fileAccessMap.delete(entry.name);

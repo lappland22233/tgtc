@@ -1277,6 +1277,33 @@ describe('FileCacheService 磁盘预约、降级与 pin（下载配额）', () =
     expect((service as any).buildSessions.size).toBe(0);
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
+
+  it('请求级 noCache Range 不中止同文件正在进行的缓存构建', async () => {
+    const buildUpstream = new PassThrough();
+    const buildPromise = service.getOrCacheStream(fileId, 6, async () => ({
+      stream: buildUpstream,
+      info: { file_size: 6 },
+    }));
+    buildUpstream.write(Buffer.from('abc'));
+    const built = await buildPromise;
+    const buildRead = readStream(built.stream);
+    expect((service as any).buildSessions.size).toBe(1);
+
+    const noCacheUpstream = new PassThrough();
+    const rangePromise = service.getOrCacheRangeStream(
+      fileId, 6, 2, 4,
+      async () => ({ stream: noCacheUpstream, info: { file_size: 6 } }),
+      { noCache: true },
+    );
+    noCacheUpstream.end(Buffer.from('abcdef'));
+    const range = await rangePromise;
+    expect(range).not.toBeNull();
+    await expect(readStream(range!)).resolves.toEqual(Buffer.from('cde'));
+    expect((service as any).buildSessions.size).toBe(1);
+
+    buildUpstream.end(Buffer.from('def'));
+    await expect(buildRead).resolves.toEqual(Buffer.from('abcdef'));
+  });
 });
 
 describe('FileCacheService 下载调度配置规范化', () => {

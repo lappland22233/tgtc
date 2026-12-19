@@ -520,6 +520,30 @@ describe('TelegramBotDispatchService（多 Bot 身份链路）', () => {
 
     expect(ctx.grantService.issue).toHaveBeenCalled();
     expect(ctx.quotaService.refund).not.toHaveBeenCalled();
+    expect(ctx.telegramService.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('grant 已签发后主副本登记抛错仍投递链接且不退配额', async () => {
+    const ctx = makeService({});
+    jest.spyOn(ctx.service as unknown as { upsertGrantBaselineCopy: () => Promise<void> }, 'upsertGrantBaselineCopy')
+      .mockRejectedValue(new Error('copy down'));
+
+    await ctx.service.handleUpdate(makeMessageUpdate());
+
+    expect(ctx.grantService.issue).toHaveBeenCalled();
+    expect(ctx.quotaService.refund).not.toHaveBeenCalled();
+    expect(ctx.telegramService.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('grant 已签发后首次回复失败不重复投递直链', async () => {
+    const ctx = makeService({});
+    (ctx.telegramService.sendMessage as jest.Mock).mockRejectedValueOnce(new Error('timeout'));
+
+    await ctx.service.handleUpdate(makeMessageUpdate());
+
+    expect(ctx.grantService.issue).toHaveBeenCalled();
+    expect(ctx.quotaService.refund).not.toHaveBeenCalled();
+    expect(ctx.telegramService.sendMessage).toHaveBeenCalledTimes(1);
   });
 
   it('单账号模式：签发时记录默认 Token 的 botId 作为源账号', async () => {

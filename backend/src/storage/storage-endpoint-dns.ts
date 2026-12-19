@@ -48,9 +48,16 @@ export async function assertEndpointResolvesSafely(rawUrl: string, label: string
  * 请求期自定义 DNS lookup：每次建连重新解析并复检，把连接钉在当次通过校验的地址上。
  * 解析结果若漂到内网/元数据地址则失败，关闭 DNS rebinding 窗口。
  */
+function normalizeLookupOptions(options: LookupOptions | number | undefined): LookupOptions {
+  if (typeof options === 'number') return { family: options };
+  if (options && typeof options === 'object') return options;
+  return {};
+}
+
 export function createPinnedLookup(label: string): LookupFunction {
-  return ((hostname: string, options: LookupOptions, callback: (...args: unknown[]) => void) => {
-    dnsLookup(hostname, { ...(typeof options === 'object' ? options : {}), all: true, verbatim: true }, (err, addresses) => {
+  return ((hostname: string, options: LookupOptions | number, callback: (...args: unknown[]) => void) => {
+    const normalized = normalizeLookupOptions(options);
+    dnsLookup(hostname, { ...normalized, all: true, verbatim: true }, (err, addresses) => {
       if (err) {
         callback(err);
         return;
@@ -67,7 +74,7 @@ export function createPinnedLookup(label: string): LookupFunction {
         callback(error);
         return;
       }
-      if (typeof options === 'object' && options.all) {
+      if (normalized.all) {
         callback(null, list);
         return;
       }

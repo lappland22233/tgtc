@@ -328,7 +328,7 @@ export class TelegramBotPublicController {
   ): Promise<{ stream: Readable; info: { file_id: string; file_size: number } }> {
     const sourceAccountId = (grant.sourceAccountId || '').trim();
     const defaultBotId = this.defaultBotId();
-    if (sourceAccountId && defaultBotId && sourceAccountId !== defaultBotId) {
+    if (sourceAccountId && (!defaultBotId || sourceAccountId !== defaultBotId)) {
       throw new DownloadResourceException({
         status: HttpStatus.SERVICE_UNAVAILABLE,
         errorCode: DOWNLOAD_ERROR_CODES.SOURCE_ACCOUNT_UNAVAILABLE,

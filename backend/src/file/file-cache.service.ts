@@ -829,8 +829,12 @@ export class FileCacheService implements OnApplicationShutdown {
     const contentVersion = options?.contentVersion;
     const waitTimeoutMs = this.resolveWaitTimeout(options?.waitTimeoutMs);
     // 请求级无缓存必须与全局无缓存使用同一 spool 语义，绝不发布正式缓存。
+    // 仅全局无缓存才中止既有构建：单个 Bot/Range 请求带 noCache 时，
+    // 不能打断同文件上其他读者正在进行的缓存构建。
     if (this.noCacheMode || options?.noCache) {
-      await this.sessionCoordinator.abortBuildSession(fileId);
+      if (this.noCacheMode) {
+        await this.sessionCoordinator.abortBuildSession(fileId);
+      }
       const result = await this.getDegradableSpooledStream(
         fileId,
         expectedSize,
@@ -880,6 +884,7 @@ export class FileCacheService implements OnApplicationShutdown {
             return result.stream;
           },
           noCache: async () => {
+            // leadOrJoin 仅在全局 noCacheMode 翻转时走这里，此时应中止半程构建。
             await this.sessionCoordinator.abortBuildSession(fileId);
             const result = await this.getDegradableSpooledStream(
               fileId, expectedSize, fetchFn, start, end, contentVersion, waitTimeoutMs,

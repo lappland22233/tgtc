@@ -183,4 +183,18 @@ describe('CacheDiskManager 内存计数总大小 (G4-03)', () => {
     await expect(access(manager.getCachePath(pinnedId))).resolves.toBeUndefined();
     await expect(access(manager.getCachePath(evictableId))).rejects.toMatchObject({ code: 'ENOENT' });
   });
+
+  it('evictLRU 在 unlink 前再次确认 pin，避免扫描窗口内新读者被删', async () => {
+    const latePinnedId = '99999999-9999-4999-8999-999999999999';
+    await writeFile(manager.getCachePath(latePinnedId), Buffer.alloc(120, 3));
+    expect(await manager.getTotalCacheSize()).toBe(120);
+
+    let pinChecks = 0;
+    const evicted = await manager.evictLRU(120, new Map([[latePinnedId, 1]]), () => {
+      pinChecks += 1;
+      return pinChecks > 1;
+    });
+    expect(evicted).toBe(0);
+    await expect(access(manager.getCachePath(latePinnedId))).resolves.toBeUndefined();
+  });
 });
