@@ -6,6 +6,14 @@ import { mount } from '@vue/test-utils';
 vi.mock('../utils/message', () => ({
   default: { info: vi.fn(), success: vi.fn(), error: vi.fn(), warning: vi.fn() },
 }));
+// 组件在 <script setup> 中直接 import 这两个组件：用模块级 mock 替代 global.stubs，
+// 避免 stub 失效时引入 Pinia / 主题 / TDesign 依赖导致用例失败。
+vi.mock('./WorkspaceBrand.vue', () => ({
+  default: { name: 'WorkspaceBrand', template: '<a class="brand-stub" href="/">brand</a>' },
+}));
+vi.mock('./ThemeToggle.vue', () => ({
+  default: { name: 'ThemeToggle', template: '<span class="theme-stub" />' },
+}));
 
 import ErrorStatePage from './ErrorStatePage.vue';
 
@@ -14,8 +22,6 @@ function mountPage(props: { status?: number; detail?: string; clientError?: bool
     props,
     global: {
       stubs: {
-        WorkspaceBrand: { template: '<a class="brand-stub" href="/">brand</a>' },
-        ThemeToggle: { template: '<span class="theme-stub" />' },
         't-button': {
           inheritAttrs: false,
           emits: ['click'],
@@ -34,6 +40,8 @@ describe('ErrorStatePage 统一错误页', () => {
     [500, '服务暂时不可用', 'tone-danger', '错误编号'],
   ] as const)('状态 %i 使用独立标题、色调与解决建议', (status, title, tone, tipKeyword) => {
     const wrapper = mountPage({ status });
+    expect(wrapper.find('.brand-stub').exists()).toBe(true);
+    expect(wrapper.find('.theme-stub').exists()).toBe(true);
     expect(wrapper.find('.error-page').classes()).toContain(tone);
     expect(wrapper.find('h1').text()).toBe(title);
     expect(wrapper.find('.error-status').text()).toContain(`HTTP ${status}`);
