@@ -597,4 +597,98 @@ describe('CacheSessionCoordinator direct 直通流（字节模式与窗口约束
     await new Promise((resolve) => setImmediate(resolve));
     expect(releaseLease).toHaveBeenCalledTimes(1);
   });
+
+  it('fetch 建连/等响应头卡住时受首字节超时约束并释放上游租约', async () => {
+    const releaseLease = jest.fn();
+    jest.spyOn(resources, 'acquireUpstreamSlot').mockResolvedValue({
+      id: 'lease-timeout',
+      weight: 1,
+      active: true,
+      release: releaseLease,
+    } as never);
+    coordinator.directFirstByteTimeoutMs = 20;
+    const lateStream = upstreamOf(makePayload(16));
+    let resolveFetch!: (value: { stream: Readable; info: { file_size: number } }) => void;
+    const fetchFn = jest.fn(() => new Promise<{ stream: Readable; info: { file_size: number } }>((resolve) => {
+      resolveFetch = resolve;
+    }));
+
+    await expect(coordinator.getDirectStream('direct-fetch-timeout', fetchFn, 0, undefined))
+      .rejects.toThrow('首字节超时');
+    expect(releaseLease).toHaveBeenCalledTimes(1);
+
+    // 超时后迟到的上游流必须被销毁，避免连接泄漏
+    resolveFetch({ stream: lateStream, info: { file_size: 16 } });
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(lateStream.destroyed).toBe(true);
+  });
+
+  it('空闲超时销毁上游时向下游传递错误，而不是静默截断为 EOF', async () => {
+    const releaseLease = jest.fn();
+    jest.spyOn(resources, 'acquireUpstreamSlot').mockResolvedValue({
+      id: 'lease-idle-timeout',
+      weight: 1,
+      active: true,
+      release: releaseLease,
+    } as never);
+    coordinator.directFirstByteTimeoutMs = 1000;
+    coordinator.directIdleTimeoutMs = 40;
+    let sent = false;
+    const stalled = new Readable({
+      read() {
+        if (!sent) {
+          sent = true;
+          this.push(Buffer.from('first-chunk'));
+        }
+      },
+    });
+    const { stream } = await coordinator.getDirectStream(
+      'direct-idle-timeout',
+      async () => ({ stream: stalled, info: { file_size: 100 } }),
+    );
+
+    await expect(readAll(stream)).rejects.toThrow(/超时/);
+    expect(stalled.destroyed).toBe(true);
+    expect(releaseLease).toHaveBeenCalledTimes(1);
+  });
+
+  it('慢消费者背压挂起期间暂停空闲计时，不误杀健康上游', async () => {
+    coordinator.directFirstByteTimeoutMs = 1000;
+    coordinator.directIdleTimeoutMs = 25;
+    const payload = makePayload(2 * 1024 * 1024);
+    const { stream } = await coordinator.getDirectStream(
+      'direct-backpressure',
+      async () => ({ stream: upstreamOf(payload, 256 * 1024), info: { file_size: payload.length } }),
+      0,
+      undefined,
+      { windowBytes: 1 * 1024 * 1024, expectedSize: payload.length },
+    );
+
+    const received = await readAll(stream, 35);
+    expect(received.equals(payload)).toBe(true);
+  });
+
+  it('取得租约后发现请求已取消：不发起 fetchFn 并归还租约', async () => {
+    const releaseLease = jest.fn();
+    jest.spyOn(resources, 'acquireUpstreamSlot').mockResolvedValue({
+      id: 'lease-preaborted',
+      weight: 1,
+      active: true,
+      release: releaseLease,
+    } as never);
+    const controller = new AbortController();
+    controller.abort();
+    const fetchFn = jest.fn();
+
+    await expect(coordinator.getDirectStream(
+      'direct-preaborted',
+      fetchFn,
+      0,
+      undefined,
+      { signal: controller.signal },
+    )).rejects.toThrow('已取消');
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(releaseLease).toHaveBeenCalledTimes(1);
+  });
 });

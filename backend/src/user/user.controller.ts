@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Put, Delete, Body, Param, Query, UseGuards, ParseUUIDPipe } from '@nestjs/common';
+import { Controller, Get, Post, Put, Delete, Body, Param, Query, UseGuards, ParseUUIDPipe, Req, HttpException, HttpStatus, Optional } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { UserService } from './user.service';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -6,11 +6,17 @@ import { RolesGuard } from '../common/guards/roles.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { User, UserRole } from '../common/entities/user.entity';
 import { CreateUserDto, UpdateRoleDto, BanUserDto, ChangePasswordDto } from './user.dto';
+import type { Request } from 'express';
+import { RateLimitService } from '../common/services/rate-limit.service';
+import { getClientIp } from '../common/utils/client-ip';
 
 @Controller('users')
 @UseGuards(AuthGuard('jwt'), RolesGuard)
 export class UserController {
-  constructor(private userService: UserService) {}
+  constructor(
+    private userService: UserService,
+    @Optional() private readonly rateLimitService?: RateLimitService,
+  ) {}
 
   @Get()
   @Roles(UserRole.ADMIN, UserRole.SUPER_ADMIN)
@@ -82,7 +88,31 @@ export class UserController {
   async changePassword(
     @CurrentUser() user: User,
     @Body() dto: ChangePasswordDto,
+    @Req() req?: Request,
   ) {
+    if (this.rateLimitService) {
+      const ip = req ? getClientIp(req) : 'unknown';
+      const [userLimit, ipLimit] = await Promise.all([
+        this.rateLimitService.checkAndIncrement(
+          `change-password:user:${user.id}`,
+          'change_password',
+          5,
+          15 * 60 * 1000,
+          15 * 60 * 1000,
+        ),
+        this.rateLimitService.checkAndIncrement(
+          `change-password:ip:${ip}`,
+          'change_password_ip',
+          20,
+          15 * 60 * 1000,
+          15 * 60 * 1000,
+        ),
+      ]);
+      if (!userLimit.allowed || !ipLimit.allowed) {
+        const waitMinutes = Math.max(userLimit.waitMinutes ?? 0, ipLimit.waitMinutes ?? 0) || 1;
+        throw new HttpException(`密码修改尝试过于频繁，请 ${waitMinutes} 分钟后重试`, HttpStatus.TOO_MANY_REQUESTS);
+      }
+    }
     await this.userService.changePassword(user.id, dto.oldPassword, dto.newPassword);
     return { message: '密码修改成功' };
   }

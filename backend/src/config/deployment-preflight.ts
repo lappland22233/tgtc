@@ -40,7 +40,8 @@ function parseTrustProxyHops(raw: string | undefined): number | undefined {
  *
  * 告警项（warnings）：
  * - 生产环境既未显式 `SECURE_COOKIE=true` 也未配置 `TRUST_PROXY_HOPS`：
- *   若反向代理未转发 `X-Forwarded-Proto: https`，会话 Cookie 会缺少 Secure 标志。
+ *   后端不再直接信任 `X-Forwarded-Proto`，HTTPS 反代下 `req.secure` 为 false，
+ *   会话 Cookie 会缺少 Secure 标志（登录/分享/XSRF 可能异常）。
  * - 生产环境监听 `0.0.0.0`：应经反向代理暴露，避免 Node 直接监听公网端口。
  * - 账号池/镜像开关已启用但未配置 `TELEGRAM_ACCOUNT_ENCRYPTION_KEY`：
  *   后台新增/轮换账号会被拒绝（不阻断启动，但属可操作性缺口）。
@@ -163,8 +164,8 @@ export function evaluateDeploymentPreflight(
   if (!secureCookieConfigured && hops === undefined) {
     warnings.push(
       '生产环境既未设置 SECURE_COOKIE=true，也未配置 TRUST_PROXY_HOPS：' +
-        '会话 Cookie 仅在反向代理正确转发 X-Forwarded-Proto: https 时才会带 Secure 标志。' +
-        '请显式设置 SECURE_COOKIE=true，或设置 TRUST_PROXY_HOPS=<可信代理层数>，避免 HTTPS 下 Cookie 降级。',
+        '后端不直接信任 X-Forwarded-Proto，HTTPS 反向代理下会话 Cookie 将缺少 Secure 标志（可能导致登录/分享/XSRF 异常）。' +
+        '请显式设置 SECURE_COOKIE=true，或设置 TRUST_PROXY_HOPS=<可信代理层数> 以启用 Express trust proxy。',
     );
   }
 

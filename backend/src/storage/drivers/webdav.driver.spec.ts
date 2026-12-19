@@ -140,8 +140,52 @@ describe('WebDavStorageDriver（mock webdav 客户端）', () => {
     expect(createClient).toHaveBeenCalledTimes(1);
     expect(createClient).toHaveBeenCalledWith(
       'https://dav.example.com/remote.php/dav/files/user',
-      { username: 'user', password: 'pass' },
+      expect.objectContaining({ username: 'user', password: 'pass', httpAgent: expect.anything(), httpsAgent: expect.anything() }),
     );
+  });
+
+  it('凭据变化替换旧客户端与 evictAccount 时销毁 http/https Agent', async () => {
+    clientMock.getDirectoryContents.mockResolvedValue([]);
+    const cache = (driver as unknown as {
+      clients: Map<string, { httpAgent: { destroy: () => void }; httpsAgent: { destroy: () => void } }>;
+    }).clients;
+    try {
+      const firstCtx = makeCtx();
+      await driver.probeAccount(firstCtx);
+      await driver.probeAccount(firstCtx);
+      expect(createClient).toHaveBeenCalledTimes(1);
+      expect(cache.size).toBe(1);
+      const first = [...cache.values()][0];
+      const firstHttpDestroy = jest.spyOn(first.httpAgent, 'destroy');
+      const firstHttpsDestroy = jest.spyOn(first.httpsAgent, 'destroy');
+
+      // 凭据轮换 → 旧指纹缓存项被替换时销毁旧 Agent
+      await driver.probeAccount(makeCtx({ credential: { username: 'user', password: 'pass-2' } }));
+      expect(createClient).toHaveBeenCalledTimes(2);
+      expect(cache.size).toBe(1);
+      expect(firstHttpDestroy).toHaveBeenCalledTimes(1);
+      expect(firstHttpsDestroy).toHaveBeenCalledTimes(1);
+
+      // 停用/撤销驱逐 → 当前缓存项也被销毁，缓存清空
+      const second = [...cache.values()][0];
+      const secondHttpDestroy = jest.spyOn(second.httpAgent, 'destroy');
+      const secondHttpsDestroy = jest.spyOn(second.httpsAgent, 'destroy');
+      driver.evictAccount('acc-1');
+      expect(cache.size).toBe(0);
+      expect(secondHttpDestroy).toHaveBeenCalledTimes(1);
+      expect(secondHttpsDestroy).toHaveBeenCalledTimes(1);
+
+      // 再次驱逐幂等
+      driver.evictAccount('acc-1');
+      expect(secondHttpDestroy).toHaveBeenCalledTimes(1);
+      expect(secondHttpsDestroy).toHaveBeenCalledTimes(1);
+    } finally {
+      for (const entry of cache.values()) {
+        entry.httpAgent.destroy();
+        entry.httpsAgent.destroy();
+      }
+      cache.clear();
+    }
   });
 
   it('WebDAV 无配额概念：不实现 getQuota', () => {

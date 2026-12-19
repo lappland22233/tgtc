@@ -80,7 +80,7 @@ export class TelegramBotTokenCryptoService {
       const iv = Buffer.from(parts[1], 'base64');
       const tag = Buffer.from(parts[2], 'base64');
       const ciphertext = Buffer.from(parts[3], 'base64');
-      const decipher = createDecipheriv(ALGORITHM, this.rootKey, iv);
+      const decipher = createDecipheriv(ALGORITHM, this.rootKey, iv, { authTagLength: 16 });
       decipher.setAuthTag(tag);
       return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
     } catch {

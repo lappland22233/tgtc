@@ -546,8 +546,10 @@ export class ShareService {
     page?: number;
     limit?: number;
   } = {}) {
-    const page = options.page ?? 1;
-    const limit = Math.min(options.limit ?? 20, 100);
+    const rawPage = options.page ?? 1;
+    const rawLimit = options.limit ?? 20;
+    const page = Number.isSafeInteger(rawPage) && rawPage > 0 ? rawPage : 1;
+    const limit = Number.isSafeInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 20;
     const where: Record<string, unknown> = { creatorId, isDeleted: false };
     if (options.targetType) where.targetType = options.targetType;
 

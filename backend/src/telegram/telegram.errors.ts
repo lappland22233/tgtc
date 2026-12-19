@@ -7,27 +7,57 @@ export class TelegramRateLimitError extends Error {
 }
 
 /** Axios exposes a streaming endpoint's Telegram error body as a Readable. */
-export async function readTelegramRetryAfter(response: { data?: unknown; headers?: Record<string, unknown> }): Promise<number> {
+export async function readTelegramErrorBody(
+  response: { data?: unknown },
+  maxBytes = 8_192,
+  timeoutMs = 1_000,
+): Promise<Record<string, unknown> | null> {
   const body = response.data;
-  let decoded = body;
-  if (body instanceof Readable) {
-    const timer = setTimeout(() => body.destroy(), 1_000);
+  if (typeof body === 'string' || body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
     try {
-      const chunks: Buffer[] = [];
-      let size = 0;
-      for await (const chunk of body) {
-        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        size += buffer.length;
-        if (size > 8_192) break;
-        chunks.push(buffer);
+      let text: string;
+      if (typeof body === 'string') {
+        text = body;
+      } else if (body instanceof ArrayBuffer) {
+        text = Buffer.from(body).toString('utf8');
+      } else {
+        // Buffer / DataView / 带偏移的 subarray 必须按 byteOffset/byteLength 取真实视图范围
+        const view = body as ArrayBufferView;
+        text = Buffer.from(view.buffer, view.byteOffset, view.byteLength).toString('utf8');
       }
-      if (size <= 8_192) decoded = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (Buffer.byteLength(text, 'utf8') > maxBytes) return null;
+      const parsed = JSON.parse(text);
+      return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
     } catch {
-      decoded = null;
-    } finally {
-      clearTimeout(timer);
+      return null;
     }
   }
+  if (!(body instanceof Readable)) {
+    return body && typeof body === 'object' ? body as Record<string, unknown> : null;
+  }
+  const timer = setTimeout(() => body.destroy(), timeoutMs);
+  try {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of body) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+      size += buffer.length;
+      if (size > maxBytes) break;
+      chunks.push(buffer);
+    }
+    if (size > maxBytes) return null;
+    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    if (!body.destroyed) body.destroy();
+  }
+}
+
+export async function readTelegramRetryAfter(response: { data?: unknown; headers?: Record<string, unknown> }): Promise<number> {
+  const decoded = await readTelegramErrorBody(response);
   const retryAfter = (decoded as { parameters?: { retry_after?: unknown } } | null)?.parameters?.retry_after;
   const values = [Number(retryAfter), Number(response.headers?.['retry-after'])];
   const valid = values.filter((value) => Number.isSafeInteger(value) && value > 0 && value <= 2_147_483);

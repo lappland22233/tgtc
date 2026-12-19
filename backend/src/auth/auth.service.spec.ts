@@ -543,16 +543,41 @@ describe('AuthService - 邮箱验证开关与登录拦截', () => {
       expect(mockTurnstileService.verify).not.toHaveBeenCalled();
     });
 
-    it('reset_password 不触发 Turnstile 校验', async () => {
+    it('reset_password 同样触发 Turnstile 校验', async () => {
       configureSendCode(true);
+      mockTurnstileService.verify.mockResolvedValue(true);
       mockUserRepo.findOne.mockResolvedValue({ id: 'u-1' });
 
       await service.sendVerificationCode(
-        { email: 'a@example.com', type: 'reset_password' } as any,
+        { email: 'a@example.com', type: 'reset_password', turnstileToken: 'reset-token' } as any,
         '127.0.0.1',
       );
 
-      expect(mockTurnstileService.verify).not.toHaveBeenCalled();
+      expect(mockTurnstileService.verify).toHaveBeenCalledWith('reset-token', 'reset_password', ['example.com']);
+    });
+
+    it('同一邮箱 60 秒冷却期内静默成功，不通过 400 暴露存在性差异', async () => {
+      configureSendCode(false);
+      mockVerificationCodeRepo.findOne.mockResolvedValue({ createdAt: new Date() });
+
+      await expect(service.sendVerificationCode(
+        { email: 'a@example.com', type: 'register' } as any,
+        '127.0.0.1',
+      )).resolves.toBeUndefined();
+      expect(mockDataSource.transaction).not.toHaveBeenCalled();
+      expect(mockMailerService.sendVerificationCode).not.toHaveBeenCalled();
+    });
+
+    it('reset_password 缺少 Turnstile token 时被拒绝且不发邮件', async () => {
+      configureSendCode(true);
+      mockTurnstileService.verify.mockResolvedValue(false);
+      mockUserRepo.findOne.mockResolvedValue({ id: 'u-1' });
+
+      await expect(service.sendVerificationCode(
+        { email: 'a@example.com', type: 'reset_password' } as any,
+        '127.0.0.1',
+      )).rejects.toThrow('安全校验失败');
+      expect(mockMailerService.sendVerificationCode).not.toHaveBeenCalled();
     });
   });
 

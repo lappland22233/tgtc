@@ -60,6 +60,29 @@ SHORT_TIMEOUT="$TMP/short-timeout.conf"
 sed 's/proxy_read_timeout 210s;/proxy_read_timeout 60s;/' "$TEMPLATE_CONF" > "$SHORT_TIMEOUT"
 check 'proxy_read_timeout 过小 → 判定失败' '1' "$(verify_nginx_text "$(cat "$SHORT_TIMEOUT")" >/dev/null 2>&1; echo $?)"
 
+# 完整性回归：单位后缀不得被截断（210ms ≠ 210m），复合时长不得被静默截成前缀
+MS_TIMEOUT="$TMP/ms-timeout.conf"
+sed 's/proxy_read_timeout 210s;/proxy_read_timeout 210ms;/' "$TEMPLATE_CONF" > "$MS_TIMEOUT"
+check 'proxy_read_timeout 210ms → 判定失败（不误读为 210m）' '1' \
+  "$(verify_nginx_text "$(cat "$MS_TIMEOUT")" >/dev/null 2>&1; echo $?)"
+check 'proxy_read_timeout 非法值报告明确拒绝 ms' '1' \
+  "$(verify_nginx_text "$(cat "$MS_TIMEOUT")" 2>/dev/null | grep -c '配置值非法' || true)"
+
+COMPOUND_TIMEOUT="$TMP/compound-timeout.conf"
+sed 's/proxy_read_timeout 210s;/proxy_read_timeout 3m30s;/' "$TEMPLATE_CONF" > "$COMPOUND_TIMEOUT"
+check 'proxy_read_timeout 3m30s → 判定失败（不截断为 3m）' '1' \
+  "$(verify_nginx_text "$(cat "$COMPOUND_TIMEOUT")" >/dev/null 2>&1; echo $?)"
+
+THREE_MIN_TIMEOUT="$TMP/three-min-timeout.conf"
+sed 's/proxy_read_timeout 210s;/proxy_read_timeout 3m;/' "$TEMPLATE_CONF" > "$THREE_MIN_TIMEOUT"
+check 'proxy_read_timeout 3m（180s）→ 判定失败' '1' \
+  "$(verify_nginx_text "$(cat "$THREE_MIN_TIMEOUT")" >/dev/null 2>&1; echo $?)"
+
+FOUR_MIN_TIMEOUT="$TMP/four-min-timeout.conf"
+sed 's/proxy_read_timeout 210s;/proxy_read_timeout 4m;/' "$TEMPLATE_CONF" > "$FOUR_MIN_TIMEOUT"
+check 'proxy_read_timeout 4m（240s）→ 通过' '0' \
+  "$(verify_nginx_text "$(cat "$FOUR_MIN_TIMEOUT")" >/dev/null 2>&1; echo $?)"
+
 STRIP_RANGE="$TMP/strip-range.conf"
 awk '{ print } /proxy_buffering off;/ && !done { print "    proxy_set_header Range \"\";"; done=1 }' \
   "$TEMPLATE_CONF" > "$STRIP_RANGE"

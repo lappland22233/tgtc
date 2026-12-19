@@ -57,9 +57,9 @@ SQLite 备份前应停止应用或使用 SQLite 在线备份能力取得一致�
 | `CORS_ORIGINS` | - | 逗号分隔的允许来源，优先于 `FRONTEND_URL` |
 | `JWT_SECRET` | - | 至少 32 字符，启动必检 |
 | `JWT_EXPIRES_IN` | `7d` | JWT 有效期。**同时决定 `access_token` 与 `XSRF-TOKEN` 两个 Cookie 的 maxAge**（`common/utils/jwt-expiry.ts`），三者始终对齐。支持 `7d`/`1h`/`30m`/`60s`/`500ms`/`2w`/`1y` 与纯秒数；非法值回退 7 天。缩短有效期可降低令牌泄漏后的可用窗口，但当前无刷新/轮换机制，过期即需重新登录 |
-| `SECURE_COOKIE` | `false` | HTTPS 生产环境必须显式设为 `true` |
+| `SECURE_COOKIE` | `false` | HTTPS 生产环境必须显式设为 `true`。后端只信任此值或 Express `req.secure`（联合 `TRUST_PROXY_HOPS`），不直接读取 `X-Forwarded-Proto` |
 | `TOKEN_EXTRACTION_MODE` | `both` | `both` 或 `cookie_only` |
-| `TRUST_PROXY_HOPS` | 未设置 | Express 信任的反向代理跳数；位于反代之后必须设置（如 `1`）。**同时决定 WebSocket 告警网关的握手 IP 解析**（`common/utils/client-ip.ts` 的 `getSocketClientIp`）：未设置时取 socket 对端地址，完全不信任 `X-Forwarded-For` |
+| `TRUST_PROXY_HOPS` | 未设置 | Express 信任的反向代理跳数；位于反代之后必须设置（如 `1`），否则 `req.secure` 为 false、HTTPS 下 Cookie 会缺少 `Secure`（除非 `SECURE_COOKIE=true`）。**同时决定 WebSocket 告警网关的握手 IP 解析**（`common/utils/client-ip.ts` 的 `getSocketClientIp`）：未设置时取 socket 对端地址，完全不信任 `X-Forwarded-For` |
 | `CODE_HMAC_SECRET` | 回退 `JWT_SECRET` | 邮箱验证码 HMAC 密钥，至少 32 字符（`auth/auth.service.ts`）。建议与 JWT 签名密钥分离，避免一处泄漏同时影响登录令牌与验证码 |
 | `API_KEY_ENCRYPTION_KEY` | 未设置 | API 密钥可重显明文的根密钥：**32 字节，base64 或 hex**（`api-key/api-key-crypto.service.ts`）。生成：`openssl rand -base64 32`。未配置时新建密钥无法在界面重显明文，仅保留前缀识别 |
 | `MEDIA_TICKET_SECRET` | 回退 `JWT_SECRET` | 分享媒体票据签名密钥（`common/services/media-ticket.service.ts`）。票据供 Android 系统媒体栈后续不携带 Cookie 的 Range 请求使用，建议独立密钥 |

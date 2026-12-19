@@ -209,6 +209,22 @@ TEST(FileStream, LocalFileRecoveryPolicy) {
   ASSERT_FALSE(file_stream_fails_on_stopped_download(true, true));
 }
 
+TEST(FileStream, RedownloadRetryPolicy) {
+  using telegram_bot_api::MAX_FILE_STREAM_REDOWNLOAD_REQUESTS;
+  using telegram_bot_api::file_stream_can_request_redownload;
+  using telegram_bot_api::file_stream_should_abort_stopped_download;
+
+  for (int i = 0; i < MAX_FILE_STREAM_REDOWNLOAD_REQUESTS; ++i) {
+    ASSERT_TRUE(file_stream_can_request_redownload(i));
+  }
+  ASSERT_FALSE(file_stream_can_request_redownload(MAX_FILE_STREAM_REDOWNLOAD_REQUESTS));
+
+  // The callback that just triggered a re-download must not abort with 502 immediately.
+  ASSERT_FALSE(file_stream_should_abort_stopped_download(false, true, true));
+  ASSERT_TRUE(file_stream_should_abort_stopped_download(false, true, false));
+  ASSERT_FALSE(file_stream_should_abort_stopped_download(false, false, false));
+}
+
 TEST(FileStream, ReassemblesExactBytes) {
   for (td::int64 total_size : {1, 255, 256, 257, 1025, 65537}) {
     td::vector<std::uint8_t> source(static_cast<std::size_t>(total_size));

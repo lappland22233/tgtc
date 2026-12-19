@@ -152,6 +152,7 @@ const verifying = ref(false);
 const retrying = ref(false);
 let requestGeneration = 0;
 let activeRequest: AbortController | null = null;
+let activeVerifyRequest: AbortController | null = null;
 let verifyGeneration = 0;
 
 function isCurrent(generation: number): boolean {
@@ -282,6 +283,8 @@ async function onPasswordSubmit(pwd: string) {
   // B-22：验证请求必须用独立 controller。复用 activeRequest.signal 时，验证期间
   // 若 fetchInfo 被重新触发（凭据过期 / 重试）会 abort 掉正在进行的验证请求。
   const verifyController = new AbortController();
+  activeVerifyRequest?.abort();
+  activeVerifyRequest = verifyController;
   try {
     const res = await fetch(`/api/s/${encodeURIComponent(token.value)}/verify`, {
       signal: verifyController.signal,
@@ -318,6 +321,7 @@ async function onPasswordSubmit(pwd: string) {
     // 只按 verifyId 守卫复位：requestGeneration 变化（fetchInfo 重跑）不得让
     // 提交按钮永久停在 loading 态。
     if (verifyId === verifyGeneration) verifying.value = false;
+    if (activeVerifyRequest === verifyController) activeVerifyRequest = null;
   }
 }
 
@@ -334,6 +338,8 @@ onUnmounted(() => {
   requestGeneration++;
   verifyGeneration++;
   activeRequest?.abort();
+  activeVerifyRequest?.abort();
+  activeVerifyRequest = null;
 });
 watch(token, async (newToken, oldToken) => {
   // H-02 修复：分享 token 改变 = 离开原分享授权域，
@@ -344,6 +350,10 @@ watch(token, async (newToken, oldToken) => {
   isEncrypted.value = false;
   passwordError.value = '';
   verifying.value = false;
+  // 切换分享时作废并中止在途密码校验，避免旧 token 的 /verify 响应或延迟失败写入新页面
+  verifyGeneration++;
+  activeVerifyRequest?.abort();
+  activeVerifyRequest = null;
   state.value = { kind: 'loading' };
   await fetchInfo();
 });

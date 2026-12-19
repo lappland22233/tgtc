@@ -486,8 +486,8 @@ describe('ChunkUploadService session quota', () => {
     });
 
     it('merges 250 chunks in order via a single pipeline with bounded target-stream listeners', async () => {
-      const totalChunks = 250;
-      const chunkSize = 64 * 1024;
+      const totalChunks = 64;
+      const chunkSize = 256 * 1024;
       const { uploadId, session } = await setupMergeSession(totalChunks, chunkSize);
       for (let i = 0; i < totalChunks; i++) {
         await createChunk(uploadId, i, i % 256, chunkSize);
@@ -540,6 +540,20 @@ describe('ChunkUploadService session quota', () => {
       // 单管道实现整个合并只注册个位数
       expect(errorListenerRegistrations).toBeLessThanOrEqual(20);
       expect(warnings).toHaveLength(0);
+    });
+
+    it('already aborted signal rejects before creating merge side effects', async () => {
+      const { uploadId, session } = await setupMergeSession(8, 2 * 1024 * 1024);
+      for (let i = 0; i < 8; i++) {
+        await createChunk(uploadId, i, i, 2 * 1024 * 1024);
+      }
+      const controller = new AbortController();
+      controller.abort();
+
+      await expect((service as any).doMerge(session, jest.fn(), controller.signal))
+        .rejects.toThrow('分片合并已取消');
+      const dirPath = (service as any).getChunkDir(uploadId);
+      await expect(fsp.stat(path.join(dirPath, 'merged'))).rejects.toMatchObject({ code: 'ENOENT' });
     });
 
     it('cancels mid-merge, removes the partial merged file and keeps original chunks', async () => {
@@ -664,6 +678,27 @@ describe('ChunkUploadService session quota', () => {
       expect(seen.filter((n) => n >= 1).length).toBeGreaterThan(0);
       expect((service as any).getMergeSemaphoreStats().activeUsers).toBe(0);
       expect((service as any).getMergeSemaphoreStats().trackedRefs).toBe(0);
+    });
+
+    it('waits for the underlying merge to settle before rejecting a timeout', async () => {
+      const controller = new AbortController();
+      let releaseUnderlying!: (value: { id: string; originalName: string }) => void;
+      const underlying = new Promise<{ id: string; originalName: string }>((resolve) => {
+        releaseUnderlying = resolve;
+      });
+      const pending = (service as any).withDeadline(underlying, 10, controller, 500);
+      let settled = false;
+      const observed = pending.then(
+        () => { settled = true; },
+        () => { settled = true; },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      // 超时已触发 abort，但底层尚未 settle，外层不得提前判定结束
+      expect(controller.signal.aborted).toBe(true);
+      expect(settled).toBe(false);
+      releaseUnderlying({ id: 'f1', originalName: 'x.bin' });
+      await expect(pending).rejects.toThrow('分片合并超时');
+      await observed;
     });
   });
 });

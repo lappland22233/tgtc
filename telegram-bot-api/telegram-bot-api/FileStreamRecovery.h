@@ -25,4 +25,11 @@ namespace telegram_bot_api {
 bool file_stream_waits_for_redownload(bool download_completed, bool first_byte_sent);
 bool file_stream_fails_on_stopped_download(bool download_completed, bool first_byte_sent);
 
+// Bounded redownload retries: TDLib may keep revoking the completed state, but the stream must
+// not ask for a re-download indefinitely.
+constexpr int MAX_FILE_STREAM_REDOWNLOAD_REQUESTS = 3;
+bool file_stream_can_request_redownload(int requests_made);
+bool file_stream_should_abort_stopped_download(bool download_completed, bool first_byte_sent,
+                                               bool redownload_requested_in_callback);
+
 }  // namespace telegram_bot_api

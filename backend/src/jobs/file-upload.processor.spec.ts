@@ -233,7 +233,7 @@ describe('FileUploadProcessor failure persistence', () => {
     );
     // ready 原生 SQL 再次清空，覆盖任务恢复/旧数据边界；status IN 允许覆盖僵尸任务误标的 error
     expect(repo.query).toHaveBeenCalledWith(
-      'UPDATE files SET status = $1, "uploadFailureReason" = NULL, "overwriteSnapshot" = NULL WHERE id = $2 AND status IN ($3, $4) AND "uploadVersion" = $5 RETURNING id',
+      'UPDATE files SET status = $1, "uploadFailureReason" = NULL, "overwriteSnapshot" = NULL WHERE id = $2 AND status IN ($3, $4) AND "uploadVersion" = $5 AND "isDeleted" = false RETURNING id',
       ['ready', fileId, 'processing', 'error', uploadVersion],
     );
   });
@@ -249,7 +249,7 @@ describe('FileUploadProcessor failure persistence', () => {
     await processor.uploadToTelegram(makeJob(0));
 
     expect(repo.query).toHaveBeenCalledWith(
-      'UPDATE files SET status = $1, "uploadFailureReason" = NULL, "overwriteSnapshot" = NULL WHERE id = $2 AND status IN ($3, $4) AND "uploadVersion" = $5 RETURNING id',
+      'UPDATE files SET status = $1, "uploadFailureReason" = NULL, "overwriteSnapshot" = NULL WHERE id = $2 AND status IN ($3, $4) AND "uploadVersion" = $5 AND "isDeleted" = false RETURNING id',
       ['ready', fileId, 'processing', 'error', uploadVersion],
     );
   });
@@ -306,7 +306,7 @@ describe('FileUploadProcessor failure persistence', () => {
 
     // 置 ready 条件 SQL 必须执行且命中（query 返回 1 行）
     expect(repo.query).toHaveBeenCalledWith(
-      'UPDATE files SET status = $1, "uploadFailureReason" = NULL, "overwriteSnapshot" = NULL WHERE id = $2 AND status IN ($3, $4) AND "uploadVersion" = $5 RETURNING id',
+      'UPDATE files SET status = $1, "uploadFailureReason" = NULL, "overwriteSnapshot" = NULL WHERE id = $2 AND status IN ($3, $4) AND "uploadVersion" = $5 AND "isDeleted" = false RETURNING id',
       ['ready', fileId, 'processing', 'error', uploadVersion],
     );
     // 预热不再置状态后，这里是唯一置 ready 入口：命中后来源登记与镜像触发必然执行

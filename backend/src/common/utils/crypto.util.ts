@@ -76,7 +76,7 @@ export function decryptPassword(encrypted: string): string {
     const iv = Buffer.from(ivHex, 'hex');
     const encryptedData = Buffer.from(encryptedHex, 'hex');
     const authTag = Buffer.from(authTagHex, 'hex');
-    const decipher = createDecipheriv(ALGORITHM, getKey(), iv);
+    const decipher = createDecipheriv(ALGORITHM, getKey(), iv, { authTagLength: 16 });
     decipher.setAuthTag(authTag);
     const decrypted = Buffer.concat([decipher.update(encryptedData), decipher.final()]);
     return decrypted.toString('utf8');

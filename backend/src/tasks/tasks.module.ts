@@ -13,6 +13,7 @@ import { TelegramBotFileGrant } from '../common/entities/telegram-bot-file-grant
 import { StorageModule } from '../storage/storage.module';
 import { TelegramBotModule } from '../telegram-bot/telegram-bot.module';
 import { QUEUE_NAMES } from '../jobs/bull-queue.module';
+import { FileModule } from '../file/file.module';
 
 @Module({
   imports: [
@@ -20,6 +21,7 @@ import { QUEUE_NAMES } from '../jobs/bull-queue.module';
     BullModule.registerQueue({ name: QUEUE_NAMES.FILE_UPLOAD }),
     StorageModule,
     TelegramBotModule,
+    FileModule,
   ],
   providers: [TasksService],
   // TasksService 仅为内部 @Cron 定时调度使用，无需 exports

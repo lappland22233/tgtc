@@ -39,11 +39,40 @@ require_linux; require_cmd sha256sum; require_cmd flock; acquire_lock
 [[ -r "$ENV_FILE" ]] || die "$EXIT_PRECHECK" "无法读取应用环境文件：$ENV_FILE"
 # Only accepts simple KEY=VALUE lines; deliberately does not source .env.
 env_value() {
-  local key=$1 value
-  value=$(sed -n "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//p" "$ENV_FILE" | tail -n1)
+  local key=$1 value out quote c i
+  value=$(sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\?${key}[[:space:]]*=[[:space:]]*//p" "$ENV_FILE" | tail -n1)
   value=${value%$'\r'}
-  if [[ ${value:0:1} == '"' && ${value: -1} == '"' ]]; then value=${value:1:${#value}-2}; fi
-  if [[ ${value:0:1} == "'" && ${value: -1} == "'" ]]; then value=${value:1:${#value}-2}; fi
+  # 去掉引号外的行尾注释，并保留引号内的 # 字符
+  out=''
+  quote=''
+  for ((i = 0; i < ${#value}; i++)); do
+    c=${value:i:1}
+    if [[ -z $quote ]]; then
+      if [[ $c == '#' ]]; then
+        # 无引号值仅在值开头或前导空白后的 # 才是注释；foo#bar 的 # 属于值
+        if (( i == 0 )) || [[ ${value:i-1:1} == [[:space:]] ]]; then break; fi
+      elif [[ $c == "'" || $c == '"' ]]; then
+        quote=$c
+      fi
+      out+=$c
+    elif [[ $quote == '"' && $c == '\' && $((i + 1)) -lt ${#value} ]]; then
+      # 双引号内反斜杠转义下一个字符（至少处理 \" 与 \\），不提前结束引号
+      next=${value:i+1:1}
+      if [[ $next == '"' || $next == '\' ]]; then
+        out+=$next
+      else
+        out+=$c$next
+      fi
+      i=$((i + 1))
+    else
+      out+=$c
+      if [[ $c == "$quote" ]]; then quote=''; fi
+    fi
+  done
+  value=${out%"${out##*[![:space:]]}"}
+  value=${value#"${value%%[![:space:]]*}"}
+  if (( ${#value} >= 2 )) && [[ ${value:0:1} == '"' && ${value: -1} == '"' ]]; then value=${value:1:${#value}-2}; fi
+  if (( ${#value} >= 2 )) && [[ ${value:0:1} == "'" && ${value: -1} == "'" ]]; then value=${value:1:${#value}-2}; fi
   printf '%s' "$value"
 }
 DB_TYPE=$(env_value DB_TYPE); DB_TYPE=${DB_TYPE:-postgres}
@@ -79,8 +108,8 @@ case "$DB_TYPE" in
     [[ "$DB_DATABASE" = /* ]] || DB_DATABASE="$BACKEND_WORKDIR/$DB_DATABASE"
     [[ -f "$DB_DATABASE" ]] || die "$EXIT_PRECHECK" "SQLite 数据库不存在：$DB_DATABASE"
     if systemctl is-active --quiet "$SERVICE"; then
-      restart_service=true
       systemctl stop "$SERVICE"
+      restart_service=true
     fi
     (cd "$DEST" && sqlite3 "$DB_DATABASE" '.backup database.sqlite')
     [[ "$(sqlite3 "$DEST/database.sqlite" 'PRAGMA integrity_check;')" == ok ]] || die "$EXIT_VERIFY" 'SQLite 备份完整性检查失败。'

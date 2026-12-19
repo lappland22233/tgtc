@@ -17,6 +17,7 @@ import { File } from '../common/entities/file.entity';
 import { TelegramBotFileGrant } from '../common/entities/telegram-bot-file-grant.entity';
 import { StorageRouterService } from '../storage/storage-router.service';
 import { BotTransferTrackerService } from '../telegram-bot/bot-transfer-tracker.service';
+import { FileService } from '../file/file.service';
 import { QUEUE_NAMES } from '../jobs/bull-queue.module';
 import { isRemoteStorageBackend } from '../storage/storage.types';
 
@@ -56,6 +57,8 @@ export class TasksService {
     private storageRouter: StorageRouterService | null = null,
     @Optional() @Inject(BotTransferTrackerService)
     private transferTracker?: BotTransferTrackerService,
+    @Optional() @Inject(FileService)
+    private fileService?: FileService,
   ) {}
 
   /** 失败的远端清理记录重试调度（grantId -> { attempts, nextRetry }），防止失败记录饥饿后续正常文件 */
@@ -78,13 +81,8 @@ export class TasksService {
 
       // 分页扫描待清理记录，跳过重试冷却中的记录，防止失败记录（如凭据已吊销的账号）饥饿阻塞后续正常文件
       const BATCH_SIZE = 100;
-      const MAX_SCAN_PAGES = 5;
+      const MAX_SCAN_PAGES = 50;
       const eligibleGrants: TelegramBotFileGrant[] = [];
-
-      const inCoolingIds = Array.from(this.purgeRetrySchedule.entries())
-        .filter(([_, r]) => nowMs < r.nextRetry)
-        .map(([id]) => id)
-        .slice(0, 500);
 
       for (let page = 0; page < MAX_SCAN_PAGES; page += 1) {
         const qb = this.grantRepository
@@ -95,10 +93,6 @@ export class TasksService {
           )
           .andWhere('grant.storagePurgedAt IS NULL')
           .andWhere('(grant.expiresAt < :now OR grant.revokedAt IS NOT NULL)', { now });
-
-        if (inCoolingIds.length > 0) {
-          qb.andWhere('grant.id NOT IN (:...inCoolingIds)', { inCoolingIds });
-        }
 
         qb.orderBy('grant.expiresAt', 'ASC');
 
@@ -122,7 +116,16 @@ export class TasksService {
         if (eligibleGrants.length >= BATCH_SIZE) break;
       }
 
-      if (eligibleGrants.length === 0) return;
+      if (eligibleGrants.length === 0) {
+        // 清理已过期且不再存在的冷却记录，避免 Map 随历史失败 grant 无限增长。
+        const now2 = Date.now();
+        for (const [id, retry] of this.purgeRetrySchedule.entries()) {
+          if (now2 - retry.nextRetry > 24 * 60 * 60 * 1000) {
+            this.purgeRetrySchedule.delete(id);
+          }
+        }
+        return;
+      }
 
       let deletedCount = 0;
       for (const grant of eligibleGrants) {
@@ -350,10 +353,11 @@ export class TasksService {
       let totalMarked = 0;
       let batches = 0;
       let marked = 0;
+      let batchSize = 0;
       do {
-        const batchIds = await this.fileRepository
+        const batchFiles = await this.fileRepository
           .createQueryBuilder('file')
-          .select('file.id')
+          .select(['file.id', 'file.uploadVersion'])
           .where('file.status = :status', { status: 'processing' })
           .andWhere('file.uploadStage IN (:...stages)', { stages: ['pending', 'uploading'] })
           // 已回填 telegramFilePath 的文件不算僵尸（可能有有效引用）
@@ -363,7 +367,30 @@ export class TasksService {
           .limit(BATCH_SIZE)
           .getMany();
 
-        if (batchIds.length === 0) break;
+        batchSize = batchFiles.length;
+        if (batchSize === 0) break;
+
+        // 覆盖上传的 processing 记录可能仍有 overwriteSnapshot：优先回滚旧内容引用，
+        // 不能像普通新建上传那样直接置 error（否则原文件永远丢失）。
+        const batchIds: File[] = [];
+        for (const file of batchFiles) {
+          if (this.fileService && typeof file.uploadVersion === 'number') {
+            try {
+              if (await this.fileService.rollbackOverwriteIfSnapshot(file.id, file.uploadVersion)) {
+                totalMarked += 1;
+                continue;
+              }
+            } catch (error) {
+              this.logger.warn(`僵尸文件覆盖回滚失败 fileId=${file.id}: ${(error as Error).message}`);
+            }
+          }
+          batchIds.push(file);
+        }
+        if (batchIds.length === 0) {
+          marked = 0;
+          batches++;
+          continue;
+        }
 
         const result = await this.fileRepository
           .createQueryBuilder()
@@ -382,9 +409,9 @@ export class TasksService {
         marked = result.affected ?? 0;
         totalMarked += marked;
         batches++;
-      } while (marked === BATCH_SIZE && batches < MAX_BATCHES);
+      } while (batchSize === BATCH_SIZE && batches < MAX_BATCHES);
 
-      if (batches >= MAX_BATCHES && marked === BATCH_SIZE) {
+      if (batches >= MAX_BATCHES && batchSize === BATCH_SIZE) {
         this.logger.warn(
           `僵尸 processing 恢复达到单次任务批次上限 (${MAX_BATCHES})，剩余记录将在下次任务继续`,
         );

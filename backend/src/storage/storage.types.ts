@@ -140,6 +140,8 @@ export interface StorageBackendDriver {
   deleteObject(ctx: StorageAccountContext, objectRef: string): Promise<void>;
   probeAccount(ctx: StorageAccountContext): Promise<StorageProbeResult>;
   getQuota?(ctx: StorageAccountContext): Promise<StorageQuota>;
+  /** 账号删除/凭据撤销时驱逐该账号的缓存客户端，避免连接池与句柄滞留 */
+  evictAccount?(accountId: string): void;
 }
 
 /** 统一上传回执（FileService / FileUploadProcessor 共用形状） */

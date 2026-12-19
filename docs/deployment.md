@@ -238,7 +238,7 @@ DOTENV_CONFIG_PATH="$APP_WORKDIR/.env" MIGRATION_TARGET="$APP_WORKDIR/data/conve
    - `tmp/logs`：应用日志
 2. **反向代理**：正确设置 `X-Forwarded-For` 和 `X-Forwarded-Proto`，并匹配 `TRUST_PROXY_HOPS`。Node 必须监听 `127.0.0.1`（`.env.example` 默认值），由反向代理暴露公网。
 3. **大文件**：提高代理请求体限制和读写超时；下载链路应关闭不必要的代理缓冲并透传 Range 请求。
-4. **HTTPS**：设置 `SECURE_COOKIE=true`，配置明确的 `CORS_ORIGINS`，不要使用通配符。若 TLS 在反向代理终止，必须同时设置 `TRUST_PROXY_HOPS`（使后端识别 `X-Forwarded-Proto: https`）或显式 `SECURE_COOKIE=true`，否则会话 Cookie 将缺少 `Secure` 标志。启动预检会对生产环境下的不安全组合发出明确告警（见下）。
+4. **HTTPS**：设置 `SECURE_COOKIE=true`，配置明确的 `CORS_ORIGINS`，不要使用通配符。若 TLS 在反向代理终止，必须显式设置 `SECURE_COOKIE=true`，或设置 `TRUST_PROXY_HOPS`（让 Express 的 `trust proxy` 依据 `X-Forwarded-Proto` 推导 `req.secure`）。后端**不再直接读取** `X-Forwarded-Proto`；未配置上述任一项时 HTTPS 下会话 Cookie 将缺少 `Secure` 标志，可能导致登录/分享/XSRF 异常。启动预检会对生产环境下的不安全组合发出明确告警（见下）。
 5. **迁移**：生产环境保持 `DB_SYNCHRONIZE=false`，部署前运行 `npm run migration:run`。
 6. **多实例：当前版本不支持**。本版本必须**单后端实例**部署（PostgreSQL + Redis + Telegram Bot API 可共享，但后端进程只能有一个）。原因是核心链路上仍有进程内内存态，多实例会直接导致功能异常：
    - 分片上传会话（`chunk-upload.service.ts` 的 `sessions`）：实例 A 创建的会话分片落到实例 B 会 `session not found`，大文件分片上传**随机失败**；

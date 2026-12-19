@@ -9,6 +9,7 @@ import { getClientIp } from '../common/utils/client-ip';
 import { JwtService } from '@nestjs/jwt';
 import { RateLimitService } from '../common/services/rate-limit.service';
 import { generateXsrfToken, getXsrfCookieOptions, XSRF_COOKIE_NAME } from '../common/utils/xsrf';
+import { isSecureRequest } from '../common/utils/secure-request';
 import { jwtExpiryMs } from '../common/utils/jwt-expiry';
 
 /**
@@ -23,7 +24,7 @@ const getCookieOptions = (req: Request) => ({
   httpOnly: true,
   // 生产环境建议设置 SECURE_COOKIE=true 强制 secure 标志，
   // 避免因反向代理未正确设置 X-Forwarded-Proto 导致 Cookie 降级为非 secure
-  secure: process.env.SECURE_COOKIE === 'true' || req.secure || req.headers['x-forwarded-proto'] === 'https',
+  secure: isSecureRequest(req),
   // lax: 兼容邮件验证链接等顶级导航跨站场景，安全性仍高于 none
   // （strict 会阻止邮件链接跨站跳转时携带 Cookie，导致用户需重新登录）
   sameSite: 'lax' as const,

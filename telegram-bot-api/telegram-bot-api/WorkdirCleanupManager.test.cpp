@@ -13,6 +13,7 @@
 #include <chrono>
 #include <filesystem>
 #include <limits>
+#include <string>
 #include <thread>
 #include <unordered_map>
 
@@ -64,6 +65,35 @@ TEST(WorkdirCleanup, RetriesDeletionThreeTimesThenSucceeds) {
   ASSERT_TRUE(telegram_bot_api::delete_workdir_file_with_retries(
       "candidate", [&](const td::string &) { return ++attempts == 4; }, 3));
   ASSERT_EQ(4, attempts);
+}
+
+TEST(WorkdirCleanup, RetrySleepBudgetIsCappedPerRound) {
+  td::int64 budget = 20;
+  td::int32 attempts = 0;
+  ASSERT_FALSE(telegram_bot_api::delete_workdir_file_with_retries(
+      "candidate", [&](const td::string &) { attempts++; return false; }, 3, &budget));
+  ASSERT_EQ(4, attempts);
+  ASSERT_EQ(0, budget);
+}
+
+TEST(WorkdirCleanup, ManyFailedDeletionsDoNotSleepUnbounded) {
+  TempWorkdir dir;
+  for (int i = 0; i < 20; i++) {
+    dir.file("undeletable-" + std::to_string(i), "data");
+  }
+  td::int32 attempts = 0;
+  auto started = std::chrono::steady_clock::now();
+  auto result = telegram_bot_api::run_workdir_cleanup(
+      config_for(dir), {}, [&](const td::string &) {
+        attempts++;
+        return false;
+      }, 30);
+  auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started).count();
+  ASSERT_EQ(20, result.failed_files);
+  ASSERT_EQ(80, attempts);  // 20 个文件仍各尝试 4 次
+  // 旧实现每个失败文件睡满 120ms 会阻塞约 2.4s；预算上限后总计仅约 30ms。
+  ASSERT_TRUE(elapsed_ms < 1000);
 }
 
 TEST(WorkdirCleanup, ContinuesRoundAfterFailedDeletion) {

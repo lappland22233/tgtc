@@ -7,6 +7,7 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
+import { NodeHttpHandler } from '@smithy/node-http-handler';
 import { createHash, randomUUID } from 'crypto';
 import { Readable } from 'stream';
 import type { S3BackendConfig } from '../../common/entities/storage-backend.entity';
@@ -203,9 +204,26 @@ export class S3StorageDriver implements StorageBackendDriver {
       endpoint: config.endpoint || undefined,
       forcePathStyle: config.forcePathStyle === true,
       credentials: { accessKeyId, secretAccessKey },
+      requestHandler: new NodeHttpHandler({
+        connectionTimeout: Number(process.env.STORAGE_S3_CONNECT_TIMEOUT_MS) > 0
+          ? Number(process.env.STORAGE_S3_CONNECT_TIMEOUT_MS)
+          : 10_000,
+        requestTimeout: Number(process.env.STORAGE_S3_REQUEST_TIMEOUT_MS) > 0
+          ? Number(process.env.STORAGE_S3_REQUEST_TIMEOUT_MS)
+          : 300_000,
+      }),
     });
     this.clients.set(cacheKey, client);
     return client;
+  }
+
+  evictAccount(accountId: string): void {
+    for (const [key, client] of this.clients.entries()) {
+      if (key.startsWith(`${accountId}:`)) {
+        client.destroy();
+        this.clients.delete(key);
+      }
+    }
   }
 
   /** AWS SDK 错误分类：先按语义名，再按 HTTP 状态码 */

@@ -120,6 +120,7 @@ void FileStreamConnection::on_file_progress(td::int64 reported_total_size, td::s
       send_closure(cleanup_manager_, &WorkdirCleanupManager::retain_file, local_path_);
     }
   }
+  bool redownload_requested_now = false;
   if (download_completed_ && !is_completed) {
     // G17-01: TDLib revoked the completion it had reported before, because its local copy is gone
     // (workdir cleanup, workdir change, ...). The prefix reported earlier describes a file that no
@@ -128,14 +129,15 @@ void FileStreamConnection::on_file_progress(td::int64 reported_total_size, td::s
     LOG(WARNING) << "TDLib revoked the completed state of file " << file_id_ << " at offset " << cursor_.next_offset
                  << "; waiting for it to be downloaded again";
     drop_stale_download_state();
-    request_file_redownload();
+    redownload_requested_now = request_file_redownload();
   }
   auto status = cursor_.update_progress(download_offset, downloaded_prefix_size, is_completed);
   if (status.is_error()) {
     return abort(std::move(status));
   }
   download_completed_ = download_completed_ || is_completed;
-  if (!is_downloading_active && file_stream_fails_on_stopped_download(download_completed_, first_byte_sent_)) {
+  if (!is_downloading_active && file_stream_should_abort_stopped_download(
+          download_completed_, first_byte_sent_, redownload_requested_now)) {
     // G17-01: never treat "not completed and not downloading" as fatal before the first byte is
     // sent. A cold file whose download has not started yet, and the re-check of a stale local
     // location, both look exactly like this; the download errors are reported through
@@ -161,12 +163,13 @@ void FileStreamConnection::drop_stale_download_state() {
   set_timeout_in(config_.first_byte_timeout);
 }
 
-void FileStreamConnection::request_file_redownload() {
-  if (redownload_requested_ || file_id_ <= 0 || client_.empty()) {
-    return;
+bool FileStreamConnection::request_file_redownload() {
+  if (file_id_ <= 0 || client_.empty() || !file_stream_can_request_redownload(redownload_requests_)) {
+    return false;
   }
-  redownload_requested_ = true;
+  ++redownload_requests_;
   send_closure(client_, &Client::request_file_redownload, file_id_, cursor_.total_size);
+  return true;
 }
 
 void FileStreamConnection::try_read() {
@@ -207,7 +210,10 @@ void FileStreamConnection::try_read() {
       LOG(WARNING) << "TDLib local file is missing for file " << file_id_ << " although it was reported as downloaded; "
                    << "waiting for it to be downloaded again: " << file.error();
       drop_stale_download_state();
-      request_file_redownload();
+      if (!request_file_redownload()) {
+        // 重试请求已耗尽/客户端不可用：不能静默等待首字节超时，否则下游长期挂起
+        return abort(td::Status::Error(502, "Failed to request TDLib redownload for missing local file"));
+      }
       return;
     }
     local_file_ = file.move_as_ok();

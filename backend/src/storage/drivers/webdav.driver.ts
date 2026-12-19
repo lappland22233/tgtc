@@ -1,5 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { createClient, WebDAVClient } from 'webdav';
+import * as http from 'http';
+import * as https from 'https';
 import { createHash, randomUUID } from 'crypto';
 import { Readable } from 'stream';
 import type { WebDavBackendConfig } from '../../common/entities/storage-backend.entity';
@@ -30,7 +32,11 @@ import {
 @Injectable()
 export class WebDavStorageDriver implements StorageBackendDriver {
   readonly type = 'webdav' as const;
-  private readonly clients = new Map<string, WebDAVClient>();
+  private readonly clients = new Map<string, {
+    client: WebDAVClient;
+    httpAgent: http.Agent;
+    httpsAgent: https.Agent;
+  }>();
 
   async upload(ctx: StorageAccountContext, params: StorageUploadParams): Promise<StorageUploadResult> {
     const client = this.clientFor(ctx);
@@ -78,12 +84,17 @@ export class WebDavStorageDriver implements StorageBackendDriver {
   async openDownloadStream(ctx: StorageAccountContext, params: StorageDownloadParams): Promise<StorageDownloadResult> {
     const client = this.clientFor(ctx);
     try {
-      const stat = await client.stat(params.objectRef);
+      const stat = await client.stat(params.objectRef, { signal: params.signal });
       const size = Number((stat as { size?: number }).size ?? 0);
       const range = params.range
         ? { start: params.range.start, end: params.range.end ?? Math.max(0, size - 1) }
         : undefined;
-      const stream = client.createReadStream(params.objectRef, range ? { range } : undefined);
+      const readOptions = {
+        ...(range ? { range } : {}),
+        ...(params.signal ? { signal: params.signal } : {}),
+      };
+      const hasReadOptions = Object.keys(readOptions).length > 0;
+      const stream = client.createReadStream(params.objectRef, hasReadOptions ? readOptions as any : undefined);
       // webdav 库返回 ReadableLike（运行时即 Node Readable），收窄为流接口统一形状
       return { stream: stream as unknown as Readable, size };
     } catch (error) {
@@ -192,13 +203,45 @@ export class WebDavStorageDriver implements StorageBackendDriver {
       .slice(0, 16);
     const cacheKey = `${ctx.accountId}:${fingerprint}`;
     const cached = this.clients.get(cacheKey);
-    if (cached) return cached;
-    for (const key of this.clients.keys()) {
-      if (key.startsWith(`${ctx.accountId}:`)) this.clients.delete(key);
+    if (cached) return cached.client;
+    // 旧指纹（配置/凭据变化）缓存项先销毁 Agent，避免连接池泄漏；
+    // Agent timeout 只是 socket 空闲超时，不是请求总 deadline。
+    for (const [key, entry] of this.clients.entries()) {
+      if (key.startsWith(`${ctx.accountId}:`)) {
+        this.destroyEntry(entry);
+        this.clients.delete(key);
+      }
     }
-    const client = createClient(config.url, { username, password });
-    this.clients.set(cacheKey, client);
+    const timeoutMs = Number(process.env.STORAGE_WEBDAV_TIMEOUT_MS) > 0
+      ? Number(process.env.STORAGE_WEBDAV_TIMEOUT_MS)
+      : 300_000;
+    const httpAgent = new http.Agent({ timeout: timeoutMs });
+    const httpsAgent = new https.Agent({ timeout: timeoutMs });
+    const client = createClient(config.url, { username, password, httpAgent, httpsAgent });
+    this.clients.set(cacheKey, { client, httpAgent, httpsAgent });
     return client;
+  }
+
+  evictAccount(accountId: string): void {
+    for (const [key, entry] of this.clients.entries()) {
+      if (key.startsWith(`${accountId}:`)) {
+        this.destroyEntry(entry);
+        this.clients.delete(key);
+      }
+    }
+  }
+
+  private destroyEntry(entry: { httpAgent: http.Agent; httpsAgent: http.Agent }): void {
+    try {
+      entry.httpAgent.destroy();
+    } catch {
+      // 忽略销毁异常
+    }
+    try {
+      entry.httpsAgent.destroy();
+    } catch {
+      // 忽略销毁异常
+    }
   }
 }
 

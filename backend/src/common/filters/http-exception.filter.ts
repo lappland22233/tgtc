@@ -9,6 +9,7 @@ import {
 import { Request, Response } from 'express';
 import { randomUUID } from 'crypto';
 import { sanitizeUrlForLog } from '../utils/sensitive-data';
+import { appendVaryHeader, retryAfterSecondsFromMs, sendHtmlErrorResponse, shouldRenderHtmlError } from '../errors/error-page';
 
 /**
  * 全局异常过滤器。
@@ -136,6 +137,19 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       res.setHeader('X-Request-Id', requestId);
     }
 
+    // 错误响应可能按 Accept 在 HTML/JSON 间协商，显式声明 Vary 防止缓存串台。
+    appendVaryHeader(res, 'Accept');
+
+    // 浏览器导航/页面域错误返回统一 HTML 错误页；API 默认请求保持原 JSON 契约不变。
+    if (shouldRenderHtmlError(req)) {
+      sendHtmlErrorResponse(res, status, {
+        retryAfterSeconds: retryAfterSecondsFromMs(structuredRetryAfterMs),
+        requestId,
+        method: req.method,
+      });
+      return;
+    }
+
     res.status(status).json({
       code: status,
       message,
@@ -164,6 +178,9 @@ function applyStructuredErrorHeaders(res: Response, errorCode: string, retryAfte
   res.setHeader('X-Tgtc-Error-Code', errorCode);
   const retryAfterMs = retryAfterMsOf(retryAfterRaw);
   if (retryAfterMs !== undefined) {
-    res.setHeader('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
+    const retryAfterSeconds = retryAfterSecondsFromMs(retryAfterMs);
+    if (retryAfterSeconds !== undefined) {
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+    }
   }
 }

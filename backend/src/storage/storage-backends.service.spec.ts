@@ -72,6 +72,7 @@ function makeService(opts: {
     headObject: jest.fn(),
     deleteObject: jest.fn(),
     probeAccount: jest.fn().mockResolvedValue({ ok: opts.probeOk !== false, error: opts.probeOk === false ? '连接被拒绝' : undefined }),
+    evictAccount: jest.fn(),
   };
   registry.register(driver);
   const service = new StorageBackendsService(repo as never, credential, scheduler, registry, {} as never);
@@ -159,6 +160,31 @@ describe('StorageBackendsService（创建即测试 / fail-closed / 撤销语义�
       lastFailureSummary: null, note: null, createdAt: new Date(), updatedAt: new Date(),
     } as never);
     expect((view.config as { email: string }).email).toBe('s***@gmail.com');
+  });
+
+  it('update 停用账号时同步驱逐驱动客户端缓存并移出调度', async () => {
+    const rows = [{
+      id: 'a', type: 's3', name: 'n', status: 'active', enabled: true, weight: 1, maxInflight: 8,
+      config: { bucket: 'b', region: 'r' }, credentialCiphertext: 'cipher:{"accessKeyId":"ak","secretAccessKey":"sk"}',
+    }];
+    const { service, driver, scheduler } = makeService({ rows });
+    const view = await service.update('a', { enabled: false }, 'admin');
+    expect(view.enabled).toBe(false);
+    expect(view.status).toBe('disabled');
+    expect(driver.evictAccount).toHaveBeenCalledWith('a');
+    expect(scheduler.activeAccountIds('s3')).toEqual([]);
+  });
+
+  it('rotateCredential 成功后同步驱逐旧客户端缓存', async () => {
+    const rows = [{
+      id: 'a', type: 's3', name: 'n', status: 'revoked', enabled: false, weight: 1, maxInflight: 8,
+      config: { bucket: 'b', region: 'r' }, credentialCiphertext: 'cipher:{"accessKeyId":"ak","secretAccessKey":"sk"}',
+    }];
+    const { service, driver } = makeService({ rows });
+    const view = await service.rotateCredential('a', { accessKeyId: 'ak2', secretAccessKey: 'sk2' }, 'admin');
+    expect(view.status).toBe('active');
+    expect(view.enabled).toBe(true);
+    expect(driver.evictAccount).toHaveBeenCalledWith('a');
   });
 
   it('容量耗尽告警：委托 AlertEngine（STORAGE_CAPACITY_EXHAUSTED）；引擎缺失/异常不阻断', async () => {
