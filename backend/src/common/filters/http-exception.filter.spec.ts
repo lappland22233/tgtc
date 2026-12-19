@@ -1,5 +1,5 @@
 import { GlobalExceptionFilter } from './http-exception.filter';
-import { HttpException, HttpStatus } from '@nestjs/common';
+import { ForbiddenException, HttpException, HttpStatus } from '@nestjs/common';
 
 describe('GlobalExceptionFilter', () => {
   let filter: GlobalExceptionFilter;
@@ -16,6 +16,7 @@ describe('GlobalExceptionFilter', () => {
       destroy: jest.fn(),
       status: jest.fn().mockReturnThis(),
       json: jest.fn(),
+      send: jest.fn(),
       setHeader: jest.fn(),
     };
     return r;
@@ -116,6 +117,91 @@ describe('GlobalExceptionFilter', () => {
     expect(res.status).toHaveBeenCalledWith(500);
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ message: '服务器内部错误', data: null }));
     // 内部细节只进服务端日志
+    expect(loggerSpy.mock.calls.map((c) => c[0]).join(' ')).toContain('/etc/secrets');
+    loggerSpy.mockRestore();
+  });
+
+  it('页面域非 API 路径（含未知/扫描路径）返回 404 HTML 错误页而非 JSON', () => {
+    req = { method: 'GET', originalUrl: '/wp-admin', url: '/wp-admin', headers: { accept: '*/*' } };
+    const ex = new HttpException('Cannot GET /wp-admin', HttpStatus.NOT_FOUND);
+    filter.catch(ex, host);
+
+    expect(res.status).toHaveBeenCalledWith(404);
+    expect(res.json).not.toHaveBeenCalled();
+    expect(res.send).toHaveBeenCalledWith(expect.stringContaining('页面不存在'));
+    expect(res.setHeader).toHaveBeenCalledWith('Content-Type', 'text/html; charset=utf-8');
+    expect(res.setHeader).toHaveBeenCalledWith('Cache-Control', 'no-store');
+  });
+
+  it('API 域浏览器导航（Accept: text/html）的 CSRF 403 返回 HTML 且不回显异常原文', () => {
+    req = {
+      method: 'POST',
+      originalUrl: '/api/auth/login',
+      url: '/api/auth/login',
+      headers: { accept: 'text/html,application/xhtml+xml' },
+    };
+    filter.catch(new ForbiddenException('跨站请求被拒绝'), host);
+
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(res.json).not.toHaveBeenCalled();
+    expect(res.send).toHaveBeenCalledWith(expect.stringContaining('访问被拒绝'));
+    expect(res.send.mock.calls[0][0]).not.toContain('跨站请求被拒绝');
+  });
+
+  it('API 域默认 JSON Accept 保持原 JSON 契约不变', () => {
+    req = {
+      method: 'GET',
+      originalUrl: '/api/nope',
+      url: '/api/nope',
+      headers: { accept: 'application/json, text/plain, */*' },
+    };
+    filter.catch(new HttpException('Cannot GET /api/nope', HttpStatus.NOT_FOUND), host);
+
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ code: 404, data: null }));
+    expect(res.send).not.toHaveBeenCalled();
+  });
+
+  it('429 浏览器导航返回 HTML 并展示等待秒数，保留结构化错误头', () => {
+    req = {
+      method: 'GET',
+      originalUrl: '/api/files/search',
+      url: '/api/files/search',
+      headers: { accept: 'text/html' },
+    };
+    const ex = new HttpException(
+      {
+        statusCode: HttpStatus.TOO_MANY_REQUESTS,
+        errorCode: 'DOWNLOAD_RATE_LIMITED',
+        retryAfterMs: 5000,
+        message: '下载过于频繁',
+      },
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
+    filter.catch(ex, host);
+
+    expect(res.status).toHaveBeenCalledWith(429);
+    expect(res.setHeader).toHaveBeenCalledWith('Retry-After', '5');
+    expect(res.setHeader).toHaveBeenCalledWith('X-Tgtc-Error-Code', 'DOWNLOAD_RATE_LIMITED');
+    expect(res.send).toHaveBeenCalledWith(expect.stringContaining('5 秒'));
+  });
+
+  it('5xx 浏览器导航返回 HTML 错误页：包含 requestId、不泄漏内部细节', () => {
+    const loggerSpy = jest.spyOn((filter as any).logger, 'error').mockImplementation(() => {});
+    req = {
+      method: 'GET',
+      originalUrl: '/api/nope',
+      url: '/api/nope',
+      headers: { accept: 'text/html' },
+    };
+    filter.catch(new HttpException('internal path /etc/secrets', HttpStatus.INTERNAL_SERVER_ERROR), host);
+
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(res.json).not.toHaveBeenCalled();
+    const html = res.send.mock.calls[0][0] as string;
+    expect(html).toContain('服务暂时不可用');
+    expect(html).toContain('错误编号：');
+    expect(html).not.toContain('/etc/secrets');
+    expect(res.setHeader).toHaveBeenCalledWith('X-Request-Id', expect.any(String));
     expect(loggerSpy.mock.calls.map((c) => c[0]).join(' ')).toContain('/etc/secrets');
     loggerSpy.mockRestore();
   });

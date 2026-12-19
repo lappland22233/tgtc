@@ -9,6 +9,7 @@ import {
 import { Request, Response } from 'express';
 import { randomUUID } from 'crypto';
 import { sanitizeUrlForLog } from '../utils/sensitive-data';
+import { sendHtmlErrorResponse, shouldRenderHtmlError } from '../errors/error-page';
 
 /**
  * 全局异常过滤器。
@@ -134,6 +135,16 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       );
       message = '服务器内部错误';
       res.setHeader('X-Request-Id', requestId);
+    }
+
+    // 浏览器导航/页面域错误返回统一 HTML 错误页；API 默认请求保持原 JSON 契约不变。
+    if (shouldRenderHtmlError(req)) {
+      sendHtmlErrorResponse(res, status, {
+        retryAfterSeconds:
+          structuredRetryAfterMs !== undefined ? Math.ceil(structuredRetryAfterMs / 1000) : undefined,
+        requestId,
+      });
+      return;
     }
 
     res.status(status).json({

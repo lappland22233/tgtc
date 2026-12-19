@@ -1,21 +1,12 @@
 <template>
   <t-config-provider :global-config="globalConfig">
-    <div v-if="hasError" class="error-boundary min-h-dvh flex items-center justify-center bg-canvas relative">
-      <div class="error-boundary-card text-center p-8 sm:p-12 bg-surface rounded-xl border border-line max-w-[480px] w-[90%] relative z-[1]">
-        <div class="mb-4 inline-flex justify-center">
-          <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--color-danger)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/>
-            <path d="M12 9v4M12 17h.01"/>
-          </svg>
-        </div>
-        <h2 class="text-[22px] font-semibold mb-2">页面发生错误</h2>
-        <p class="text-ink-muted text-[14px] mb-6 break-words">{{ errorMessage }}</p>
-        <div class="flex gap-3 justify-center">
-          <t-button theme="primary" @click="reload">刷新页面</t-button>
-          <t-button theme="default" variant="outline" @click="goHome">返回首页</t-button>
-        </div>
-      </div>
-    </div>
+    <ErrorStatePage
+      v-if="hasError"
+      :status="500"
+      :detail="errorMessage"
+      @reload="reload"
+      @home="goHome"
+    />
     <router-view v-else v-slot="{ Component }">
       <transition name="fade" mode="out-in">
         <component :is="Component" />
@@ -35,6 +26,7 @@ import { useAuthStore } from './stores/auth';
 import { useDownloadsStore } from './stores/downloads';
 import PersistentMediaHost from './components/file/PersistentMediaHost.vue';
 import DownloadQueueIndicator from './components/DownloadQueueIndicator.vue';
+import ErrorStatePage from './components/ErrorStatePage.vue';
 
 const authStore = useAuthStore();
 
@@ -83,15 +75,3 @@ function goHome() {
   router.push('/');
 }
 </script>
-
-<style scoped>
-.error-boundary::before {
-  content: '';
-  position: absolute;
-  width: 500px;
-  height: 500px;
-  border-radius: 50%;
-  background: radial-gradient(circle, color-mix(in srgb, var(--color-danger) 6%, transparent) 0%, transparent 70%);
-  pointer-events: none;
-}
-</style>

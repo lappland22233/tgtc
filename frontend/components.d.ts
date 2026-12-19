@@ -28,6 +28,7 @@ declare module 'vue' {
     CustomVideoPlayer: typeof import('./src/components/file/CustomVideoPlayer.vue')['default']
     DownloadLinkDialog: typeof import('./src/components/share/DownloadLinkDialog.vue')['default']
     DownloadQueueIndicator: typeof import('./src/components/DownloadQueueIndicator.vue')['default']
+    ErrorStatePage: typeof import('./src/components/ErrorStatePage.vue')['default']
     FileContextMenu: typeof import('./src/components/file/FileContextMenu.vue')['default']
     FilePreviewDialog: typeof import('./src/components/file/FilePreviewDialog.vue')['default']
     FileRenameDialog: typeof import('./src/components/file/FileRenameDialog.vue')['default']

@@ -18,6 +18,7 @@ import { promisify } from 'util';
 import { randomUUID } from 'crypto';
 import { sanitizeUrlForLog } from '../utils/sensitive-data';
 import { buildContentRange } from '../utils/byte-range';
+import { sendHtmlErrorResponse, shouldRenderHtmlError } from '../errors/error-page';
 
 export interface StreamSendOptions {
   res: Response;
@@ -111,6 +112,28 @@ export class StreamResponderService {
           res.setHeader('Retry-After', String(Math.max(1, Math.ceil(structured.retryAfterMs / 1000))));
         }
       }
+      let resolvedRequestId: string | undefined;
+      if (isServerError) {
+        resolvedRequestId = requestId || randomUUID();
+        const safeUrl = sanitizeUrlForLog((req?.originalUrl || req?.url || '/').split('#')[0]);
+        this.logger.error(
+          `HTTP ${status} [requestId=${resolvedRequestId}] ${req?.method ?? ''} ${safeUrl}: ${detailMessage}`,
+          error instanceof Error ? error.stack : undefined,
+        );
+        res.setHeader('X-Request-Id', resolvedRequestId);
+      }
+      // 浏览器导航（含直接打开失败的下载/媒体链接）返回统一 HTML 错误页；
+      // 媒体元素、Axios、分享 fetch 等非 html Accept 请求继续返回原 JSON 契约。
+      if (req && shouldRenderHtmlError(req)) {
+        sendHtmlErrorResponse(res, status, {
+          retryAfterSeconds:
+            structured?.retryAfterMs !== undefined
+              ? Math.ceil(structured.retryAfterMs / 1000)
+              : undefined,
+          requestId: resolvedRequestId,
+        });
+        return;
+      }
       const payload: Record<string, unknown> = {
         code: status,
         message: clientMessage,
@@ -118,14 +141,7 @@ export class StreamResponderService {
         ...(structured ? { errorCode: structured.errorCode } : {}),
         ...(structured?.retryAfterMs !== undefined ? { retryAfterMs: structured.retryAfterMs } : {}),
       };
-      if (isServerError) {
-        const resolvedRequestId = requestId || randomUUID();
-        const safeUrl = sanitizeUrlForLog((req?.originalUrl || req?.url || '/').split('#')[0]);
-        this.logger.error(
-          `HTTP ${status} [requestId=${resolvedRequestId}] ${req?.method ?? ''} ${safeUrl}: ${detailMessage}`,
-          error instanceof Error ? error.stack : undefined,
-        );
-        res.setHeader('X-Request-Id', resolvedRequestId);
+      if (isServerError && resolvedRequestId) {
         payload.requestId = resolvedRequestId;
       }
       res.status(status).json(payload);

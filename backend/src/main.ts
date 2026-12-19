@@ -16,6 +16,8 @@ import { evaluateDeploymentPreflight } from './config/deployment-preflight';
 import { FileLogger } from './common/file-logger';
 import { isLegacyEncrypted } from './common/utils/crypto.util';
 import { sanitizeUrlForLog } from './common/utils/sensitive-data';
+import { randomUUID } from 'crypto';
+import { sendHtmlErrorResponse, shouldRenderHtmlError } from './common/errors/error-page';
 
 async function bootstrap() {
   const fileLogger = new FileLogger();
@@ -193,27 +195,47 @@ async function bootstrap() {
   });
 
   // SPA 路由回退：非 /api 和非静态文件的请求返回 index.html
-  // 仅对浏览器导航请求（Accept: text/html）回退，避免爬虫/监控工具因 200+HTML 误判所有路径都存在
+  // 仅对浏览器导航请求（Accept: text/html）回退，避免爬虫/监控工具因 200+HTML 误判所有路径都存在。
+  // 无法回退 SPA 的非 API 请求（含点的扫描路径、缺失静态资源、非 html 请求、dist 缺失）
+  // 直接返回统一 404 HTML 错误页，不再落到 Express 默认 finalhandler。
   expressApp.get('/*splat', (req, res, next) => {
     try {
-      // 跳过 API 路由
+      // 跳过 API 路由（含被重写为 /api/... 的公开媒体直链），交给 Nest 异常过滤器分流
       if (req.path.startsWith('/api/') || req.path === '/api') {
         return next();
       }
-      // 跳过已有静态文件
+      // 含点路径不参与 SPA 回退（如 /assets/missing.js、/.env）
       if (req.path.includes('.')) {
-        return next();
+        sendHtmlErrorResponse(res, 404);
+        return;
       }
       // 仅对浏览器导航请求回退 SPA
       const accept = req.headers.accept || '';
       if (accept.includes('text/html')) {
-        // dist 缺失时直接 sendFile 会 ENOENT 致所有 HTML 导航 500，此处降级为 404。
+        // dist 缺失时直接 sendFile 会 ENOENT 致所有 HTML 导航 500，此处降级为 404 错误页。
         // 存在性取自启动期缓存（PERF-B-110），不再每请求 existsSync。
         if (spaIndexExists) {
           return res.sendFile(spaIndexFile);
         }
+        sendHtmlErrorResponse(res, 404);
+        return;
       }
-      return next();
+      // 非 API 域按约定一律返回 HTML 错误页
+      sendHtmlErrorResponse(res, 404);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 非 GET 的非 API 未知请求兜底：统一返回 404 HTML 错误页（如恶意 POST 探测）。
+  // 必须跳过 /api 前缀（含重写后的公开媒体直链），让 Nest 路由与 GlobalExceptionFilter
+  // 处理 API 请求及其 JSON/HTML 协商，不能被此中间件吞掉。
+  expressApp.all('/*splat', (req, res, next) => {
+    try {
+      if (req.path.startsWith('/api/') || req.path === '/api') {
+        return next();
+      }
+      sendHtmlErrorResponse(res, 404);
     } catch (err) {
       next(err);
     }
@@ -222,7 +244,8 @@ async function bootstrap() {
   // Express 层兜底错误处理器（G9-07）：
   // 上述裸 Express 中间件（URL 重写 / SPA 回退）抛出的异常不会进入 Nest 的
   // GlobalExceptionFilter，此处注册一个 Express 错误处理器，将错误统一收敛为
-  // { code, message, data: null } 契约，并返回通用 500 文案，避免内部细节外泄。
+  // 统一错误响应，并返回通用文案，避免内部细节外泄。
+  // 浏览器导航返回 HTML 错误页；非 HTML 请求保持 { code, message, data: null } JSON 契约。
   // 注意：必须注册在最后，且显式保留 4 个参数（Express 依据参数个数识别错误处理器）。
   expressApp.use(
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -238,6 +261,12 @@ async function bootstrap() {
       const safeUrl = sanitizeUrlForLog(req.originalUrl || req.url || '/');
       const detail = err instanceof Error ? err.message : String(err);
       logger.error(`[Express 中间件异常] ${req.method} ${safeUrl}: ${detail}`);
+      if (shouldRenderHtmlError(req)) {
+        const requestId = randomUUID();
+        res.setHeader('X-Request-Id', requestId);
+        sendHtmlErrorResponse(res, 500, { requestId });
+        return;
+      }
       res.status(500).json({ code: 500, message: '服务器内部错误', data: null });
     },
   );
