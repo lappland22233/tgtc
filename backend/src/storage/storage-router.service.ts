@@ -116,7 +116,7 @@ export class StorageRouterService {
       let hasUnlimited = false;
       for (const id of candidates) {
         const rt = this.scheduler.getRuntime(id);
-        if (rt?.quotaTotalBytes === null) {
+        if (rt?.quotaTotalBytes === null && (rt.quotaCheckedAt ?? 0) > 0) {
           hasUnlimited = true;
           break;
         }

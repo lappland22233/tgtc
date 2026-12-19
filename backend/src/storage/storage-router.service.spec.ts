@@ -14,7 +14,7 @@ function makeAccount(id: string, type: 's3' | 'webdav' | 'gdrive' = 's3'): Stora
   return {
     id, type, name: id, status: 'active', enabled: true, weight: 1, maxInflight: 4,
     config: null, credentialCiphertext: 'cipher', credentialVersion: 'v1',
-    quotaTotalBytes: null, quotaUsedBytes: null, lastQuotaCheckAt: null,
+    quotaTotalBytes: null, quotaUsedBytes: null, lastQuotaCheckAt: type === 'gdrive' ? new Date() : null,
   } as StorageBackend;
 }
 

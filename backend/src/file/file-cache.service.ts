@@ -236,8 +236,8 @@ export class FileCacheService implements OnApplicationShutdown {
     this.resources = resources ?? new DownloadResourceCoordinatorService();
     this.resources.setProbeDir(this.cacheDir);
     this.resources.setCacheCapacityProvider(() => ({
-      // 首次扫描完成前保守按 0 计；build 路径在此之前已通过 prepareCacheCapacity 触发过扫描
-      committedBytes: this.diskManager.getTotalCacheSizeSync() ?? 0,
+      // 首次扫描完成前按上限计，避免把未知占用当成 0 而继续放行写入
+      committedBytes: this.diskManager.getTotalCacheSizeSync() ?? this.maxCacheSizeBytes,
       maxBytes: this.maxCacheSizeBytes,
     }));
     // 队头因空间阻塞时回收已发布旧缓存（只淘汰已发布项，绝不删除活动临时文件）
@@ -830,14 +830,15 @@ export class FileCacheService implements OnApplicationShutdown {
     const waitTimeoutMs = this.resolveWaitTimeout(options?.waitTimeoutMs);
     // 请求级无缓存必须与全局无缓存使用同一 spool 语义，绝不发布正式缓存。
     if (this.noCacheMode || options?.noCache) {
-      const result = await this.sessionCoordinator.getNoCacheStream(
+      await this.sessionCoordinator.abortBuildSession(fileId);
+      const result = await this.getDegradableSpooledStream(
         fileId,
         expectedSize,
         fetchFn,
         start,
         end,
         contentVersion,
-        { waitTimeoutMs },
+        waitTimeoutMs,
       );
       return result.stream;
     }
@@ -879,8 +880,9 @@ export class FileCacheService implements OnApplicationShutdown {
             return result.stream;
           },
           noCache: async () => {
-            const result = await this.sessionCoordinator.getNoCacheStream(
-              fileId, expectedSize, fetchFn, start, end, contentVersion, { waitTimeoutMs },
+            await this.sessionCoordinator.abortBuildSession(fileId);
+            const result = await this.getDegradableSpooledStream(
+              fileId, expectedSize, fetchFn, start, end, contentVersion, waitTimeoutMs,
             );
             return result.stream;
           },
@@ -1050,7 +1052,13 @@ export class FileCacheService implements OnApplicationShutdown {
   }
 
   private async prepareCacheCapacity(expectedSize: number): Promise<boolean> {
-    return this.diskManager.prepareCacheCapacity(expectedSize, this.maxCacheSizeBytes, this.minFreeDiskBytes, this.fileAccessMap);
+    return this.diskManager.prepareCacheCapacity(
+      expectedSize,
+      this.maxCacheSizeBytes,
+      this.minFreeDiskBytes,
+      this.fileAccessMap,
+      fileId => this.isPinnedCache(fileId),
+    );
   }
 
   /** LRU 淘汰（委托磁盘管理器，供测试 spy 观察） */

@@ -11,6 +11,8 @@ const SENSITIVE_QUERY_PARAMS = new Set([
   'access',
   // 媒体票据会出现在受限预览 URL 中，必须始终从日志 URL 剥离。
   'ticket',
+  // 两阶段下载一次性票据，会出现在就绪后的 downloadUrl 上。
+  'taskticket',
   'token',
   'code',
   'password',

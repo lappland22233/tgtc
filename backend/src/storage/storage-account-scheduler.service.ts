@@ -330,10 +330,14 @@ export class StorageAccountSchedulerService {
     }
     if (rt.cooldownUntil > now) return false;
     if (rt.inflight >= rt.maxInflight) return false;
-    // GDrive 配额硬准入：仅写操作生效，且扣减当前在飞字节数
-    if (operation === 'write' && rt.type === 'gdrive' && rt.quotaTotalBytes !== null && typeof requiredBytes === 'number' && requiredBytes > 0) {
-      const remaining = rt.quotaTotalBytes - (rt.quotaUsedBytes + rt.inflightBytes);
-      if (remaining <= requiredBytes * QUOTA_SIZE_FACTOR + QUOTA_HEADROOM_BYTES) return false;
+    // GDrive 配额硬准入：仅写操作生效。配额未知（尚未成功拉取）时拒绝写入；
+    // quotaTotalBytes === null 且已检查过，才视为 Workspace 无限容量。
+    if (operation === 'write' && rt.type === 'gdrive') {
+      if (rt.quotaTotalBytes === null && rt.quotaCheckedAt === 0) return false;
+      if (rt.quotaTotalBytes !== null && typeof requiredBytes === 'number' && requiredBytes > 0) {
+        const remaining = rt.quotaTotalBytes - (rt.quotaUsedBytes + rt.inflightBytes);
+        if (remaining <= requiredBytes * QUOTA_SIZE_FACTOR + QUOTA_HEADROOM_BYTES) return false;
+      }
     }
     return true;
   }

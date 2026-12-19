@@ -510,6 +510,18 @@ describe('TelegramBotDispatchService（多 Bot 身份链路）', () => {
     );
   });
 
+  it('grant 已签发后审计失败不退配额', async () => {
+    const ctx = makeService({});
+    (ctx.auditService.log as jest.Mock).mockImplementation((payload: { action?: string }) => {
+      if (payload?.action === 'telegram_bot_link_issued') throw new Error('audit down');
+    });
+
+    await ctx.service.handleUpdate(makeMessageUpdate());
+
+    expect(ctx.grantService.issue).toHaveBeenCalled();
+    expect(ctx.quotaService.refund).not.toHaveBeenCalled();
+  });
+
   it('单账号模式：签发时记录默认 Token 的 botId 作为源账号', async () => {
     const ctx = makeService({ defaultBotToken: '9876543:BBBB' });
 

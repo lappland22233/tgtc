@@ -217,6 +217,20 @@ describe('StorageAccountSchedulerService（选号 / 冷却 / 配额准入）', (
       scheduler.syncAccounts([makeAccount({ id: 'a', type: 'webdav' })]);
       expect(scheduler.select('webdav', Date.now(), { requiredBytes: 100 * GB })?.accountId).toBe('a');
     });
+
+    it('GDrive 配额未知时拒绝写入，不把 null 当成无限容量', () => {
+      scheduler.syncAccounts([
+        makeAccount({ id: 'unknown', type: 'gdrive', quotaTotalBytes: null, lastQuotaCheckAt: null }),
+      ]);
+      expect(scheduler.select('gdrive', Date.now(), { requiredBytes: 1024, operation: 'write' })).toBeNull();
+    });
+
+    it('GDrive Workspace 在配额已确认且 total 为 null 时允许写入', () => {
+      scheduler.syncAccounts([
+        makeAccount({ id: 'ws', type: 'gdrive', quotaTotalBytes: null, lastQuotaCheckAt: new Date() }),
+      ]);
+      expect(scheduler.select('gdrive', Date.now(), { requiredBytes: 20 * GB, operation: 'write' })?.accountId).toBe('ws');
+    });
   });
 
   it('syncAccounts 移除已删除账号并保留运行态', () => {

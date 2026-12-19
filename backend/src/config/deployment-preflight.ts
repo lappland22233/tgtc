@@ -68,7 +68,7 @@ export function evaluateDeploymentPreflight(
       'DEPLOYMENT_MODE=multi 被拒绝：当前版本不支持多实例部署。' +
         '分片上传会话、缓存单飞、上传任务态、合并信号量、缩略图构建去重均为进程内内存态，' +
         '多实例会导致分片上传随机失败、冷回源去重失效、任务态丢失。' +
-        '必须部署为单后端实例；多实例支持需先完成 Redis 外置专项（见 docs/multi-instance-redis-design.md）。',
+        '必须部署为单后端实例；当前版本不支持多实例。',
     );
   }
 
@@ -162,7 +162,7 @@ export function evaluateDeploymentPreflight(
   const secureCookieConfigured = env.SECURE_COOKIE === 'true';
   const hops = parseTrustProxyHops(env.TRUST_PROXY_HOPS);
   if (!secureCookieConfigured && hops === undefined) {
-    warnings.push(
+    errors.push(
       '生产环境既未设置 SECURE_COOKIE=true，也未配置 TRUST_PROXY_HOPS：' +
         '后端不直接信任 X-Forwarded-Proto，HTTPS 反向代理下会话 Cookie 将缺少 Secure 标志（可能导致登录/分享/XSRF 异常）。' +
         '请显式设置 SECURE_COOKIE=true，或设置 TRUST_PROXY_HOPS=<可信代理层数> 以启用 Express trust proxy。',

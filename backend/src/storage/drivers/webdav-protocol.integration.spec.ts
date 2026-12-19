@@ -6,6 +6,7 @@ import { WebDavStorageDriver } from './webdav.driver';
 import type { StorageAccountContext } from '../storage.types';
 
 describe('WebDAV 本地 HTTP 协议', () => {
+  const originalAllowPrivate = process.env.STORAGE_ALLOW_PRIVATE_ENDPOINT;
   const contents = new Map<string, Buffer>([
     ['/docs/readme.txt', Buffer.from('lower')],
     ['/docs/UPPER.TXT', Buffer.from('upper')],
@@ -25,6 +26,7 @@ describe('WebDAV 本地 HTTP 协议', () => {
   }
 
   beforeAll(async () => {
+    process.env.STORAGE_ALLOW_PRIVATE_ENDPOINT = 'true';
     server = createServer(async (req, res) => {
       const name = decodeURIComponent(new URL(req.url!, 'http://localhost').pathname).replace(/\/$/, '');
       if (req.method === 'PUT') {
@@ -71,6 +73,8 @@ describe('WebDAV 本地 HTTP 协议', () => {
   });
 
   afterAll(async () => {
+    if (originalAllowPrivate === undefined) delete process.env.STORAGE_ALLOW_PRIVATE_ENDPOINT;
+    else process.env.STORAGE_ALLOW_PRIVATE_ENDPOINT = originalAllowPrivate;
     await new Promise<void>((resolve, reject) => {
       server.close((err) => err ? reject(err) : resolve());
       server.closeAllConnections();

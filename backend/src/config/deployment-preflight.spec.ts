@@ -31,13 +31,12 @@ describe('evaluateDeploymentPreflight', () => {
     expect(result.warnings).toEqual([]);
   });
 
-  it('warns when production sets neither SECURE_COOKIE=true nor TRUST_PROXY_HOPS', () => {
+  it('rejects production when neither SECURE_COOKIE=true nor TRUST_PROXY_HOPS is set', () => {
     const result = evaluateDeploymentPreflight({
       NODE_ENV: 'production',
       APP_HOST: '127.0.0.1',
     });
-    expect(result.errors).toEqual([]);
-    expect(result.warnings.join('\n')).toMatch(/SECURE_COOKIE=true[\s\S]*TRUST_PROXY_HOPS/);
+    expect(result.errors.join('\n')).toMatch(/SECURE_COOKIE=true[\s\S]*TRUST_PROXY_HOPS/);
   });
 
   it('warns when production listens on all interfaces', () => {

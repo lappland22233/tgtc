@@ -156,4 +156,31 @@ describe('CacheDiskManager 内存计数总大小 (G4-03)', () => {
     const remaining = await manager.getTotalCacheSize();
     expect(remaining).toBeLessThan(300);
   });
+
+  it('启动扫描完成前 registerCache 不得把计数写成仅含新文件', async () => {
+    await writeFile(manager.getCachePath(fileId), Buffer.alloc(100, 1));
+    await writeFile(manager.getCachePath(fileId2), Buffer.alloc(40, 2));
+    manager.registerCache(fileId2, 40);
+    expect(manager.getTotalCacheSizeSync()).toBeNull();
+    expect(await manager.getTotalCacheSize()).toBe(140);
+  });
+
+  it('容量淘汰跳过正在读取的 pin 文件', async () => {
+    const pinnedId = '77777777-7777-4777-8777-777777777777';
+    const evictableId = '88888888-8888-4888-8888-888888888888';
+    await writeFile(manager.getCachePath(pinnedId), Buffer.alloc(200, 1));
+    await writeFile(manager.getCachePath(evictableId), Buffer.alloc(200, 2));
+    expect(await manager.getTotalCacheSize()).toBe(400);
+
+    const prepared = await manager.prepareCacheCapacity(
+      50,
+      250,
+      0,
+      new Map([[pinnedId, 1], [evictableId, 2]]),
+      id => id === pinnedId,
+    );
+    expect(prepared).toBe(true);
+    await expect(access(manager.getCachePath(pinnedId))).resolves.toBeUndefined();
+    await expect(access(manager.getCachePath(evictableId))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
 });

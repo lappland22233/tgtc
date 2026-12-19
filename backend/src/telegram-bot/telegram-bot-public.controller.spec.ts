@@ -755,7 +755,7 @@ describe('TelegramBotPublicController 账号池回退矩阵（fail-closed）', (
   });
 
   it('账号池未启用：保持原单账号链路，且不查询副本表', async () => {
-    const ctx = makePoolController({ poolActive: false });
+    const ctx = makePoolController({ poolActive: false, sourceAccountId: '1234567' });
     await ctx.controller.download(VALID_TOKEN, makeRequest(), res);
 
     expect(ctx.fileCopies.findByAnchor).not.toHaveBeenCalled();
@@ -765,6 +765,16 @@ describe('TelegramBotPublicController 账号池回退矩阵（fail-closed）', (
       TOTAL_SIZE,
       { noCache: true },
     );
+  });
+
+  it('账号池未启用且 grant 来源账号不是默认 Bot：拒绝跨账号使用 file_id', async () => {
+    const ctx = makePoolController({ poolActive: false, sourceAccountId: '9999999' });
+    await ctx.controller.download(VALID_TOKEN, makeRequest(), res);
+
+    expect(ctx.telegramService.getRealtimeFileStream).not.toHaveBeenCalled();
+    expect(ctx.getCapturedError()).toMatchObject({
+      errorCode: 'DOWNLOAD_SOURCE_ACCOUNT_UNAVAILABLE',
+    });
   });
 });
 

@@ -1211,6 +1211,10 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         quotaUsed = await this.quotaService.getUsed(identity.telegramUserId, usageDate);
       }
 
+      let grantIssued = false;
+      let issuedUrl: string | undefined;
+      let issuedFileName: string | undefined;
+      let issuedExpiresAt: Date | undefined;
       try {
         const issued = await this.inboundQueue.withUnbannedUser(identity.telegramUserId, (manager) =>
           this.grantService.issue(grantInput, config.linkTtlHours, manager),
@@ -1221,6 +1225,7 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
           return;
         }
         const { grant, token } = issued;
+        grantIssued = true;
 
         // grant 命名空间主副本行（best-effort）：轮次结算按 `grant:<id>` 查 ready 副本，
         // 源账号收到文件时先写基线行，否则「副本已产生但轮次结算为 claim_timeout」；
@@ -1229,6 +1234,9 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
 
         const url = this.grantService.buildUrl(origin, token);
         const fileName = doc.file_name || '(未命名)';
+        issuedUrl = url;
+        issuedFileName = fileName;
+        issuedExpiresAt = new Date(grant.expiresAt);
 
         this.auditService.log({
           action: 'telegram_bot_link_issued',
@@ -1270,12 +1278,39 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
           background = this.mirrorGrantToGDriveCache(grant, abortController.signal);
         }
       } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.logger.error(`直链签发失败: ${detail}`);
+        if (grantIssued) {
+          // grant 已持久化：链接仍然有效，不得退配额。尽量把已签发链接再次投递给用户。
+          if (issuedUrl && issuedFileName && issuedExpiresAt) {
+            try {
+              await this.delivery.reply(
+                chatId,
+                {
+                  ...renderLinkReady({
+                    fileName: issuedFileName,
+                    url: issuedUrl,
+                    expiresAt: issuedExpiresAt.toISOString(),
+                    ttlHours: config.linkTtlHours,
+                  }),
+                  messageEffectId: this.messageEffectId(),
+                },
+                message.message_id,
+                accountId,
+              );
+              return;
+            } catch (replyError) {
+              this.logger.error(
+                `直链已签发但回复失败: ${replyError instanceof Error ? replyError.message : String(replyError)}`,
+              );
+            }
+          }
+          return;
+        }
         // 签发失败：归还已消耗的配额，避免用户白白损失额度
         if (quotaConsumed) {
           await this.quotaService.refund(identity.telegramUserId, usageDate);
         }
-        const detail = error instanceof Error ? error.message : String(error);
-        this.logger.error(`直链签发失败: ${detail}`);
         await this.delivery.reply(chatId, '内部错误：生成下载链接失败，请稍后重试。', message.message_id, accountId);
       }
     } finally {

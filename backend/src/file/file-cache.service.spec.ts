@@ -1232,6 +1232,22 @@ describe('FileCacheService 磁盘预约、降级与 pin（下载配额）', () =
     expect(service.resources.getDiskWaitStats().outcomes.direct_degrade).toBeGreaterThan(0);
   });
 
+  it('无缓存 Range 遇到结构性空间不足时同样降级受限直通并保持区间语义', async () => {
+    (service as any).noCacheMode = true;
+    forceInsufficientDisk();
+    const upstream = new PassThrough();
+    const range = await service.getOrCacheRangeStream(fileId, 6, 2, 4, async () => ({
+      stream: upstream,
+      info: { file_size: 6 },
+    }));
+    expect(range).not.toBeNull();
+    const contentPromise = readStream(range!);
+    upstream.end(Buffer.from('abcdef'));
+
+    await expect(contentPromise).resolves.toEqual(Buffer.from('cde'));
+    expect(await listCacheDir()).toEqual([]);
+  });
+
   it('无缓存模式先中止同文件的既有构建会话（不留下半程本地副本）', async () => {
     // 默认模式起一个半程构建会话
     const oldUpstream = new PassThrough();

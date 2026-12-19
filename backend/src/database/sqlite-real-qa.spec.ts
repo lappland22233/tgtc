@@ -106,6 +106,8 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
       'SqliteAddFileOverwriteSnapshot1805100000000',
       // C-04：magic bytes 探测结果落库，公开直链内联白名单做 MIME 一致性校验
       'SqliteAddFileDetectedExtension1805200000000',
+      // SQLite 无实体表：file_tags / baseline_stats
+      'SqliteCreateFileTagsAndBaselineStats1805300000000',
     ]);
 
     await dataSource.undoLastMigration();
@@ -382,6 +384,11 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
       filename: 'qa.bin', originalName: 'qa.bin', mimeType: 'application/octet-stream', size: 10,
       telegramFileId: `qa-${randomUUID()}`, uploaderId: owner.id, status: 'ready', uploadStage: 'committed',
     }));
+    const listed = await new FileQueryService(fileRepo).findAll(1, 20, owner.id);
+    expect(listed.files.some((row) => row.id === file.id)).toBe(true);
+    expect(await dataSource.query(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('file_tags', 'baseline_stats') ORDER BY name`,
+    )).toEqual([{ name: 'baseline_stats' }, { name: 'file_tags' }]);
     const audit = { log: jest.fn(), logAwait: jest.fn().mockResolvedValue(undefined) } as any;
     const shareService = new ShareService(
       dataSource.getRepository(ShareLink), fileRepo, dataSource.getTreeRepository(Folder), audit,
@@ -455,11 +462,6 @@ describe('真实 SQLite 数据源关键业务与并发 QA', () => {
     const { BehaviorAnalyzer } = require('../security/behavior-analyzer.service') as typeof import('../security/behavior-analyzer.service');
     const { AlertEvaluationProcessor, WeeklyReportProcessor } = require('../jobs/other.processors') as typeof import('../jobs/other.processors');
     const { MetricsAggregationProcessor } = require('../jobs/metrics-aggregation.processor') as typeof import('../jobs/metrics-aggregation.processor');
-
-    await dataSource.query(`CREATE TABLE IF NOT EXISTS "baseline_stats" (
-      "metricName" varchar NOT NULL, "hourBucket" integer NOT NULL, "dayOfWeek" integer NOT NULL,
-      "mean" real NOT NULL, "stddev" real NOT NULL, "sampleCount" integer NOT NULL, "updatedAt" datetime NOT NULL,
-      UNIQUE ("metricName", "hourBucket", "dayOfWeek"))`);
 
     const userRepo = dataSource.getRepository(User);
     const owner = await userRepo.save(userRepo.create({ email: `dialect-${randomUUID()}@example.com`, password: 'hash' }));
