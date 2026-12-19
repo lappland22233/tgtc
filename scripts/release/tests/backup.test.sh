@@ -5,6 +5,7 @@ fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
 checkout="$fixture/source checkout's data"
 install="$fixture/persistent"
+export FIXTURE_PG_CAPTURE="$fixture/pg-capture"
 export FIXTURE_UNIT="$fixture/unit" REAL_SQLITE
 REAL_SQLITE=$(command -v sqlite3)
 mkdir -p "$checkout/scripts/release" "$checkout/backend/data" "$install/runtime/backend/data" "$install/current" "$fixture/bin"
@@ -26,6 +27,25 @@ cat > "$fixture/bin/sqlite3" <<'SH'
 set -eu
 if [[ ${FAIL_SQLITE_BACKUP:-0} == 1 && $2 == .backup* ]]; then exit 13; fi
 exec "$REAL_SQLITE" "$@"
+SH
+cat > "$fixture/bin/pg_dump" <<'SH'
+#!/usr/bin/env bash
+set -eu
+out=''; db=''
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --file) out=$2; shift 2 ;;
+    --dbname) db=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "${PGPASSWORD:-}" > "$FIXTURE_PG_CAPTURE.pw"
+printf '%s\n' "$db" > "$FIXTURE_PG_CAPTURE.db"
+: > "$out"
+SH
+cat > "$fixture/bin/pg_restore" <<'SH'
+#!/usr/bin/env bash
+exit 0
 SH
 chmod +x "$fixture/bin/"*
 export PATH="$fixture/bin:$PATH"
@@ -60,4 +80,20 @@ if TGTC_INSTALL_ROOT="$install" TGTC_BACKUP_DIR="$fixture/outside/new/backups" b
 [[ ! -e "$fixture/outside" ]]
 ln -s "$fixture" "$install/linked"
 if TGTC_INSTALL_ROOT="$install" TGTC_BACKUP_DIR="$install/linked/backups" bash "$backup"; then exit 1; fi
-echo 'PASS source and legacy backup paths, SQLite restore, service state and backup retention'
+# 无空格 # 应保留在无引号值中；双引号内 \" 不得提前闭合引号吞掉后续 #。
+cat > "$checkout/backend/.env" <<'ENV'
+DB_TYPE=postgres
+DB_HOST=db.internal
+DB_PORT=5432
+DB_USERNAME=app
+DB_DATABASE=foo#bar
+DB_PASSWORD="ab\"#cd"
+ENV
+bash "$backup"
+latest_pg=$(sed -n 's/.*backup ok type=postgres path=//p' "$checkout/.tgtc-ops/history.log" | tail -n1)
+grep -Fxq 'version=2.0.1' "$latest_pg/metadata"
+grep -Fxq 'db_type=postgres' "$latest_pg/metadata"
+(cd "$latest_pg" && sha256sum -c SHA256SUMS)
+[[ $(cat "$FIXTURE_PG_CAPTURE.pw") == 'ab"#cd' ]]
+[[ $(cat "$FIXTURE_PG_CAPTURE.db") == 'foo#bar' ]]
+echo 'PASS source and legacy backup paths, SQLite restore, service state, backup retention and env parsing'

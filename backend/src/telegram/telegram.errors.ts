@@ -13,11 +13,18 @@ export async function readTelegramErrorBody(
   timeoutMs = 1_000,
 ): Promise<Record<string, unknown> | null> {
   const body = response.data;
-  if (typeof body === 'string' || Buffer.isBuffer(body) || body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+  if (typeof body === 'string' || body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
     try {
-      const text = typeof body === 'string'
-        ? body
-        : Buffer.from(body as ArrayBuffer).toString('utf8');
+      let text: string;
+      if (typeof body === 'string') {
+        text = body;
+      } else if (body instanceof ArrayBuffer) {
+        text = Buffer.from(body).toString('utf8');
+      } else {
+        // Buffer / DataView / 带偏移的 subarray 必须按 byteOffset/byteLength 取真实视图范围
+        const view = body as ArrayBufferView;
+        text = Buffer.from(view.buffer, view.byteOffset, view.byteLength).toString('utf8');
+      }
       if (Buffer.byteLength(text, 'utf8') > maxBytes) return null;
       const parsed = JSON.parse(text);
       return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;

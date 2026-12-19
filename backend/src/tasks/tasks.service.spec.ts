@@ -109,6 +109,43 @@ describe('TasksService', () => {
     expect(setCall?.uploadFailureReason).toContain('上传任务超时');
   });
 
+  it('recovers stale processing files across pages even when a full batch is rolled back', async () => {
+    const firstBatch = Array.from({ length: 200 }, (_, i) => ({ id: `id-${i}`, uploadVersion: 1 }));
+    const batches = [firstBatch, [{ id: 'id-200', uploadVersion: 1 }]];
+    const selectChain: any = {
+      select: jest.fn(() => selectChain),
+      where: jest.fn(() => selectChain),
+      andWhere: jest.fn(() => selectChain),
+      orderBy: jest.fn(() => selectChain),
+      limit: jest.fn(() => selectChain),
+      getMany: jest.fn(() => Promise.resolve(batches.shift() || [])),
+    };
+    const updateChain: any = {
+      update: jest.fn(() => updateChain),
+      set: jest.fn(() => updateChain),
+      where: jest.fn(() => updateChain),
+      andWhere: jest.fn(() => updateChain),
+      execute: jest.fn().mockResolvedValue({ affected: 1 }),
+    };
+    const fileRepo: any = {
+      find: jest.fn().mockResolvedValue([]),
+      createQueryBuilder: jest.fn((alias?: string) => (alias === 'file' ? selectChain : updateChain)),
+    };
+    const rollbackOverwriteIfSnapshot = jest.fn(async (fileId: string) => fileId !== 'id-200');
+    const svc = new TasksService(
+      repo(), repo(), repo(), repo(), repo(), fileRepo, makeQueue() as any,
+      undefined, null, undefined, { rollbackOverwriteIfSnapshot } as any,
+    );
+
+    await svc.recoverStaleProcessingFiles();
+
+    // 第一批 200 条全部走覆盖回滚时 marked=0，旧实现按 marked === BATCH_SIZE 会提前退出；
+    // 新实现按原始批量大小继续翻到第二页，第二页记录走 update 标记失败。
+    expect(rollbackOverwriteIfSnapshot).toHaveBeenCalledTimes(201);
+    expect(selectChain.getMany).toHaveBeenCalledTimes(2);
+    expect(updateChain.execute).toHaveBeenCalledTimes(1);
+  });
+
   it('tolerates database failures in stale processing recovery', async () => {
     const failingRepo: any = { find: jest.fn().mockResolvedValue([]), createQueryBuilder: jest.fn(() => { throw new Error('db'); }) };
     const svc = new TasksService(repo(), repo(), repo(), repo(), repo(), failingRepo, makeQueue() as any);

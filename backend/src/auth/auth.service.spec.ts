@@ -556,6 +556,18 @@ describe('AuthService - 邮箱验证开关与登录拦截', () => {
       expect(mockTurnstileService.verify).toHaveBeenCalledWith('reset-token', 'reset_password', ['example.com']);
     });
 
+    it('同一邮箱 60 秒冷却期内静默成功，不通过 400 暴露存在性差异', async () => {
+      configureSendCode(false);
+      mockVerificationCodeRepo.findOne.mockResolvedValue({ createdAt: new Date() });
+
+      await expect(service.sendVerificationCode(
+        { email: 'a@example.com', type: 'register' } as any,
+        '127.0.0.1',
+      )).resolves.toBeUndefined();
+      expect(mockDataSource.transaction).not.toHaveBeenCalled();
+      expect(mockMailerService.sendVerificationCode).not.toHaveBeenCalled();
+    });
+
     it('reset_password 缺少 Turnstile token 时被拒绝且不发邮件', async () => {
       configureSendCode(true);
       mockTurnstileService.verify.mockResolvedValue(false);

@@ -48,9 +48,22 @@ env_value() {
   for ((i = 0; i < ${#value}; i++)); do
     c=${value:i:1}
     if [[ -z $quote ]]; then
-      if [[ $c == '#' ]]; then break; fi
-      if [[ $c == "'" || $c == '"' ]]; then quote=$c; fi
+      if [[ $c == '#' ]]; then
+        # 无引号值仅在值开头或前导空白后的 # 才是注释；foo#bar 的 # 属于值
+        if (( i == 0 )) || [[ ${value:i-1:1} == [[:space:]] ]]; then break; fi
+      elif [[ $c == "'" || $c == '"' ]]; then
+        quote=$c
+      fi
       out+=$c
+    elif [[ $quote == '"' && $c == '\' && $((i + 1)) -lt ${#value} ]]; then
+      # 双引号内反斜杠转义下一个字符（至少处理 \" 与 \\），不提前结束引号
+      next=${value:i+1:1}
+      if [[ $next == '"' || $next == '\' ]]; then
+        out+=$next
+      else
+        out+=$c$next
+      fi
+      i=$((i + 1))
     else
       out+=$c
       if [[ $c == "$quote" ]]; then quote=''; fi

@@ -88,6 +88,7 @@ describe('error-page 每类错误的独立模型', () => {
     expect(resolveErrorPageModel(429, { retryAfterSeconds: 0 }).meta).toContain('1 秒');
     expect(retryAfterSecondsFromMs(0)).toBe(1);
     expect(retryAfterSecondsFromMs(1500)).toBe(2);
+    expect(retryAfterSecondsFromMs(100_000_000)).toBe(86400);
     expect(retryAfterSecondsFromMs(-1)).toBeUndefined();
     expect(retryAfterSecondsFromMs(Number.NaN)).toBeUndefined();
     expect(resolveErrorPageModel(429, { retryAfterSeconds: -1 }).meta).toBe('请稍等片刻后重试。');

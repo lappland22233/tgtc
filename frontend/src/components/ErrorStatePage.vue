@@ -85,7 +85,7 @@
           </svg>
         </div>
 
-        <p class="error-status">HTTP {{ status }}</p>
+        <p class="error-status">{{ clientError ? '客户端异常' : `HTTP ${status}` }}</p>
         <h1 id="error-page-title">{{ view.title }}</h1>
         <p class="error-desc">{{ view.description }}</p>
         <p v-if="view.meta" class="error-meta">{{ view.meta }}</p>

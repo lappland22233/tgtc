@@ -699,6 +699,7 @@ export class ChunkUploadService implements OnModuleInit {
     _uploadFn: (file: Express.Multer.File) => Promise<{ id: string; originalName: string }>,
     signal: AbortSignal,
   ): Promise<{ id: string; originalName: string }> {
+    this.throwIfAborted(signal);
     const dir = this.getChunkDir(session.uploadId);
     const mergedPath = path.join(dir, 'merged');
 
@@ -735,6 +736,7 @@ export class ChunkUploadService implements OnModuleInit {
     }
 
     // 大文件：流式合并分片到磁盘文件（避免 Buffer.concat 对大文件造成 OOM）
+    this.throwIfAborted(signal);
     const writeStream: WriteStream = createWriteStream(mergedPath, {
       flags: 'w',
       highWaterMark: 64 * 1024, // 64KB 缓冲区，提升写入吞吐

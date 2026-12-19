@@ -134,25 +134,45 @@ verify_nginx_text() {
   if [[ -n "$enabled_cache" ]]; then
     problems+="/api/bot-dl/ 启用了 proxy_cache（大文件下载必须关闭缓存）：${enabled_cache}"$'\n'
   fi
-  # 读超时必须大于后端 Node 空闲超时（默认 180s）；支持 nginx 时间单位 s/m/h/d。
-  local read_timeout
-  read_timeout=$(printf '%s\n' "$directives" \
-    | grep -Eo 'proxy_read_timeout[[:space:]]+[0-9]+[smhd]?' \
-    | awk '{
-        v = $2
-        unit = substr(v, length(v), 1)
-        if (unit ~ /^[smhd]$/) {
-          num = substr(v, 1, length(v) - 1)
-        } else {
-          unit = "s"
-          num = v
-        }
-        mult = (unit == "s") ? 1 : (unit == "m") ? 60 : (unit == "h") ? 3600 : 86400
-        last = num * mult
-      } END { if (last != "") print last }' || true)
-  if [[ -z "$read_timeout" ]]; then
+  # 读超时必须大于后端 Node 空闲超时（默认 180s）；仅支持整数 + s/m/h/d 单位。
+  # 先截取完整 token 再严格校验，避免 210ms 被截成 210m 误通过、3m30s 被截成 3m 误判。
+  local read_timeout='' read_timeout_invalid=0 read_timeout_tokens token num unit mult
+  read_timeout_tokens=$(printf '%s\n' "$directives" \
+    | grep -Eo 'proxy_read_timeout[[:space:]]+[^;[:space:]]+' \
+    | awk '{print $2}' || true)
+  if [[ -n "$read_timeout_tokens" ]]; then
+    while IFS= read -r token; do
+      [[ -z "$token" ]] && continue
+      if [[ ! "$token" =~ ^[0-9]+([smhd])?$ ]]; then
+        read_timeout_invalid=1
+        problems+="/api/bot-dl/ proxy_read_timeout 配置值非法（${token}；仅支持整数与 s/m/h/d，拒绝 ms 与复合时长）"$'\n'
+        continue
+      fi
+      num=$token
+      unit=s
+      if [[ "$num" =~ [smhd]$ ]]; then
+        unit=${num: -1}
+        num=${num%?}
+      fi
+      if [[ ${#num} -gt 9 ]]; then
+        read_timeout_invalid=1
+        problems+="/api/bot-dl/ proxy_read_timeout 数值过大（${token}）"$'\n'
+        continue
+      fi
+      num=$((10#$num))
+      case "$unit" in
+        s) mult=1 ;;
+        m) mult=60 ;;
+        h) mult=3600 ;;
+        d) mult=86400 ;;
+        *) mult=1 ;;
+      esac
+      read_timeout=$((num * mult))
+    done <<< "$read_timeout_tokens"
+  fi
+  if (( read_timeout_invalid == 0 )) && [[ -z "$read_timeout" ]]; then
     problems+='/api/bot-dl/ 未显式配置 proxy_read_timeout（无法保证大于后端空闲超时）'$'\n'
-  elif (( read_timeout < 200 )); then
+  elif (( read_timeout_invalid == 0 && read_timeout < 200 )); then
     problems+="/api/bot-dl/ proxy_read_timeout=${read_timeout}s 过小（应 >= 200s，且不得设置固定总时长）"$'\n'
   fi
   if printf '%s\n' "$directives" | grep -Eq 'proxy_set_header[[:space:]]+Range[[:space:]]+""'; then

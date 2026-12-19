@@ -108,16 +108,6 @@ bool is_private_or_loopback(const td::IPAddress &addr) {
                     (static_cast<td::uint32>(raw[14]) << 8) | static_cast<td::uint32>(raw[15]);
     return is_private_v4(ip);
   }
-  bool all_zero_except_last = true;
-  for (std::size_t i = 0; i < 15; i++) {
-    if (raw[i] != 0) {
-      all_zero_except_last = false;
-      break;
-    }
-  }
-  if (all_zero_except_last && raw[15] == 1) {
-    return true;  // ::1
-  }
   return (raw[0] & 0xFE) == 0xFC;  // fc00::/7
 }
 

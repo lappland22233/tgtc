@@ -91,6 +91,8 @@ describe('ErrorStatePage 统一错误页', () => {
   it('客户端错误边界使用浏览器端文案，不暗示服务端已记录日志', () => {
     const wrapper = mountPage({ status: 500, clientError: true, detail: 'boom' });
     expect(wrapper.find('h1').text()).toBe('页面渲染异常');
+    expect(wrapper.find('.error-status').text()).toBe('客户端异常');
+    expect(wrapper.text()).not.toContain('HTTP 500');
     expect(wrapper.text()).toContain('该异常发生在浏览器端，服务端未收到本次请求');
     expect(wrapper.text()).not.toContain('服务端已记录本次异常');
     expect(wrapper.text()).not.toContain('服务器处理请求时发生异常');

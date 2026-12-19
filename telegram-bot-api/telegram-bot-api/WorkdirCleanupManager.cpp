@@ -178,14 +178,25 @@ bool is_workdir_cleanup_candidate(td::Slice workdir, td::Slice path) {
 }
 
 bool delete_workdir_file_with_retries(const td::string &path, const WorkdirDeleteFunction &delete_file,
-                                      td::int32 max_retries) {
+                                      td::int32 max_retries, td::int64 *sleep_budget_ms) {
   auto function = delete_file ? delete_file : WorkdirDeleteFunction(default_delete_file);
   for (td::int32 attempt = 0; attempt <= max_retries; attempt++) {
     if (function(path)) {
       return true;
     }
     if (attempt < max_retries) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(20 * (attempt + 1)));
+      auto delay_ms = static_cast<td::int64>(20) * (attempt + 1);
+      if (sleep_budget_ms != nullptr) {
+        if (*sleep_budget_ms <= 0) {
+          // 本轮睡眠预算耗尽：剩余重试立即执行，避免阻塞 actor 线程
+          continue;
+        }
+        delay_ms = td::min<td::int64>(delay_ms, *sleep_budget_ms);
+        *sleep_budget_ms -= delay_ms;
+      }
+      if (delay_ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+      }
     }
   }
   return false;
@@ -193,7 +204,8 @@ bool delete_workdir_file_with_retries(const td::string &path, const WorkdirDelet
 
 WorkdirCleanupResult run_workdir_cleanup(const WorkdirCleanupConfig &config,
                                          const std::unordered_map<td::string, td::int32> &active_files,
-                                         const WorkdirDeleteFunction &delete_file) {
+                                         const WorkdirDeleteFunction &delete_file,
+                                         td::int64 retry_sleep_budget_ms) {
   WorkdirCleanupResult result;
   td::vector<Candidate> candidates;
   auto now_nsec = static_cast<td::uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -237,6 +249,7 @@ WorkdirCleanupResult run_workdir_cleanup(const WorkdirCleanupConfig &config,
   });
   auto remaining = result.scanned_bytes;
   auto ttl_nsec = config.file_ttl > 0 ? static_cast<td::uint64>(config.file_ttl) * 1000000000ULL : 0;
+  auto remaining_retry_sleep_ms = td::max<td::int64>(0, retry_sleep_budget_ms);
   for (const auto &candidate : candidates) {
     auto must_reduce = result.threshold_cleanup && remaining > config.target_bytes;
     auto expired = ttl_nsec > 0 && candidate.access_time <= now_nsec && now_nsec - candidate.access_time >= ttl_nsec;
@@ -247,7 +260,7 @@ WorkdirCleanupResult run_workdir_cleanup(const WorkdirCleanupConfig &config,
     if (active != active_files.end() && active->second > 0) {
       continue;
     }
-    if (!delete_workdir_file_with_retries(candidate.path, delete_file, 3)) {
+    if (!delete_workdir_file_with_retries(candidate.path, delete_file, 3, &remaining_retry_sleep_ms)) {
       // 单个文件删不掉只跳过它，不能中断整轮：最老的文件正被占用/权限异常时，
       // break 会让后面所有候选都不被清理，磁盘持续增长直至触发 disk_emergency。
       result.failed_files++;

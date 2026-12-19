@@ -17,6 +17,8 @@ describe('assertEndpointNotInternal（C-06）', () => {
     'http://169.254.169.254/latest/meta-data/',
     'http://169.254.170.2/v2/credentials',
     'http://[fe80::1]/',
+    'http://100.100.100.200/latest/meta-data/',
+    'http://[64:ff9b::6464:64c8]/',
     'http://metadata.google.internal/computeMetadata/v1/',
     'http://metadata/',
     'http://instance-data/',
@@ -35,6 +37,10 @@ describe('assertEndpointNotInternal（C-06）', () => {
     'http://192.168.1.10:9000',
     'http://172.16.0.1:9000',
     'http://172.31.255.254:9000',
+    'http://100.64.0.1:9000',
+    'http://100.127.255.254:9000',
+    'http://[64:ff9b::a00:1]/',
+    'http://[2002:c0a8:0101::1]/',
     'http://[fd00::1]:9000',
   ])('默认拒绝环回/私网地址：%s', (url) => {
     delete process.env.STORAGE_ALLOW_PRIVATE_ENDPOINT;
@@ -45,6 +51,21 @@ describe('assertEndpointNotInternal（C-06）', () => {
     process.env.STORAGE_ALLOW_PRIVATE_ENDPOINT = 'true';
     expect(() => assertEndpointNotInternal('http://192.168.1.10:9000', '端点')).not.toThrow();
     expect(() => assertEndpointNotInternal('http://127.0.0.1:9000', '端点')).not.toThrow();
+    expect(() => assertEndpointNotInternal('http://100.64.0.1:9000', '端点')).not.toThrow();
+  });
+
+  it.each([
+    'http://0.0.0.1:9000',
+    'http://0.255.255.255:9000',
+  ])('0.0.0.0/8 其余地址按保留地址始终拒绝：%s', (url) => {
+    process.env.STORAGE_ALLOW_PRIVATE_ENDPOINT = 'true';
+    expect(() => assertEndpointNotInternal(url, '端点')).toThrow(BadRequestException);
+  });
+
+  it('NAT64/6to4 内嵌公网 IPv4 不被误拒', () => {
+    delete process.env.STORAGE_ALLOW_PRIVATE_ENDPOINT;
+    expect(() => assertEndpointNotInternal('http://[64:ff9b::808:808]/', '端点')).not.toThrow();
+    expect(() => assertEndpointNotInternal('http://[2002:0808:0808::1]/', '端点')).not.toThrow();
   });
 
   it('172.32 及以上不属于私网段，不被误拒', () => {

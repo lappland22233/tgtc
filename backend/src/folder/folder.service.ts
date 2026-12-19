@@ -301,7 +301,7 @@ export class FolderService {
       if (dbType === 'postgres') {
         await databaseQuery<Array<Record<string, unknown>>>(
           manager,
-          'SELECT pg_advisory_xact_lock(hashtext($1)::bigint)',
+          'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
           [`folder-move:${ownerId}`],
           dbType,
         );

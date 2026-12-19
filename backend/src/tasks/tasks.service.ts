@@ -353,6 +353,7 @@ export class TasksService {
       let totalMarked = 0;
       let batches = 0;
       let marked = 0;
+      let batchSize = 0;
       do {
         const batchFiles = await this.fileRepository
           .createQueryBuilder('file')
@@ -366,7 +367,8 @@ export class TasksService {
           .limit(BATCH_SIZE)
           .getMany();
 
-        if (batchFiles.length === 0) break;
+        batchSize = batchFiles.length;
+        if (batchSize === 0) break;
 
         // 覆盖上传的 processing 记录可能仍有 overwriteSnapshot：优先回滚旧内容引用，
         // 不能像普通新建上传那样直接置 error（否则原文件永远丢失）。
@@ -407,9 +409,9 @@ export class TasksService {
         marked = result.affected ?? 0;
         totalMarked += marked;
         batches++;
-      } while (marked === BATCH_SIZE && batches < MAX_BATCHES);
+      } while (batchSize === BATCH_SIZE && batches < MAX_BATCHES);
 
-      if (batches >= MAX_BATCHES && marked === BATCH_SIZE) {
+      if (batches >= MAX_BATCHES && batchSize === BATCH_SIZE) {
         this.logger.warn(
           `僵尸 processing 恢复达到单次任务批次上限 (${MAX_BATCHES})，剩余记录将在下次任务继续`,
         );

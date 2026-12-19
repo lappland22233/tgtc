@@ -146,11 +146,18 @@ function ipv4IsLoopback(octets: number[]): boolean {
 function ipv4IsPrivate(octets: number[]): boolean {
   return octets[0] === 10
     || (octets[0] === 192 && octets[1] === 168)
-    || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31);
+    || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31)
+    // 100.64.0.0/10：CGNAT / Tailscale / 云厂商 metadata 网段（如 100.100.100.200）
+    || (octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127);
+}
+
+function ipv4IsCloudMetadata(octets: number[]): boolean {
+  return octets[0] === 100 && octets[1] === 100 && octets[2] === 100 && octets[3] === 200;
 }
 
 function ipv4IsUnspecified(octets: number[]): boolean {
-  return octets.every((octet) => octet === 0);
+  // 0.0.0.0/8 整体视为未指定/保留地址：Linux 上 0.0.0.1-0.255.255.255 可能路由到回环
+  return octets[0] === 0;
 }
 
 export function assertEndpointNotInternal(rawUrl: string, label: string): void {
@@ -183,6 +190,13 @@ export function assertEndpointNotInternal(rawUrl: string, label: string): void {
       && (ipv6[5] === 0xffff || (ipv6[5] === 0 && !loopbackV6 && !allZero))) {
       ipv4 = ipv4FromGroups(ipv6[6], ipv6[7]);
     }
+    // NAT64 64:ff9b::/96 与 6to4 2002::/16：解码内嵌 IPv4 后按同一私网/元数据策略判定
+    if (!ipv4 && ipv6[0] === 0x0064 && ipv6[1] === 0xff9b && ipv6[2] === 0 && ipv6[3] === 0
+      && ipv6[4] === 0 && ipv6[5] === 0) {
+      ipv4 = ipv4FromGroups(ipv6[6], ipv6[7]);
+    } else if (!ipv4 && ipv6[0] === 0x2002) {
+      ipv4 = ipv4FromGroups(ipv6[1], ipv6[2]);
+    }
     // fe80::/10: 前 10 位固定为 1111111010
     const linkLocalV6 = (ipv6[0] & 0xffc0) === 0xfe80;
     // fc00::/7 唯一本地地址
@@ -200,8 +214,11 @@ export function assertEndpointNotInternal(rawUrl: string, label: string): void {
     isLinkLocal = ipv4IsLinkLocal(ipv4);
     isLoopback = ipv4IsLoopback(ipv4);
     isPrivate = ipv4IsPrivate(ipv4);
+    if (ipv4IsCloudMetadata(ipv4)) {
+      throw new BadRequestException(`${label} 不得指向云元数据服务`);
+    }
     if (isUnspecified) {
-      throw new BadRequestException(`${label} 不得指向未指定地址（0.0.0.0/::）`);
+      throw new BadRequestException(`${label} 不得指向未指定/保留地址（0.0.0.0/8、::）`);
     }
     if (isLinkLocal) {
       throw new BadRequestException(`${label} 不得指向链路本地/云元数据地址（169.254.0.0/16、fe80::/10）`);
@@ -424,6 +441,11 @@ export class StorageBackendsService implements OnModuleInit {
     try {
       const saved = await this.repo.save(row);
       await this.refresh();
+      // 停用账号必须同步驱逐驱动层缓存的客户端/连接池，避免停用后仍复用旧连接
+      if (!saved.enabled) {
+        this.registry.get(saved.type)?.evictAccount?.(id);
+        this.contextCache.delete(id);
+      }
       return this.toView(saved);
     } catch (error) {
       if (isDatabaseUniqueViolation(error)) {
@@ -492,6 +514,9 @@ export class StorageBackendsService implements OnModuleInit {
     row.updatedBy = adminId;
     const saved = revision ? await this.oauthStore.saveAccount(row, revision, email) : await this.repo.save(row);
     await this.refresh();
+    // 凭据轮换后立即驱逐旧客户端缓存与上下文，后续请求必须用新凭据重建
+    this.registry.get(row.type)?.evictAccount?.(id);
+    this.contextCache.delete(id);
     this.scheduler.clearCooldown(id);
     return this.toView(saved);
   }

@@ -116,11 +116,11 @@ export function acceptsHtml(acceptRaw: string | string[] | undefined | null): bo
   return false;
 }
 
-/** 秒数归一化：0 也按 1 秒处理，与 Retry-After 响应头保持同口径 */
+/** 秒数归一化：0 也按 1 秒处理，与 Retry-After 响应头保持同口径；上限 24h 避免异常大值 */
 function normalizeRetryAfterSeconds(value: unknown): number | undefined {
   const parsed = Number(value);
   if (!Number.isFinite(parsed) || parsed < 0) return undefined;
-  return Math.max(1, Math.ceil(parsed));
+  return Math.min(86400, Math.max(1, Math.ceil(parsed)));
 }
 
 /** 将 retryAfterMs 转为与 Retry-After 头一致的秒数（合法非负值；0 归一为 1） */

@@ -162,11 +162,26 @@ export class ShareController {
    */
   private async assertSharePreviewRateLimit(token: string, req: Request): Promise<void> {
     const ip = getClientIp(req);
+    await this.enforceSharePreviewRateLimit(`share_preview:${ip}:${token}`);
+  }
+
+  /**
+   * 非法/缺失媒体票据统一计入固定每 IP 限流键：
+   * 绝不能把未验签的原始 ?ticket= 拼进限流键，否则攻击者每次换随机 ticket
+   * 就能绕过单 IP 限流并向限流表无限插入新行。
+   */
+  private async assertSharePreviewTicketFailureRateLimit(req: Request): Promise<void> {
+    const ip = getClientIp(req);
+    await this.enforceSharePreviewRateLimit(`share_preview_ticket:${ip}`);
+  }
+
+  /** 分享预览限流执行器：键由调用方构造，阈值沿用预览入口的 3 倍基数 */
+  private async enforceSharePreviewRateLimit(rateLimitKey: string): Promise<void> {
     const baseLimit = Number(await this.configCacheService.get('sec_share_rate_limit', '60')) || 60;
     const windowMs = (Number(await this.configCacheService.get('sec_share_rate_window', '60')) || 60) * 1000;
     const lockMs = (Number(await this.configCacheService.get('sec_share_rate_ban', '60')) || 60) * 1000;
     const result = await this.rateLimitService.checkAndIncrement(
-      `share_preview:${ip}:${token}`,
+      rateLimitKey,
       'share_access',
       baseLimit * 3,
       lockMs,
@@ -400,12 +415,21 @@ export class ShareController {
   @Get('media/share-ticket')
   async previewShareWithMediaTicket(@Query('ticket') ticket: string, @Req() req: Request, @Res() res: Response) {
     try {
-      const ticketKey = createHash('sha256').update(typeof ticket === 'string' ? ticket : '').digest('hex');
-      await this.assertSharePreviewRateLimit(ticketKey, req);
-      const payload = this.mediaTicketService.verify(ticket);
-      if (payload.scope !== 'share' || payload.purpose !== 'preview') {
-        throw new HttpException('媒体票据用途不匹配', HttpStatus.BAD_REQUEST);
+      const rawTicket = typeof ticket === 'string' ? ticket : '';
+      let payload: ReturnType<MediaTicketService['verify']>;
+      try {
+        // 纯本地 AES-256-GCM 验签/解密先于任何持久化写入；非法/缺失票据只计入固定每 IP 键
+        payload = this.mediaTicketService.verify(rawTicket);
+        if (payload.scope !== 'share' || payload.purpose !== 'preview') {
+          throw new HttpException('媒体票据用途不匹配', HttpStatus.BAD_REQUEST);
+        }
+      } catch (ticketError) {
+        await this.assertSharePreviewTicketFailureRateLimit(req);
+        throw ticketError;
       }
+      // 仅合法票据按其摘要限流（同一票据多次 Range 请求共享同一限流桶）
+      const ticketKey = createHash('sha256').update(rawTicket).digest('hex');
+      await this.assertSharePreviewRateLimit(ticketKey, req);
       const rangeHeader = req.headers.range;
       const result = await this.shareService.getSharePreviewStreamForMediaTicket(
         payload.subject,

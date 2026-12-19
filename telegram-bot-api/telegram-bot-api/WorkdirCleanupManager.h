@@ -46,6 +46,10 @@ struct WorkdirCleanupResult {
   bool disk_emergency = false;
 };
 
+// Per-round upper bound on synchronous retry sleeps, so a directory full of undeletable files cannot
+// block the cleanup actor for seconds (each failed file would otherwise sleep 20+40+60ms).
+constexpr td::int64 DEFAULT_WORKDIR_RETRY_SLEEP_BUDGET_MS = 240;
+
 using WorkdirDeleteFunction = std::function<bool(const td::string &)>;
 
 // Decision of the pre-write workdir space admission check (see check_workdir_space).
@@ -89,10 +93,11 @@ class WorkdirDownloadBudget {
 
 bool is_workdir_cleanup_candidate(td::Slice workdir, td::Slice path);
 bool delete_workdir_file_with_retries(const td::string &path, const WorkdirDeleteFunction &delete_file,
-                                      td::int32 max_retries = 3);
-WorkdirCleanupResult run_workdir_cleanup(const WorkdirCleanupConfig &config,
-                                         const std::unordered_map<td::string, td::int32> &active_files,
-                                         const WorkdirDeleteFunction &delete_file = {});
+                                      td::int32 max_retries = 3, td::int64 *sleep_budget_ms = nullptr);
+WorkdirCleanupResult run_workdir_cleanup(
+    const WorkdirCleanupConfig &config, const std::unordered_map<td::string, td::int32> &active_files,
+    const WorkdirDeleteFunction &delete_file = {},
+    td::int64 retry_sleep_budget_ms = DEFAULT_WORKDIR_RETRY_SLEEP_BUDGET_MS);
 
 #ifndef WORKDIR_CLEANUP_CORE_ONLY
 class WorkdirCleanupManager final : public td::Actor {

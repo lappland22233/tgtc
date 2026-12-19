@@ -32,7 +32,11 @@ import {
 @Injectable()
 export class WebDavStorageDriver implements StorageBackendDriver {
   readonly type = 'webdav' as const;
-  private readonly clients = new Map<string, WebDAVClient>();
+  private readonly clients = new Map<string, {
+    client: WebDAVClient;
+    httpAgent: http.Agent;
+    httpsAgent: https.Agent;
+  }>();
 
   async upload(ctx: StorageAccountContext, params: StorageUploadParams): Promise<StorageUploadResult> {
     const client = this.clientFor(ctx);
@@ -199,9 +203,14 @@ export class WebDavStorageDriver implements StorageBackendDriver {
       .slice(0, 16);
     const cacheKey = `${ctx.accountId}:${fingerprint}`;
     const cached = this.clients.get(cacheKey);
-    if (cached) return cached;
-    for (const key of this.clients.keys()) {
-      if (key.startsWith(`${ctx.accountId}:`)) this.clients.delete(key);
+    if (cached) return cached.client;
+    // 旧指纹（配置/凭据变化）缓存项先销毁 Agent，避免连接池泄漏；
+    // Agent timeout 只是 socket 空闲超时，不是请求总 deadline。
+    for (const [key, entry] of this.clients.entries()) {
+      if (key.startsWith(`${ctx.accountId}:`)) {
+        this.destroyEntry(entry);
+        this.clients.delete(key);
+      }
     }
     const timeoutMs = Number(process.env.STORAGE_WEBDAV_TIMEOUT_MS) > 0
       ? Number(process.env.STORAGE_WEBDAV_TIMEOUT_MS)
@@ -209,13 +218,29 @@ export class WebDavStorageDriver implements StorageBackendDriver {
     const httpAgent = new http.Agent({ timeout: timeoutMs });
     const httpsAgent = new https.Agent({ timeout: timeoutMs });
     const client = createClient(config.url, { username, password, httpAgent, httpsAgent });
-    this.clients.set(cacheKey, client);
+    this.clients.set(cacheKey, { client, httpAgent, httpsAgent });
     return client;
   }
 
   evictAccount(accountId: string): void {
-    for (const key of Array.from(this.clients.keys())) {
-      if (key.startsWith(`${accountId}:`)) this.clients.delete(key);
+    for (const [key, entry] of this.clients.entries()) {
+      if (key.startsWith(`${accountId}:`)) {
+        this.destroyEntry(entry);
+        this.clients.delete(key);
+      }
+    }
+  }
+
+  private destroyEntry(entry: { httpAgent: http.Agent; httpsAgent: http.Agent }): void {
+    try {
+      entry.httpAgent.destroy();
+    } catch {
+      // 忽略销毁异常
+    }
+    try {
+      entry.httpsAgent.destroy();
+    } catch {
+      // 忽略销毁异常
     }
   }
 }

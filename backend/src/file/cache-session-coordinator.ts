@@ -1207,6 +1207,11 @@ export class CacheSessionCoordinator {
       waitTimeoutMs: options?.waitTimeoutMs,
       bytes: options?.expectedSize,
     });
+    // 取得租约后先检查是否已取消，避免在已取消请求上仍发起上游请求
+    if (options?.signal?.aborted) {
+      lease.release();
+      throw upstreamAbortedError('直通流请求已取消');
+    }
     let upstream: Readable;
     let pendingFetch: Promise<{ stream: Readable; info: { file_size: number } }> | undefined;
     let fetchTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1263,12 +1268,15 @@ export class CacheSessionCoordinator {
      * 但只有第一次调用生效，且记录首个释放原因供观测归因。
      */
     let released = false;
-    const release = (reason: DirectReleaseReason) => {
+    const release = (reason: DirectReleaseReason, error?: Error) => {
       if (released) return;
       released = true;
       this.activeDirectStreams = Math.max(0, this.activeDirectStreams - 1);
       this.activeDirectWindowBytes = Math.max(0, this.activeDirectWindowBytes - windowBytes);
-      upstream.destroy();
+      // 超时等故障必须传错误对象销毁上游：无参数 destroy() 会让 for await 正常 EOF，
+      // 下游把失败误当成完整文件（静默截断）。
+      if (error) upstream.destroy(error);
+      else upstream.destroy();
       lease.release();
       this.logger.debug(
         `有界滚动缓冲直通释放: ${fileId} reason=${reason} window=${windowBytes}B`
@@ -1282,15 +1290,22 @@ export class CacheSessionCoordinator {
       let offset = 0;
       let seenByte = false;
       let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+      const pauseTimeout = () => {
+        if (timeoutTimer) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = undefined;
+        }
+      };
       const armTimeout = () => {
-        if (timeoutTimer) clearTimeout(timeoutTimer);
+        pauseTimeout();
         const ms = seenByte ? coordinator.directIdleTimeoutMs : coordinator.directFirstByteTimeoutMs;
         if (!(ms > 0)) return;
         timeoutTimer = setTimeout(() => {
+          const label = seenByte ? '空闲' : '首字节';
           coordinator.logger.warn(
-            `有界滚动缓冲直通超时（${seenByte ? '空闲' : '首字节'} ${ms}ms），释放上游: ${fileId}`,
+            `有界滚动缓冲直通超时（${label} ${ms}ms），释放上游: ${fileId}`,
           );
-          release('idle_timeout');
+          release('idle_timeout', upstreamTimeoutError(`直通流${label}超时（${ms}ms）`));
         }, ms);
         timeoutTimer.unref?.();
       };
@@ -1311,13 +1326,17 @@ export class CacheSessionCoordinator {
             ? chunk.length
             : Math.min(chunk.length, end - chunkStart + 1);
           if (sliceEnd <= sliceStart) continue;
+          // 下游背压挂起（yield 暂停）期间暂停空闲计时，避免健康上游被误杀；
+          // 消费者重新拉取后再恢复计时。
+          pauseTimeout();
           yield chunk.subarray(sliceStart, sliceEnd);
+          armTimeout();
         }
       } catch (error) {
         release('upstream_error');
         throw error;
       } finally {
-        if (timeoutTimer) clearTimeout(timeoutTimer);
+        pauseTimeout();
         release('relay_completed');
       }
     })(), {

@@ -210,7 +210,10 @@ void FileStreamConnection::try_read() {
       LOG(WARNING) << "TDLib local file is missing for file " << file_id_ << " although it was reported as downloaded; "
                    << "waiting for it to be downloaded again: " << file.error();
       drop_stale_download_state();
-      request_file_redownload();
+      if (!request_file_redownload()) {
+        // 重试请求已耗尽/客户端不可用：不能静默等待首字节超时，否则下游长期挂起
+        return abort(td::Status::Error(502, "Failed to request TDLib redownload for missing local file"));
+      }
       return;
     }
     local_file_ = file.move_as_ok();

@@ -88,6 +88,16 @@ describe('Telegram 400 分类', () => {
       expect(body.destroyed).toBe(true);
     });
 
+    it('解析 DataView / 带偏移 subarray 时按 byteOffset/byteLength 取视图范围', async () => {
+      const payload = Buffer.from('{"description":"ok"}');
+      const backing = Buffer.concat([Buffer.from('PREFIX'), payload, Buffer.from('SUFFIX')]);
+      const view = new DataView(backing.buffer, backing.byteOffset + 6, payload.length);
+      await expect(readTelegramErrorBody({ data: view })).resolves.toEqual({ description: 'ok' });
+
+      const sub = backing.subarray(6, 6 + payload.length);
+      await expect(readTelegramErrorBody({ data: sub })).resolves.toEqual({ description: 'ok' });
+    });
+
     it('超限流返回 null 且销毁流', async () => {
       const body = Readable.from([Buffer.alloc(9_000, 0x61)]);
       await expect(readTelegramErrorBody({ data: body })).resolves.toBeNull();

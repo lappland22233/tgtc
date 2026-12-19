@@ -404,13 +404,15 @@ export class AuthService {
       return;
     }
 
-    // 限流检查：同一邮箱 60 秒内只能发送一次
+    // 冷却检查：同一邮箱 60 秒内只能发送一次。
+    // 与上方存在性判断保持同一静默口径：冷却期间同样返回成功而不抛错，
+    // 避免攻击者通过第二次请求是否 400 反推邮箱是否存在。
     const recentCode = await this.verificationCodeRepository.findOne({
       where: { email, type },
       order: { createdAt: 'DESC' },
     });
     if (recentCode && (Date.now() - recentCode.createdAt.getTime()) < 60_000) {
-      throw new BadRequestException('验证码发送过于频繁，请 60 秒后重试');
+      return;
     }
 
     const code = crypto.randomInt(100000, 1000000).toString();

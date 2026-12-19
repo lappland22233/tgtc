@@ -350,6 +350,10 @@ watch(token, async (newToken, oldToken) => {
   isEncrypted.value = false;
   passwordError.value = '';
   verifying.value = false;
+  // 切换分享时作废并中止在途密码校验，避免旧 token 的 /verify 响应或延迟失败写入新页面
+  verifyGeneration++;
+  activeVerifyRequest?.abort();
+  activeVerifyRequest = null;
   state.value = { kind: 'loading' };
   await fetchInfo();
 });

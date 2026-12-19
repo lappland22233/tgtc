@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Put, Delete, Body, Param, Query, UseGuards, ParseUUIDPipe, Req, BadRequestException, Optional } from '@nestjs/common';
+import { Controller, Get, Post, Put, Delete, Body, Param, Query, UseGuards, ParseUUIDPipe, Req, HttpException, HttpStatus, Optional } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { UserService } from './user.service';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -110,7 +110,7 @@ export class UserController {
       ]);
       if (!userLimit.allowed || !ipLimit.allowed) {
         const waitMinutes = Math.max(userLimit.waitMinutes ?? 0, ipLimit.waitMinutes ?? 0) || 1;
-        throw new BadRequestException(`密码修改尝试过于频繁，请 ${waitMinutes} 分钟后重试`);
+        throw new HttpException(`密码修改尝试过于频繁，请 ${waitMinutes} 分钟后重试`, HttpStatus.TOO_MANY_REQUESTS);
       }
     }
     await this.userService.changePassword(user.id, dto.oldPassword, dto.newPassword);

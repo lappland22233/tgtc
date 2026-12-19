@@ -542,6 +542,20 @@ describe('ChunkUploadService session quota', () => {
       expect(warnings).toHaveLength(0);
     });
 
+    it('already aborted signal rejects before creating merge side effects', async () => {
+      const { uploadId, session } = await setupMergeSession(8, 2 * 1024 * 1024);
+      for (let i = 0; i < 8; i++) {
+        await createChunk(uploadId, i, i, 2 * 1024 * 1024);
+      }
+      const controller = new AbortController();
+      controller.abort();
+
+      await expect((service as any).doMerge(session, jest.fn(), controller.signal))
+        .rejects.toThrow('分片合并已取消');
+      const dirPath = (service as any).getChunkDir(uploadId);
+      await expect(fsp.stat(path.join(dirPath, 'merged'))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
     it('cancels mid-merge, removes the partial merged file and keeps original chunks', async () => {
       const totalChunks = 8;
       const chunkSize = 2 * 1024 * 1024; // 16MiB 总量，走大文件分支
