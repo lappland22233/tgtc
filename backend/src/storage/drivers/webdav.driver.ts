@@ -17,6 +17,7 @@ import {
   StorageUploadParams,
   StorageUploadResult,
 } from '../storage.types';
+import { createPinnedLookup } from '../storage-endpoint-dns';
 
 /**
  * WebDAV 协议驱动（Nextcloud / Alist / 坚果云等）。
@@ -215,8 +216,9 @@ export class WebDavStorageDriver implements StorageBackendDriver {
     const timeoutMs = Number(process.env.STORAGE_WEBDAV_TIMEOUT_MS) > 0
       ? Number(process.env.STORAGE_WEBDAV_TIMEOUT_MS)
       : 300_000;
-    const httpAgent = new http.Agent({ timeout: timeoutMs });
-    const httpsAgent = new https.Agent({ timeout: timeoutMs });
+    const lookup = createPinnedLookup('WebDAV url');
+    const httpAgent = new http.Agent({ timeout: timeoutMs, lookup });
+    const httpsAgent = new https.Agent({ timeout: timeoutMs, lookup });
     const client = createClient(config.url, { username, password, httpAgent, httpsAgent });
     this.clients.set(cacheKey, { client, httpAgent, httpsAgent });
     return client;

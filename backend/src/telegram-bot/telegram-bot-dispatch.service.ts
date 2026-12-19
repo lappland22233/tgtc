@@ -1211,6 +1211,40 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
         quotaUsed = await this.quotaService.getUsed(identity.telegramUserId, usageDate);
       }
 
+      let grantIssued = false;
+      let issuedGrant: TelegramBotFileGrant | undefined;
+      let issuedUrl: string | undefined;
+      let issuedFileName: string | undefined;
+      let issuedExpiresAt: Date | undefined;
+      let replyAttempted = false;
+      let mirrorsStarted = false;
+      const startIssuedMirrors = (grant: TelegramBotFileGrant) => {
+        if (mirrorsStarted) return;
+        mirrorsStarted = true;
+        // 镜像备份（Bot 入站）：grant 已持久化后才触发；镜像失败不回滚签发与配额
+        void this.triggerInboundMirror(grant, accountId);
+        if (cacheMirrorEnabled) {
+          background = this.mirrorGrantToGDriveCache(grant, abortController.signal);
+        }
+      };
+      const deliverIssuedLink = async () => {
+        if (!issuedUrl || !issuedFileName || !issuedExpiresAt) return;
+        replyAttempted = true;
+        await this.delivery.reply(
+          chatId,
+          {
+            ...renderLinkReady({
+              fileName: issuedFileName,
+              url: issuedUrl,
+              expiresAt: issuedExpiresAt.toISOString(),
+              ttlHours: config.linkTtlHours,
+            }),
+            messageEffectId: this.messageEffectId(),
+          },
+          message.message_id,
+          accountId,
+        );
+      };
       try {
         const issued = await this.inboundQueue.withUnbannedUser(identity.telegramUserId, (manager) =>
           this.grantService.issue(grantInput, config.linkTtlHours, manager),
@@ -1221,61 +1255,72 @@ export class TelegramBotDispatchService implements OnApplicationBootstrap, Befor
           return;
         }
         const { grant, token } = issued;
+        grantIssued = true;
+        issuedGrant = grant;
+        issuedUrl = this.grantService.buildUrl(origin, token);
+        issuedFileName = doc.file_name || '(未命名)';
+        issuedExpiresAt = new Date(grant.expiresAt);
 
-        // grant 命名空间主副本行（best-effort）：轮次结算按 `grant:<id>` 查 ready 副本，
-        // 源账号收到文件时先写基线行，否则「副本已产生但轮次结算为 claim_timeout」；
-        // 失败只记日志，绝不影响直链签发（与镜像触发同属增强路径）。
-        await this.upsertGrantBaselineCopy(grant, message, fileSize, accountId);
-
-        const url = this.grantService.buildUrl(origin, token);
-        const fileName = doc.file_name || '(未命名)';
-
-        this.auditService.log({
-          action: 'telegram_bot_link_issued',
-          resourceType: 'telegram_bot_grant',
-          resourceId: grant.id,
-          metadata: {
-            telegramUserId: identity.telegramUserId,
-            telegramUsername: identity.username,
-            grantId: grant.id,
-            tokenPrefix: grant.tokenPrefix,
-            expiresAt: grant.expiresAt,
-            quotaDate: usageDate,
-            quotaUsed,
-            viaWhitelist: whitelisted,
-            domainMode: config.linkDomainMode,
-            sourceAccountId: grant.sourceAccountId,
-            fileName,
-          },
-        });
-
-        await this.delivery.reply(
-          chatId,
-          {
-            ...renderLinkReady({
-              fileName,
-              url,
-              expiresAt: new Date(grant.expiresAt).toISOString(),
-              ttlHours: config.linkTtlHours,
-            }),
-            messageEffectId: this.messageEffectId(),
-          },
-          message.message_id,
-          accountId,
-        );
-
-        // 镜像备份（Bot 入站）：grant 已持久化后才触发；镜像失败不回滚签发与配额
-        void this.triggerInboundMirror(grant, accountId);
-        if (cacheMirrorEnabled) {
-          background = this.mirrorGrantToGDriveCache(grant, abortController.signal);
+        // grant 命名空间主副本行（best-effort）：失败只记日志，绝不影响直链签发。
+        try {
+          await this.upsertGrantBaselineCopy(grant, message, fileSize, accountId);
+        } catch (copyError) {
+          this.logger.warn(
+            `grant 主副本登记失败（不影响直链签发）：${copyError instanceof Error ? copyError.message : String(copyError)}`,
+          );
         }
+
+        try {
+          this.auditService.log({
+            action: 'telegram_bot_link_issued',
+            resourceType: 'telegram_bot_grant',
+            resourceId: grant.id,
+            metadata: {
+              telegramUserId: identity.telegramUserId,
+              telegramUsername: identity.username,
+              grantId: grant.id,
+              tokenPrefix: grant.tokenPrefix,
+              expiresAt: grant.expiresAt,
+              quotaDate: usageDate,
+              quotaUsed,
+              viaWhitelist: whitelisted,
+              domainMode: config.linkDomainMode,
+              sourceAccountId: grant.sourceAccountId,
+              fileName: issuedFileName,
+            },
+          });
+        } catch (auditError) {
+          this.logger.warn(
+            `直链签发审计失败（不影响直链投递）：${auditError instanceof Error ? auditError.message : String(auditError)}`,
+          );
+        }
+
+        await deliverIssuedLink();
+        startIssuedMirrors(grant);
       } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.logger.error(`直链签发失败: ${detail}`);
+        if (grantIssued) {
+          // grant 已持久化：链接仍然有效，不得退配额。
+          // 仅在首次回复尚未发出时补投；reply 已尝试过则不再重发，避免超时后重复送达。
+          if (!replyAttempted) {
+            try {
+              await deliverIssuedLink();
+            } catch (replyError) {
+              this.logger.error(
+                `直链已签发但回复失败: ${replyError instanceof Error ? replyError.message : String(replyError)}`,
+              );
+            }
+          } else {
+            this.logger.error(`直链已签发但回复失败: ${detail}`);
+          }
+          if (issuedGrant) startIssuedMirrors(issuedGrant);
+          return;
+        }
         // 签发失败：归还已消耗的配额，避免用户白白损失额度
         if (quotaConsumed) {
           await this.quotaService.refund(identity.telegramUserId, usageDate);
         }
-        const detail = error instanceof Error ? error.message : String(error);
-        this.logger.error(`直链签发失败: ${detail}`);
         await this.delivery.reply(chatId, '内部错误：生成下载链接失败，请稍后重试。', message.message_id, accountId);
       }
     } finally {

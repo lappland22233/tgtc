@@ -26,6 +26,7 @@ import { StorageCredentialService } from './storage-credential.service';
 import { GDriveOAuthStore } from './gdrive-oauth-store.service';
 import { StorageDriverRegistry } from './storage-driver.registry';
 import { StorageAccountContext, StorageAccountError, StorageQuota } from './storage.types';
+import { assertEndpointResolvesSafely } from './storage-endpoint-dns';
 
 /** 健康字段持久化节流：同一账号最多 30s 写一次（状态迁移除外，必须立即落库） */
 const HEALTH_PERSIST_THROTTLE_MS = 30_000;
@@ -356,6 +357,7 @@ export class StorageBackendsService implements OnModuleInit {
     const driver = this.registry.get(input.type);
     if (!driver) throw new BadRequestException(`存储驱动未装配: ${input.type}`);
     const config = validateBackendConfig(input.type, input.config);
+    await this.assertConfiguredEndpointResolves(input.type, config);
     const credentialPayload = validateBackendCredential(input.type, input.credential);
     const ciphertext = this.credential.encryptCredential(credentialPayload);
     if (!ciphertext) throw new BadRequestException('凭据加密失败，拒绝创建存储账号');
@@ -418,6 +420,7 @@ export class StorageBackendsService implements OnModuleInit {
     }
     if (input.config !== undefined) {
       const nextConfig = validateBackendConfig(row.type, input.config);
+      await this.assertConfiguredEndpointResolves(row.type, nextConfig);
       if (this.storageLocationChanged(row.type, row.config ?? {}, nextConfig)) {
         throw new BadRequestException('不能在现有账号上更改存储位置；请新建存储账号并迁移对象');
       }
@@ -547,6 +550,7 @@ export class StorageBackendsService implements OnModuleInit {
       await this.markDegraded(id, 'credential_unavailable', '凭据不可解密（根密钥缺失或已变更）');
       throw new BadRequestException('凭据不可用：请检查 STORAGE_ENCRYPTION_KEY 或轮换凭据');
     }
+    await this.assertConfiguredEndpointResolves(row.type, ctx.config);
     const probe = await driver.probeAccount(ctx);
     const now = new Date();
     row.lastHealthCheckAt = now;
@@ -772,6 +776,23 @@ export class StorageBackendsService implements OnModuleInit {
     const row = await this.repo.findOne({ where: { id } });
     if (!row) throw new NotFoundException('存储账号不存在');
     return row;
+  }
+
+  /** 保存/测试前解析存储端点，拒绝域名指向内网或元数据地址。 */
+  private async assertConfiguredEndpointResolves(
+    type: RemoteStorageBackendType,
+    config: StorageBackendConfigPayload | null | undefined,
+  ): Promise<void> {
+    if (!config) return;
+    if (type === 's3') {
+      const endpoint = (config as S3BackendConfig).endpoint;
+      if (endpoint) await assertEndpointResolvesSafely(endpoint, 'S3 endpoint');
+      return;
+    }
+    if (type === 'webdav') {
+      const url = (config as WebDavBackendConfig).url;
+      if (url) await assertEndpointResolvesSafely(url, 'WebDAV url');
+    }
   }
 
   private async markDegraded(accountId: string, code: string, summary: string): Promise<void> {

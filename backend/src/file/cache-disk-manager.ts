@@ -41,6 +41,12 @@ export class CacheDiskManager {
    *   避免每次冷未命中全目录 readdir+stat。
    */
   private cachedSizeBytes: number | null = null;
+  /** 首次全目录扫描的 in-flight Promise，避免并发重复扫描 */
+  private scanPromise: Promise<number> | null = null;
+  /** 扫描完成前登记的发布增量（fileId → size），扫描结束后与目录结果去重合并 */
+  private pendingRegistered = new Map<string, number>();
+  /** 扫描完成前登记的删除（fileId），扫描结果若仍包含该文件则扣减 */
+  private pendingUnregistered = new Set<string>();
 
   constructor(private readonly cacheDir: string) {}
 
@@ -62,46 +68,74 @@ export class CacheDiskManager {
 
   /** 获取缓存目录总大小（跳过 .tmp / .spool 临时文件）——O(1) 内存计数 */
   async getTotalCacheSize(): Promise<number> {
-    if (this.cachedSizeBytes === null) {
-      this.cachedSizeBytes = await this.scanCacheSize();
+    if (this.cachedSizeBytes !== null) return this.cachedSizeBytes;
+    if (!this.scanPromise) {
+      this.scanPromise = this.finishInitialScan();
     }
-    return this.cachedSizeBytes;
+    return this.scanPromise;
   }
 
   /**
    * 同步读取内存中的已发布缓存总量（供资源协调器的缓存逻辑容量预约使用）。
-   * 返回 null 表示尚未完成首次全目录扫描；调用方应保守处理（按 0 计并尽快触发扫描）。
+   * 返回 null 表示尚未完成首次全目录扫描；调用方应保守处理（按容量已满计并尽快触发扫描）。
    */
   getTotalCacheSizeSync(): number | null {
     return this.cachedSizeBytes;
   }
 
-  /** 全目录扫描统计总大小（仅在内存计数缺失时执行一次） */
-  private async scanCacheSize(): Promise<number> {
+  /** 全目录扫描统计已发布缓存（仅在内存计数缺失时执行一次） */
+  private async scanCacheEntries(): Promise<Map<string, number>> {
+    const entries = new Map<string, number>();
     try {
       const files = await fsp.readdir(this.cacheDir);
-      let total = 0;
       for (const f of files) {
         if (f.endsWith('.tmp') || f.endsWith('.spool')) continue;
         try {
           const stat = await fsp.stat(path.join(this.cacheDir, f));
-          total += stat.size;
+          entries.set(f, stat.size);
         } catch { /* skip */ }
       }
-      return total;
     } catch {
-      return 0;
+      // 目录尚不存在时按空目录处理
     }
+    return entries;
+  }
+
+  /** 完成首次扫描：目录总量 + 扫描窗口内的发布/删除，避免把计数写成仅含新文件 */
+  private async finishInitialScan(): Promise<number> {
+    const scanned = await this.scanCacheEntries();
+    let total = 0;
+    for (const size of scanned.values()) total += size;
+    for (const [fileId, size] of this.pendingRegistered) {
+      if (!scanned.has(fileId)) total += size;
+    }
+    for (const fileId of this.pendingUnregistered) {
+      const scannedSize = scanned.get(fileId);
+      if (scannedSize !== undefined) total -= scannedSize;
+    }
+    this.pendingRegistered.clear();
+    this.pendingUnregistered.clear();
+    this.cachedSizeBytes = Math.max(0, total);
+    return this.cachedSizeBytes;
   }
 
   /** 记录一次缓存发布（rename 完成后），增量维护内存总大小（G4-03） */
-  registerCache(_fileId: string, size: number): void {
-    this.cachedSizeBytes = (this.cachedSizeBytes ?? 0) + size;
+  registerCache(fileId: string, size: number): void {
+    if (this.cachedSizeBytes === null) {
+      this.pendingRegistered.set(fileId, size);
+      this.pendingUnregistered.delete(fileId);
+      return;
+    }
+    this.cachedSizeBytes += size;
   }
 
   /** 从内存计数中扣减某文件的占用（淘汰/清理/失效/过期删除时调用） */
-  unregisterCache(_fileId: string, size?: number): void {
-    if (this.cachedSizeBytes === null) return; // 尚未同步，无需扣减（后续同步会重建）
+  unregisterCache(fileId: string, size?: number): void {
+    if (this.cachedSizeBytes === null) {
+      this.pendingUnregistered.add(fileId);
+      this.pendingRegistered.delete(fileId);
+      return;
+    }
     this.cachedSizeBytes = Math.max(0, this.cachedSizeBytes - (size ?? 0));
   }
 
@@ -164,6 +198,8 @@ export class CacheDiskManager {
       let freedBytes = 0;
       for (const entry of entries) {
         if (freedBytes >= targetFreeBytes) break;
+        // 收集候选后、真正删除前可能有新读者 pin 住该文件，与 TTL 清理同样二次确认。
+        if (isPinned?.(entry.name)) continue;
         try {
           await fsp.unlink(path.join(this.cacheDir, entry.name));
           fileAccessMap.delete(entry.name);
@@ -214,17 +250,18 @@ export class CacheDiskManager {
     maxCacheSizeBytes: number,
     minFreeDiskBytes: number,
     fileAccessMap: Map<string, number>,
+    isPinned?: (fileId: string) => boolean,
   ): Promise<boolean> {
     const totalSize = await this.getTotalCacheSize();
     if (totalSize + expectedSize > maxCacheSizeBytes) {
       if (this.shouldEvict()) {
-        await this.evictLRU(totalSize + expectedSize - maxCacheSizeBytes, fileAccessMap);
+        await this.evictLRU(totalSize + expectedSize - maxCacheSizeBytes, fileAccessMap, isPinned);
       }
       if ((await this.getTotalCacheSize()) + expectedSize > maxCacheSizeBytes) return false;
     }
     if (!this.hasEnoughDiskSpace(minFreeDiskBytes)) {
       if (this.shouldEvict()) {
-        await this.evictLRU(Math.max(expectedSize, minFreeDiskBytes), fileAccessMap);
+        await this.evictLRU(Math.max(expectedSize, minFreeDiskBytes), fileAccessMap, isPinned);
       }
       if (!this.hasEnoughDiskSpace(minFreeDiskBytes)) return false;
     }

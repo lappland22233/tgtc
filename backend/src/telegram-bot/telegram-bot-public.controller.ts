@@ -326,6 +326,18 @@ export class TelegramBotPublicController {
     expectedSize?: number,
     noCache = false,
   ): Promise<{ stream: Readable; info: { file_id: string; file_size: number } }> {
+    const sourceAccountId = (grant.sourceAccountId || '').trim();
+    const defaultBotId = this.defaultBotId();
+    if (sourceAccountId && (!defaultBotId || sourceAccountId !== defaultBotId)) {
+      throw new DownloadResourceException({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        errorCode: DOWNLOAD_ERROR_CODES.SOURCE_ACCOUNT_UNAVAILABLE,
+        message: '文件来源账号无法确认；为避免跨账号误用 file_id，暂不提供下载',
+        scope: 'upstream',
+        queueReason: 'upstream',
+        retryAfterMs: 5_000,
+      });
+    }
     if (noCache) {
       return this.telegramService.getRealtimeFileStream(grant.telegramFileId, expectedSize, { noCache: true });
     }

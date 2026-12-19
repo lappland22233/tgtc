@@ -170,7 +170,7 @@ describe('validateEnv', () => {
     expect(() => validateEnv(weak)).toThrow(/JWT_SECRET 熵过低/);
   });
 
-  it('warns but accepts absent APP_URL', () => {
+  it('warns but accepts absent APP_URL outside production', () => {
     const env: NodeJS.ProcessEnv = { ...valid };
     delete env.APP_URL;
     const warn = jest.spyOn(console, 'warn').mockImplementation();
@@ -180,6 +180,12 @@ describe('validateEnv', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it('rejects absent APP_URL in production', () => {
+    const env: NodeJS.ProcessEnv = { ...valid, NODE_ENV: 'production' };
+    delete env.APP_URL;
+    expect(() => validateEnv(env)).toThrow(/APP_URL/);
   });
 
   it('validates Telegram Bot inbound configuration', () => {

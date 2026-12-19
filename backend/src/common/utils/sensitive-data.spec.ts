@@ -28,6 +28,14 @@ describe('sanitizeUrlForLog', () => {
     expect(out).toContain('page=2');
   });
 
+  it('剥离下载任务一次性票据 taskTicket', () => {
+    const raw = '/api/files/fid/download?taskTicket=abc123secretticket&v=2';
+    const out = sanitizeUrlForLog(raw);
+    expect(out).not.toContain('taskTicket');
+    expect(out).not.toContain('abc123secretticket');
+    expect(out).toContain('v=2');
+  });
+
   it('剥离 hash 片段', () => {
     expect(sanitizeUrlForLog('/api/s/tok#section')).toBe('/api/s/[REDACTED]');
   });

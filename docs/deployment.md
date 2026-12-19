@@ -94,12 +94,12 @@ VITE_API_PROXY_TARGET=http://localhost:3000
 生产前端固定使用同源 `/api`，不读取独立 API 基址。
 
 
-## 从源码部署 2.0.1
+## 从源码部署 2.2.0
 
 在单独的源码目录构建已经选定的提交。仓库根目录的 `VERSION` 随后端一起部署，`/api/version` 读取该文件。前端产物放在相邻的 `frontend/dist/`。以下示例中的路径需换成实际绝对路径。
 
 ```bash
-SOURCE=/srv/tgtc-2.0.1
+SOURCE=/srv/tgtc-2.2.0
 cd "$SOURCE"
 test "$(node --version)" = "v$(cat .node-version)"
 test "$(npm --version)" = "12.2.3"
@@ -122,7 +122,7 @@ bash "$SOURCE/scripts/setup-bot-api-build-deps.sh" "$NATIVE_DEPS"
 后端服务工作目录决定相对 SQLite 路径和 `tmp/` 的位置。首次部署可将 `backend/.env.example` 复制到工作目录的 `.env` 后填写。设置 `NODE_ENV=production`、`DB_SYNCHRONIZE=false`，用下面的命令手工迁移时可设置 `DB_MIGRATIONS_RUN=false`。从既有实例升级时应保留原配置与工作目录。
 
 ```bash
-SOURCE=/srv/tgtc-2.0.1
+SOURCE=/srv/tgtc-2.2.0
 APP_WORKDIR=/var/lib/tgtc/backend
 APP_ENV="$APP_WORKDIR/.env"
 NODE=$(command -v node)
@@ -204,10 +204,10 @@ journalctl -u tgtc-backup.service -n 50 --no-pager
    WorkingDirectory=/opt/tgtc/runtime/backend
    EnvironmentFile=/opt/tgtc/runtime/backend/.env
    ExecStart=
-   ExecStart=/usr/local/bin/node /srv/tgtc-2.0.1/backend/dist/main.js
+   ExecStart=/usr/local/bin/node /srv/tgtc-2.2.0/backend/dist/main.js
    ```
 
-   使用本仓库 Bot API 的实例应同时把其单元的可执行文件替换为新构建，保留原有启动参数、目录和凭据。执行 `systemctl daemon-reload`，先重启需要更新二进制的本地 Bot 服务，再启动后端，运行健康检查，确认 `/api/version` 为 `2.0.1`。
+   使用本仓库 Bot API 的实例应同时把其单元的可执行文件替换为新构建，保留原有启动参数、目录和凭据。执行 `systemctl daemon-reload`，先重启需要更新二进制的本地 Bot 服务，再启动后端，运行健康检查，确认 `/api/version` 为 `2.2.0`。
 6. 迁移、启动或健康检查失败时停止后端并保留日志。2.0.1 调整了授权唯一索引，SQLite 还会归并时间键。恢复到 1.x 时，先从本次备份恢复数据库，再切回原程序及服务配置。PostgreSQL 可在空数据库上运行 `pg_restore --exit-on-error --single-transaction -d 恢复库 database.pg.dump`；SQLite 可用备份文件作新库并运行 `PRAGMA integrity_check`。核对连接配置、数据和版本后再恢复写入。独立 SQLite 备份只会重启它自己停下的服务。
 
 ### 退役旧自动更新组件

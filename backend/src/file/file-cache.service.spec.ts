@@ -1232,6 +1232,22 @@ describe('FileCacheService 磁盘预约、降级与 pin（下载配额）', () =
     expect(service.resources.getDiskWaitStats().outcomes.direct_degrade).toBeGreaterThan(0);
   });
 
+  it('无缓存 Range 遇到结构性空间不足时同样降级受限直通并保持区间语义', async () => {
+    (service as any).noCacheMode = true;
+    forceInsufficientDisk();
+    const upstream = new PassThrough();
+    const range = await service.getOrCacheRangeStream(fileId, 6, 2, 4, async () => ({
+      stream: upstream,
+      info: { file_size: 6 },
+    }));
+    expect(range).not.toBeNull();
+    const contentPromise = readStream(range!);
+    upstream.end(Buffer.from('abcdef'));
+
+    await expect(contentPromise).resolves.toEqual(Buffer.from('cde'));
+    expect(await listCacheDir()).toEqual([]);
+  });
+
   it('无缓存模式先中止同文件的既有构建会话（不留下半程本地副本）', async () => {
     // 默认模式起一个半程构建会话
     const oldUpstream = new PassThrough();
@@ -1260,6 +1276,33 @@ describe('FileCacheService 磁盘预约、降级与 pin（下载配额）', () =
     await new Promise(resolve => setImmediate(resolve));
     expect((service as any).buildSessions.size).toBe(0);
     expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('请求级 noCache Range 不中止同文件正在进行的缓存构建', async () => {
+    const buildUpstream = new PassThrough();
+    const buildPromise = service.getOrCacheStream(fileId, 6, async () => ({
+      stream: buildUpstream,
+      info: { file_size: 6 },
+    }));
+    buildUpstream.write(Buffer.from('abc'));
+    const built = await buildPromise;
+    const buildRead = readStream(built.stream);
+    expect((service as any).buildSessions.size).toBe(1);
+
+    const noCacheUpstream = new PassThrough();
+    const rangePromise = service.getOrCacheRangeStream(
+      fileId, 6, 2, 4,
+      async () => ({ stream: noCacheUpstream, info: { file_size: 6 } }),
+      { noCache: true },
+    );
+    noCacheUpstream.end(Buffer.from('abcdef'));
+    const range = await rangePromise;
+    expect(range).not.toBeNull();
+    await expect(readStream(range!)).resolves.toEqual(Buffer.from('cde'));
+    expect((service as any).buildSessions.size).toBe(1);
+
+    buildUpstream.end(Buffer.from('def'));
+    await expect(buildRead).resolves.toEqual(Buffer.from('abcdef'));
   });
 });
 

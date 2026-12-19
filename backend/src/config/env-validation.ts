@@ -244,8 +244,11 @@ export function validateEnv(env: NodeJS.ProcessEnv = process.env): void {
 
   // ---- 应用地址 ----
   if (!env.APP_URL) {
-    // APP_URL 不存在时仅警告（生产环境建议设置）
-    console.warn('[env-validation] APP_URL 未设置，分享链接和密码页将使用默认值 http://localhost:3000');
+    if (env.NODE_ENV === 'production') {
+      errors.push('生产环境必须设置 APP_URL，否则分享链接和密码页会回退到 http://localhost:3000');
+    } else {
+      console.warn('[env-validation] APP_URL 未设置，分享链接和密码页将使用默认值 http://localhost:3000');
+    }
   }
 
   // ---- 运行环境与缓存（仅在显式配置但格式错误时报错） ----

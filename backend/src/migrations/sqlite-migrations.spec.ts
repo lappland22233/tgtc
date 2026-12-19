@@ -766,4 +766,39 @@ describe('SQLite schema migrations（隔离内存库）', () => {
     const integrity = await dataSource.query('PRAGMA integrity_check');
     expect(Object.values(integrity[0])).toEqual(['ok']);
   });
+
+  it('补建无实体表 file_tags 与 baseline_stats，并保持主键与索引', async () => {
+    const { databaseEntities } = require('../database/entities') as typeof import('../database/entities');
+    const { SqliteEntitySchema1700000000000 } = require('./0000000000000-SqliteEntitySchema') as typeof import('./0000000000000-SqliteEntitySchema');
+    const { SqliteCreateFileTagsAndBaselineStats1805300000000 } = require('./1805300000000-SqliteCreateFileTagsAndBaselineStats') as typeof import('./1805300000000-SqliteCreateFileTagsAndBaselineStats');
+
+    dataSource = new DataSource({
+      type: 'better-sqlite3',
+      database: ':memory:',
+      entities: [...databaseEntities],
+      synchronize: false,
+    });
+    await dataSource.initialize();
+    await new SqliteEntitySchema1700000000000().up(dataSource.createQueryRunner());
+    await new SqliteCreateFileTagsAndBaselineStats1805300000000().up(dataSource.createQueryRunner());
+
+    const tables = await dataSource.query(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('file_tags', 'baseline_stats') ORDER BY name`,
+    );
+    expect(tables).toEqual([{ name: 'baseline_stats' }, { name: 'file_tags' }]);
+
+    const fileTagIndexes = await dataSource.query('PRAGMA index_list("file_tags")') as Array<{ name: string; unique: number }>;
+    expect(fileTagIndexes.find((index) => index.name === 'idx_file_tags_tagId')).toBeDefined();
+    expect(fileTagIndexes.find((index) => index.name === 'idx_file_tags_fileId')).toBeDefined();
+    const fileTagPk = await dataSource.query('PRAGMA table_info("file_tags")') as Array<{ name: string; pk: number }>;
+    expect(fileTagPk.filter((column) => column.pk > 0).map((column) => column.name).sort()).toEqual(['fileId', 'tagId']);
+
+    const baselineIndexes = await dataSource.query('PRAGMA index_list("baseline_stats")') as Array<{ unique: number }>;
+    expect(baselineIndexes.some((index) => index.unique === 1)).toBe(true);
+
+    await new SqliteCreateFileTagsAndBaselineStats1805300000000().up(dataSource.createQueryRunner());
+    expect(await dataSource.query(
+      `SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'file_tags'`,
+    )).toEqual([{ count: 1 }]);
+  });
 });

@@ -472,6 +472,8 @@ describe('TelegramBotPublicController 账号池回退矩阵（fail-closed）', (
     hasSourceAccount?: boolean;
     /** 统一副本目标解析结果；null 表示「无有效目标」（不触发懒扩散） */
     desiredReplicas?: number | null;
+    /** 覆盖默认 Bot Token；传空字符串模拟未配置/无法解析 defaultBotId */
+    botToken?: string | null;
   } = {}) {
     let capturedError: unknown = null;
     let capturedRequestId: string | null = null;
@@ -550,7 +552,9 @@ describe('TelegramBotPublicController 账号池回退矩阵（fail-closed）', (
     };
     const configService = {
       get: jest.fn((key: string) => {
-        if (key === 'TELEGRAM_BOT_TOKEN') return DEFAULT_BOT_TOKEN;
+        if (key === 'TELEGRAM_BOT_TOKEN') {
+          return options.botToken === undefined ? DEFAULT_BOT_TOKEN : (options.botToken ?? '');
+        }
         return '';
       }),
     };
@@ -755,7 +759,7 @@ describe('TelegramBotPublicController 账号池回退矩阵（fail-closed）', (
   });
 
   it('账号池未启用：保持原单账号链路，且不查询副本表', async () => {
-    const ctx = makePoolController({ poolActive: false });
+    const ctx = makePoolController({ poolActive: false, sourceAccountId: '1234567' });
     await ctx.controller.download(VALID_TOKEN, makeRequest(), res);
 
     expect(ctx.fileCopies.findByAnchor).not.toHaveBeenCalled();
@@ -765,6 +769,34 @@ describe('TelegramBotPublicController 账号池回退矩阵（fail-closed）', (
       TOTAL_SIZE,
       { noCache: true },
     );
+  });
+
+  it('账号池未启用且 grant 来源账号不是默认 Bot：拒绝跨账号使用 file_id', async () => {
+    const ctx = makePoolController({ poolActive: false, sourceAccountId: '9999999' });
+    await ctx.controller.download(VALID_TOKEN, makeRequest(), res);
+
+    expect(ctx.telegramService.getRealtimeFileStream).not.toHaveBeenCalled();
+    expect(ctx.getCapturedError()).toMatchObject({
+      errorCode: 'DOWNLOAD_SOURCE_ACCOUNT_UNAVAILABLE',
+    });
+  });
+
+  it('账号池未启用且无法解析默认 Bot：拒绝带来源账号的 grant', async () => {
+    const ctx = makePoolController({ poolActive: false, sourceAccountId: '1234567', botToken: '' });
+    await ctx.controller.download(VALID_TOKEN, makeRequest(), res);
+
+    expect(ctx.telegramService.getRealtimeFileStream).not.toHaveBeenCalled();
+    expect(ctx.getCapturedError()).toMatchObject({
+      errorCode: 'DOWNLOAD_SOURCE_ACCOUNT_UNAVAILABLE',
+    });
+  });
+
+  it('账号池未启用且历史 grant 无来源账号：默认 Bot 缺失时仍走原链路', async () => {
+    const ctx = makePoolController({ poolActive: false, sourceAccountId: null, botToken: '' });
+    await ctx.controller.download(VALID_TOKEN, makeRequest(), res);
+
+    expect(ctx.telegramService.getRealtimeFileStream).toHaveBeenCalled();
+    expect(ctx.getCapturedError()).toBeNull();
   });
 });
 

@@ -9,7 +9,10 @@ import {
 import { Upload } from '@aws-sdk/lib-storage';
 import { NodeHttpHandler } from '@smithy/node-http-handler';
 import { createHash, randomUUID } from 'crypto';
+import * as http from 'http';
+import * as https from 'https';
 import { Readable } from 'stream';
+import { createPinnedLookup } from '../storage-endpoint-dns';
 import type { S3BackendConfig } from '../../common/entities/storage-backend.entity';
 import { toStorageAccountError } from '../storage-errors.util';
 import {
@@ -199,6 +202,7 @@ export class S3StorageDriver implements StorageBackendDriver {
         this.clients.delete(key);
       }
     }
+    const lookup = createPinnedLookup('S3 endpoint');
     const client = new S3Client({
       region: config.region || 'us-east-1',
       endpoint: config.endpoint || undefined,
@@ -211,6 +215,8 @@ export class S3StorageDriver implements StorageBackendDriver {
         requestTimeout: Number(process.env.STORAGE_S3_REQUEST_TIMEOUT_MS) > 0
           ? Number(process.env.STORAGE_S3_REQUEST_TIMEOUT_MS)
           : 300_000,
+        httpAgent: new http.Agent({ lookup }),
+        httpsAgent: new https.Agent({ lookup }),
       }),
     });
     this.clients.set(cacheKey, client);

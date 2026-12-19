@@ -313,6 +313,24 @@ describe('DownloadTaskService', () => {
     const refreshed = service.refresh(created.taskId, baseInput.ownerKey);
     expect(refreshed.status).toBe('streamable');
     expect(refreshed.queueReason).toBeUndefined();
+    expect(refreshed.ticket).toBeDefined();
+    expect(service.heldReservationCount).toBe(1);
+  });
+
+  it('轮询时探测放行但同步预约失败：保持 queued 且不签发票据', () => {
+    const { service, probe } = makeService({
+      probe: { admitted: false, structural: false, reason: 'disk', queuePosition: 2 },
+      canReserveNow: false,
+      reservePending: true,
+    });
+    const created = service.create(baseInput);
+    expect(created.status).toBe('queued');
+
+    probe.admitted = true;
+    const refreshed = service.refresh(created.taskId, baseInput.ownerKey);
+    expect(refreshed.status).toBe('queued');
+    expect(refreshed.ticket).toBeUndefined();
+    expect(service.heldReservationCount).toBe(0);
   });
 
   it('取消排队任务后状态为 cancelled 且幂等', () => {

@@ -106,6 +106,8 @@ interface DownloadTaskRecord {
   ticketExpiresAt?: number;
   /** 预约是否已交接给正文请求（交接后不再撤销，取消也不再影响该次传输） */
   handedOff?: boolean;
+  /** 异步排队申请预约进行中，避免创建/轮询重复入队 */
+  reservationPending?: boolean;
 }
 
 /** 任务状态过期检查间隔（同时回收过期记录） */
@@ -194,8 +196,10 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
     this.tasks.set(record.id, record);
     this.evaluate(record);
 
-    if (record.status === 'streamable' && !record.mode) {
-      // 探测已确认可立即准入：顺手持有真实预约（不排队），保证正文请求真正拿得到资源
+    if (record.reservation) {
+      // evaluate 已在探测放行时同步持有预约并签发票据
+    } else if (record.status === 'streamable' && !record.mode) {
+      // 缓存命中：无需新增磁盘占用，但仍签发票据以便正文请求走同一交接路径
       const granted = this.tryHoldReservationNow(record);
       if (granted) {
         record.reservation = granted;
@@ -207,11 +211,11 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
         record.status = 'queued';
         record.queueReason = 'server_load';
         record.message = '正在排队等待磁盘资源，请稍候';
-        void this.acquireReservation(record);
+        this.startAcquire(record);
       }
     } else if (record.status === 'queued') {
       // 需要等待：以真实队列等待预约（等待期间仍可由用户取消）
-      void this.acquireReservation(record);
+      this.startAcquire(record);
     }
 
     this.persistIfChanged(record);
@@ -338,6 +342,16 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
     }
   }
 
+  /** 启动异步排队；同一任务同时只允许一条等待链路 */
+  private startAcquire(record: DownloadTaskRecord): void {
+    if (record.reservationPending || record.reservation || record.handedOff) return;
+    if (record.status !== 'queued') return;
+    record.reservationPending = true;
+    void this.acquireReservation(record).finally(() => {
+      record.reservationPending = false;
+    });
+  }
+
   /** 异步真实排队等待预约；等待期间可被取消、过期或服务关闭打断 */
   private async acquireReservation(record: DownloadTaskRecord): Promise<void> {
     if (record.reservation || record.handedOff) return;
@@ -440,7 +454,15 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
       record.message = '下载准备已超时，正在重新准备';
       // 直接重新排队并返回：不能继续往下走到 probe 分支，
       // 否则 probe.admitted 会把任务置为 streamable —— 既无预约也无票据。
-      void this.acquireReservation(record);
+      this.startAcquire(record);
+      return;
+    }
+
+    // 结构性直通：真实下载不占本地缓存，保持可下载且无需预约
+    if (record.mode === 'direct') {
+      if (record.status !== 'streamable') {
+        this.markStreamable(record, '文件较大，将以直通方式下载（不占用本地缓存）');
+      }
       return;
     }
 
@@ -464,7 +486,19 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
       countsTowardCache: record.countsTowardCache,
     });
     if (probe.admitted) {
-      this.markStreamable(record, '服务器资源可用，正在开始下载');
+      // 探测放行不等于已持有资源：必须同步拿到预约并签发票据，否则轮询会把
+      // 多个任务同时标成可下载，正文 GET 再重新竞争。
+      const granted = this.tryHoldReservationNow(record);
+      if (granted) {
+        record.reservation = granted;
+        this.issueTicket(record);
+        this.markStreamable(record, '已为该任务预留磁盘空间，正在开始下载');
+        return;
+      }
+      record.status = 'queued';
+      record.queueReason = 'server_load';
+      record.message = '正在排队等待磁盘资源，请稍候';
+      this.startAcquire(record);
       return;
     }
 
