@@ -131,10 +131,13 @@ const props = withDefaults(
   defineProps<{
     status?: number;
     detail?: string;
+    /** 客户端组件异常边界（如 App.onErrorCaptured）：使用浏览器端文案，避免误导为服务端故障 */
+    clientError?: boolean;
   }>(),
   {
     status: 500,
     detail: '',
+    clientError: false,
   },
 );
 
@@ -145,7 +148,7 @@ const emit = defineEmits<{
   (e: 'login'): void;
 }>();
 
-function resolveView(status: number): ErrorView {
+function resolveView(status: number, clientError: boolean): ErrorView {
   if (status === 404) {
     return {
       icon: 'search',
@@ -197,6 +200,22 @@ function resolveView(status: number): ErrorView {
   }
 
   if (status >= 500) {
+    if (clientError) {
+      return {
+        icon: 'alert',
+        tone: 'danger',
+        title: '页面渲染异常',
+        description: '页面组件在渲染或运行过程中发生了客户端异常。',
+        tips: [
+          '尝试刷新页面或返回首页后重新进入。',
+          '如果问题持续出现，请清理浏览器缓存或联系管理员反馈。',
+        ],
+        meta: '该异常发生在浏览器端，服务端未收到本次请求。',
+        canReload: true,
+        canBack: false,
+        showLogin: false,
+      };
+    }
     return {
       icon: 'alert',
       tone: 'danger',
@@ -228,7 +247,7 @@ function resolveView(status: number): ErrorView {
   };
 }
 
-const view = computed(() => resolveView(props.status));
+const view = computed(() => resolveView(props.status, props.clientError));
 </script>
 
 <style scoped>

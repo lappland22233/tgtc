@@ -9,7 +9,7 @@ vi.mock('../utils/message', () => ({
 
 import ErrorStatePage from './ErrorStatePage.vue';
 
-function mountPage(props: { status?: number; detail?: string } = {}) {
+function mountPage(props: { status?: number; detail?: string; clientError?: boolean } = {}) {
   return mount(ErrorStatePage, {
     props,
     global: {
@@ -79,10 +79,22 @@ describe('ErrorStatePage 统一错误页', () => {
   it('500 展示错误详情，通用 4xx 落通用变体', () => {
     const serverError = mountPage({ status: 500, detail: '组件渲染失败' });
     expect(serverError.find('.error-detail').text()).toBe('组件渲染失败');
+    expect(serverError.find('h1').text()).toBe('服务暂时不可用');
+    expect(serverError.text()).toContain('服务端已记录本次异常');
 
     const requestError = mountPage({ status: 400 });
     expect(requestError.find('h1').text()).toBe('请求无法完成');
     expect(requestError.find('.error-detail').exists()).toBe(false);
     expect(requestError.findAll('button').map((b) => b.text())).toEqual(['返回首页', '返回上一页']);
+  });
+
+  it('客户端错误边界使用浏览器端文案，不暗示服务端已记录日志', () => {
+    const wrapper = mountPage({ status: 500, clientError: true, detail: 'boom' });
+    expect(wrapper.find('h1').text()).toBe('页面渲染异常');
+    expect(wrapper.text()).toContain('该异常发生在浏览器端，服务端未收到本次请求');
+    expect(wrapper.text()).not.toContain('服务端已记录本次异常');
+    expect(wrapper.text()).not.toContain('服务器处理请求时发生异常');
+    expect(wrapper.find('.error-detail').text()).toBe('boom');
+    expect(wrapper.findAll('button').map((b) => b.text())).toEqual(['重新加载', '返回首页']);
   });
 });

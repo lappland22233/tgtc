@@ -17,7 +17,7 @@ import { FileLogger } from './common/file-logger';
 import { isLegacyEncrypted } from './common/utils/crypto.util';
 import { sanitizeUrlForLog } from './common/utils/sensitive-data';
 import { randomUUID } from 'crypto';
-import { sendHtmlErrorResponse, shouldRenderHtmlError } from './common/errors/error-page';
+import { appendVaryHeader, acceptsHtml, sendHtmlErrorResponse, shouldRenderHtmlError } from './common/errors/error-page';
 
 async function bootstrap() {
   const fileLogger = new FileLogger();
@@ -209,9 +209,8 @@ async function bootstrap() {
         sendHtmlErrorResponse(res, 404);
         return;
       }
-      // 仅对浏览器导航请求回退 SPA
-      const accept = req.headers.accept || '';
-      if (accept.includes('text/html')) {
+      // 仅对浏览器导航请求回退 SPA（忽略 text/html;q=0 的显式拒绝）
+      if (acceptsHtml(req.headers.accept)) {
         // dist 缺失时直接 sendFile 会 ENOENT 致所有 HTML 导航 500，此处降级为 404 错误页。
         // 存在性取自启动期缓存（PERF-B-110），不再每请求 existsSync。
         if (spaIndexExists) {
@@ -261,10 +260,11 @@ async function bootstrap() {
       const safeUrl = sanitizeUrlForLog(req.originalUrl || req.url || '/');
       const detail = err instanceof Error ? err.message : String(err);
       logger.error(`[Express 中间件异常] ${req.method} ${safeUrl}: ${detail}`);
+      appendVaryHeader(res, 'Accept');
       if (shouldRenderHtmlError(req)) {
         const requestId = randomUUID();
         res.setHeader('X-Request-Id', requestId);
-        sendHtmlErrorResponse(res, 500, { requestId });
+        sendHtmlErrorResponse(res, 500, { requestId, method: req.method });
         return;
       }
       res.status(500).json({ code: 500, message: '服务器内部错误', data: null });

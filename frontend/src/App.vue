@@ -4,6 +4,7 @@
       v-if="hasError"
       :status="500"
       :detail="errorMessage"
+      client-error
       @reload="reload"
       @home="goHome"
     />
@@ -20,13 +21,15 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onErrorCaptured, onMounted, onUnmounted, watch } from 'vue';
+import { ref, computed, defineAsyncComponent, onErrorCaptured, onMounted, onUnmounted, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAuthStore } from './stores/auth';
 import { useDownloadsStore } from './stores/downloads';
 import PersistentMediaHost from './components/file/PersistentMediaHost.vue';
 import DownloadQueueIndicator from './components/DownloadQueueIndicator.vue';
-import ErrorStatePage from './components/ErrorStatePage.vue';
+
+// 错误边界仅在异常时展示，按需加载避免占用首屏入口资源
+const ErrorStatePage = defineAsyncComponent(() => import('./components/ErrorStatePage.vue'));
 
 const authStore = useAuthStore();
 

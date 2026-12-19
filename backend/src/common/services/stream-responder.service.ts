@@ -18,7 +18,7 @@ import { promisify } from 'util';
 import { randomUUID } from 'crypto';
 import { sanitizeUrlForLog } from '../utils/sensitive-data';
 import { buildContentRange } from '../utils/byte-range';
-import { sendHtmlErrorResponse, shouldRenderHtmlError } from '../errors/error-page';
+import { appendVaryHeader, retryAfterSecondsFromMs, sendHtmlErrorResponse, shouldRenderHtmlError } from '../errors/error-page';
 
 export interface StreamSendOptions {
   res: Response;
@@ -102,14 +102,17 @@ export class StreamResponderService {
     const clientMessage = isServerError ? (structured?.message ?? fallbackMessage) : detailMessage;
 
     if (!res.headersSent) {
+      // 错误响应可能按 Accept 在 HTML/JSON 间协商，显式声明 Vary 防止缓存串台。
+      appendVaryHeader(res, 'Accept');
       // 416：补充 Content-Range 通配头（RFC 7233）
       if (status === 416 && typeof (error as { total?: unknown }).total === 'number') {
         res.set('Content-Range', `bytes */${(error as { total: number }).total}`);
       }
       if (structured) {
         res.setHeader('X-Tgtc-Error-Code', structured.errorCode);
-        if (structured.retryAfterMs !== undefined) {
-          res.setHeader('Retry-After', String(Math.max(1, Math.ceil(structured.retryAfterMs / 1000))));
+        const retryAfterSeconds = retryAfterSecondsFromMs(structured.retryAfterMs);
+        if (retryAfterSeconds !== undefined) {
+          res.setHeader('Retry-After', String(retryAfterSeconds));
         }
       }
       let resolvedRequestId: string | undefined;
@@ -126,11 +129,9 @@ export class StreamResponderService {
       // 媒体元素、Axios、分享 fetch 等非 html Accept 请求继续返回原 JSON 契约。
       if (req && shouldRenderHtmlError(req)) {
         sendHtmlErrorResponse(res, status, {
-          retryAfterSeconds:
-            structured?.retryAfterMs !== undefined
-              ? Math.ceil(structured.retryAfterMs / 1000)
-              : undefined,
+          retryAfterSeconds: retryAfterSecondsFromMs(structured?.retryAfterMs),
           requestId: resolvedRequestId,
+          method: req.method,
         });
         return;
       }

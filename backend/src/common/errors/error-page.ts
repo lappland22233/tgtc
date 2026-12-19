@@ -25,6 +25,8 @@ export interface ErrorPageOptions {
   retryAfterSeconds?: number;
   /** 5xx 场景的请求关联 ID（用于用户反馈问题） */
   requestId?: string;
+  /** 请求方法：POST 等非安全方法不展示“重新加载”，避免点击后把原请求变成 GET */
+  method?: string;
 }
 
 export interface ErrorPageModel {
@@ -86,21 +88,60 @@ export function shouldRenderHtmlError(req: Partial<RequestLike> | null | undefin
 
   if (!isApiDomainRequest(req)) return true;
 
-  const acceptRaw = req?.headers?.accept;
-  const accept = Array.isArray(acceptRaw)
+  return acceptsHtml(req?.headers?.accept);
+}
+
+/** 按 RFC 语义解析 Accept 是否真正接受 text/html（忽略 q=0 的显式拒绝） */
+export function acceptsHtml(acceptRaw: string | string[] | undefined | null): boolean {
+  const raw = Array.isArray(acceptRaw)
     ? acceptRaw.join(',')
     : typeof acceptRaw === 'string'
       ? acceptRaw
       : '';
-  return accept.toLowerCase().includes('text/html');
+  if (!raw) return false;
+
+  for (const part of raw.split(',')) {
+    const segments = part.split(';').map((segment) => segment.trim().toLowerCase());
+    if (segments[0] !== 'text/html') continue;
+    let quality = 1;
+    for (const param of segments.slice(1)) {
+      const eq = param.indexOf('=');
+      if (eq === -1) continue;
+      if (param.slice(0, eq).trim() !== 'q') continue;
+      const parsed = Number(param.slice(eq + 1).trim());
+      quality = Number.isFinite(parsed) ? parsed : 0;
+    }
+    if (quality > 0) return true;
+  }
+  return false;
 }
 
+/** 秒数归一化：0 也按 1 秒处理，与 Retry-After 响应头保持同口径 */
 function normalizeRetryAfterSeconds(value: unknown): number | undefined {
   const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return undefined;
-  const seconds = Math.ceil(parsed);
-  if (!Number.isSafeInteger(seconds) || seconds < 1) return undefined;
-  return Math.min(seconds, 86400);
+  if (!Number.isFinite(parsed) || parsed < 0) return undefined;
+  return Math.max(1, Math.ceil(parsed));
+}
+
+/** 将 retryAfterMs 转为与 Retry-After 头一致的秒数（合法非负值；0 归一为 1） */
+export function retryAfterSecondsFromMs(value: unknown): number | undefined {
+  const ms = Number(value);
+  if (!Number.isFinite(ms) || ms < 0) return undefined;
+  return normalizeRetryAfterSeconds(ms / 1000);
+}
+
+/** 追加 Vary 值（保留已有值、忽略大小写去重；Vary: * 时不改动） */
+export function appendVaryHeader(res: Response, value: string): void {
+  const existingRaw = typeof res.getHeader === 'function' ? res.getHeader('Vary') : undefined;
+  const existing = Array.isArray(existingRaw)
+    ? existingRaw.join(',')
+    : typeof existingRaw === 'string'
+      ? existingRaw
+      : '';
+  const tokens = existing.split(',').map((token) => token.trim()).filter(Boolean);
+  if (tokens.includes('*')) return;
+  if (!tokens.some((token) => token.toLowerCase() === value.toLowerCase())) tokens.push(value);
+  res.setHeader('Vary', tokens.join(', '));
 }
 
 function normalizeRequestId(value: unknown): string | undefined {
@@ -224,10 +265,11 @@ function statusIconSvg(kind: ErrorPageKind): string {
   }
 }
 
-function renderActions(model: ErrorPageModel): string {
+function renderActions(model: ErrorPageModel, showReload: boolean): string {
   const links: string[] = [];
-  if (model.canReload) {
-    // href="" 会以 GET 重新请求当前地址，不依赖脚本，也不回显未受信任的 URL
+  if (showReload) {
+    // href="" 会以 GET 重新请求当前地址，不依赖脚本，也不回显未受信任的 URL；
+    // 仅在 GET/HEAD 等安全方法下展示，避免 POST 表单错误页点击后变成 GET 探测。
     links.push('<a class="btn btn-primary" href="">重新加载</a>');
     links.push('<a class="btn btn-outline" href="/">返回首页</a>');
   } else {
@@ -239,9 +281,16 @@ function renderActions(model: ErrorPageModel): string {
   return links.join('');
 }
 
+function isSafeReloadMethod(method: string | undefined): boolean {
+  if (method === undefined) return true;
+  const upper = method.toUpperCase();
+  return upper === 'GET' || upper === 'HEAD';
+}
+
 /** 生成完整 HTML 错误页文档（纯函数，便于测试） */
 export function renderErrorPage(status: number, options: ErrorPageOptions = {}): string {
   const model = resolveErrorPageModel(status, options);
+  const showReload = model.canReload && isSafeReloadMethod(options.method);
   const safeTitle = escapeHtml(`${model.status} ${model.title} - ${SITE_TITLE}`);
   const titleHtml = escapeHtml(model.title);
   const descriptionHtml = escapeHtml(model.description);
@@ -480,7 +529,7 @@ h1 {
     <p class="desc">${descriptionHtml}</p>
     ${metaHtml}
     <ul class="tips">${tipsHtml}</ul>
-    <div class="actions">${renderActions(model)}</div>
+    <div class="actions">${renderActions(model, showReload)}</div>
   </section>
 </main>
 </body>
@@ -502,5 +551,7 @@ export function sendHtmlErrorResponse(
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Content-Security-Policy', ERROR_PAGE_CSP);
+  // 错误页可能按 Accept 与 JSON 分支协商，显式声明缓存按 Accept 区分，避免跨格式串台
+  appendVaryHeader(res, 'Accept');
   res.status(status).send(html);
 }

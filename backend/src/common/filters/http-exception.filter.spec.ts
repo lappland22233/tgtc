@@ -131,6 +131,7 @@ describe('GlobalExceptionFilter', () => {
     expect(res.send).toHaveBeenCalledWith(expect.stringContaining('页面不存在'));
     expect(res.setHeader).toHaveBeenCalledWith('Content-Type', 'text/html; charset=utf-8');
     expect(res.setHeader).toHaveBeenCalledWith('Cache-Control', 'no-store');
+    expect(res.setHeader).toHaveBeenCalledWith('Vary', 'Accept');
   });
 
   it('API 域浏览器导航（Accept: text/html）的 CSRF 403 返回 HTML 且不回显异常原文', () => {
@@ -159,6 +160,7 @@ describe('GlobalExceptionFilter', () => {
 
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ code: 404, data: null }));
     expect(res.send).not.toHaveBeenCalled();
+    expect(res.setHeader).toHaveBeenCalledWith('Vary', 'Accept');
   });
 
   it('429 浏览器导航返回 HTML 并展示等待秒数，保留结构化错误头', () => {

@@ -1,7 +1,10 @@
 import {
+  acceptsHtml,
+  appendVaryHeader,
   isApiDomainRequest,
   renderErrorPage,
   resolveErrorPageModel,
+  retryAfterSecondsFromMs,
   sendHtmlErrorResponse,
   shouldRenderHtmlError,
 } from './error-page';
@@ -45,6 +48,15 @@ describe('error-page 分流判定', () => {
     expect(shouldRenderHtmlError({ originalUrl: '/api/x', headers: { accept: ['text/html', 'application/json'] } }))
       .toBe(true);
   });
+
+  it('Accept 解析忽略 q=0 的显式拒绝，q>0 才视为接受 HTML', () => {
+    expect(acceptsHtml('text/html;q=0, application/json')).toBe(false);
+    expect(shouldRenderHtmlError({ originalUrl: '/api/x', headers: { accept: 'text/html;q=0' } })).toBe(false);
+    expect(acceptsHtml('application/json, text/html;q=0.5')).toBe(true);
+    expect(acceptsHtml('text/html ; q = 0')).toBe(false);
+    expect(acceptsHtml('*/*')).toBe(false);
+    expect(acceptsHtml(undefined)).toBe(false);
+  });
 });
 
 describe('error-page 每类错误的独立模型', () => {
@@ -71,9 +83,14 @@ describe('error-page 每类错误的独立模型', () => {
     expect(serverError.tips.join('')).toContain('错误编号');
   });
 
-  it('429 仅展示合法的等待秒数', () => {
+  it('429 仅展示合法的等待秒数（0 值与 Retry-After 头同口径归一为 1 秒）', () => {
     expect(resolveErrorPageModel(429, { retryAfterSeconds: 7 }).meta).toContain('7 秒');
-    expect(resolveErrorPageModel(429, { retryAfterSeconds: 0 }).meta).toBe('请稍等片刻后重试。');
+    expect(resolveErrorPageModel(429, { retryAfterSeconds: 0 }).meta).toContain('1 秒');
+    expect(retryAfterSecondsFromMs(0)).toBe(1);
+    expect(retryAfterSecondsFromMs(1500)).toBe(2);
+    expect(retryAfterSecondsFromMs(-1)).toBeUndefined();
+    expect(retryAfterSecondsFromMs(Number.NaN)).toBeUndefined();
+    expect(resolveErrorPageModel(429, { retryAfterSeconds: -1 }).meta).toBe('请稍等片刻后重试。');
     expect(resolveErrorPageModel(429, { retryAfterSeconds: Number.NaN }).meta).toBe('请稍等片刻后重试。');
   });
 
@@ -112,6 +129,19 @@ describe('error-page 渲染与安全约束', () => {
     expect(renderErrorPage(500, { requestId: 'rid-1' })).toContain('rid-1');
   });
 
+  it('POST 等非安全方法的 429/5xx 不展示会变成 GET 的“重新加载”链接', () => {
+    const postRateLimited = renderErrorPage(429, { method: 'POST', retryAfterSeconds: 5 });
+    expect(postRateLimited).not.toContain('重新加载');
+    expect(postRateLimited).toContain('返回首页');
+
+    const postServerError = renderErrorPage(500, { method: 'POST', requestId: 'rid-2' });
+    expect(postServerError).not.toContain('重新加载');
+    expect(postServerError).toContain('返回首页');
+
+    const getServerError = renderErrorPage(500, { method: 'GET', requestId: 'rid-2' });
+    expect(getServerError).toContain('重新加载');
+  });
+
   it('不回显原始路径与异常文本等不可信输入', () => {
     const html = renderErrorPage(500, { requestId: '"><img src=x onerror=alert(1)>' });
     expect(html).not.toContain('<img');
@@ -137,7 +167,29 @@ describe('error-page 渲染与安全约束', () => {
     expect(headers['Cache-Control']).toBe('no-store');
     expect(headers['X-Content-Type-Options']).toBe('nosniff');
     expect(headers['Referrer-Policy']).toBe('no-referrer');
+    expect(headers['Vary']).toBe('Accept');
     expect(headers['Retry-After']).toBe('5');
     expect(headers['X-Tgtc-Error-Code']).toBe('RATE_LIMITED');
+  });
+
+  it('appendVaryHeader 保留已有值并去重，Vary: * 时保持不变', () => {
+    const headers: Record<string, string> = {};
+    let vary = 'Origin';
+    const res: any = {
+      getHeader: jest.fn((name: string) => (name.toLowerCase() === 'vary' ? vary : undefined)),
+      setHeader: jest.fn((name: string, value: string) => {
+        headers[name] = value;
+        if (name.toLowerCase() === 'vary') vary = value;
+      }),
+    };
+
+    appendVaryHeader(res, 'Accept');
+    expect(headers['Vary']).toBe('Origin, Accept');
+    appendVaryHeader(res, 'accept');
+    expect(headers['Vary']).toBe('Origin, Accept');
+
+    vary = '*';
+    appendVaryHeader(res, 'Accept');
+    expect(headers['Vary']).toBe('Origin, Accept');
   });
 });

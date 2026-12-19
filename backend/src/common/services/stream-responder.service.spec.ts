@@ -127,6 +127,7 @@ describe('StreamResponderService handleError 错误页分流', () => {
 
     expect(res.statusCode).toBe(404);
     expect(res.send).not.toHaveBeenCalled();
+    expect(res.headers['Vary']).toBe('Accept');
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
       code: 404,
       data: null,
