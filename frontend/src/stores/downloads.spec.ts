@@ -5,11 +5,14 @@ import { useDownloadsStore, downloadStatusLabel } from './downloads';
 
 const triggerBrowserDownload = vi.fn();
 const createDownloadTask = vi.fn();
+const createDownloadBatch = vi.fn();
+const activateDownloadTask = vi.fn();
 const fetchDownloadTask = vi.fn();
 const cancelDownloadTask = vi.fn();
 const messageInfo = vi.fn();
 const messageSuccess = vi.fn();
 const messageError = vi.fn();
+const messageWarning = vi.fn();
 
 vi.mock('../utils/download', () => ({
   triggerBrowserDownload: (...args: unknown[]) => triggerBrowserDownload(...args),
@@ -17,8 +20,12 @@ vi.mock('../utils/download', () => ({
 
 vi.mock('../api/download-task', () => ({
   createDownloadTask: (...args: unknown[]) => createDownloadTask(...args),
+  createDownloadBatch: (...args: unknown[]) => createDownloadBatch(...args),
+  activateDownloadTask: (...args: unknown[]) => activateDownloadTask(...args),
   fetchDownloadTask: (...args: unknown[]) => fetchDownloadTask(...args),
   cancelDownloadTask: (...args: unknown[]) => cancelDownloadTask(...args),
+  downloadContextKey: (context: { kind: string; token?: string }) =>
+    context.kind === 'user' ? 'user' : `share:${context.token}`,
 }));
 
 vi.mock('../utils/message', () => ({
@@ -26,6 +33,7 @@ vi.mock('../utils/message', () => ({
     info: (...args: unknown[]) => messageInfo(...args),
     success: (...args: unknown[]) => messageSuccess(...args),
     error: (...args: unknown[]) => messageError(...args),
+    warning: (...args: unknown[]) => messageWarning(...args),
   },
 }));
 
@@ -50,11 +58,14 @@ describe('downloads store', () => {
     vi.useRealTimers();
     triggerBrowserDownload.mockReset();
     createDownloadTask.mockReset();
+    createDownloadBatch.mockReset();
+    activateDownloadTask.mockReset();
     fetchDownloadTask.mockReset();
     cancelDownloadTask.mockReset();
     messageInfo.mockReset();
     messageSuccess.mockReset();
     messageError.mockReset();
+    messageWarning.mockReset();
   });
 
   it.each([404, 410])('clears a permanently missing download task (%s)', async (status) => {
@@ -381,6 +392,111 @@ describe('downloads store', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(triggerBrowserDownload).toHaveBeenCalledTimes(1);
     store.stopAll();
+  });
+
+  it('批量下载按顺序激活并逐个交给浏览器，不出现虚假成功文案', async () => {
+    vi.useFakeTimers();
+    try {
+      createDownloadBatch.mockResolvedValueOnce({
+        batchId: 'batch-1',
+        items: [
+          { fileId: 'f1', taskId: 'task-1', status: 'pending' },
+          { fileId: 'f2', taskId: 'task-2', status: 'pending' },
+        ],
+      });
+      activateDownloadTask.mockImplementation(async (taskId: string) => ({
+        taskId,
+        status: 'streamable',
+        expectedSize: 10,
+        downloadUrl: `/api/files/${taskId === 'task-1' ? 'f1' : 'f2'}/download?taskTicket=t-${taskId}`,
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      }));
+      const store = useDownloadsStore();
+      const batch = await store.requestBatch([
+        { fileId: 'f1', fileName: 'a.bin', size: 10 },
+        { fileId: 'f2', fileName: 'b.bin', size: 10 },
+      ]);
+      expect(batch?.id).toBe('batch-1');
+      await vi.advanceTimersByTimeAsync(3_000);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(activateDownloadTask.mock.calls.map(call => call[0])).toEqual(['task-1', 'task-2']);
+      expect(triggerBrowserDownload.mock.calls.map(call => call[1])).toEqual(['a.bin', 'b.bin']);
+      expect(store.batches[0].finished).toBe(true);
+      expect(store.batches[0].items.map(item => item.status)).toEqual(['started', 'started']);
+      expect(JSON.stringify([messageInfo.mock.calls, messageSuccess.mock.calls, messageWarning.mock.calls]))
+        .not.toContain('下载成功');
+      store.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('批量激活遇 429 暂停整批并按 retryAfterMs 用同一任务续跑', async () => {
+    vi.useFakeTimers();
+    try {
+      createDownloadBatch.mockResolvedValueOnce({
+        batchId: 'batch-2',
+        items: [{ fileId: 'f1', taskId: 'task-1', status: 'pending' }],
+      });
+      activateDownloadTask
+        .mockRejectedValueOnce({ response: { status: 429, data: { retryAfterMs: 5_000 } } })
+        .mockResolvedValueOnce({
+          taskId: 'task-1',
+          status: 'streamable',
+          expectedSize: 10,
+          downloadUrl: '/api/files/f1/download?taskTicket=ok',
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        });
+      const store = useDownloadsStore();
+      await store.requestBatch([{ fileId: 'f1', fileName: 'a.bin', size: 10 }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.batches[0].pausedReason).toBe('rate');
+      expect(store.batches[0].items[0].status).toBe('pending');
+      expect(activateDownloadTask).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(5_100);
+      expect(activateDownloadTask).toHaveBeenCalledTimes(2);
+      expect(activateDownloadTask.mock.calls[1][0]).toBe('task-1');
+      expect(triggerBrowserDownload).toHaveBeenCalledWith('/api/files/f1/download?taskTicket=ok', 'a.bin');
+      store.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('批量中单文件 403 被记为未开始，后续文件继续', async () => {
+    vi.useFakeTimers();
+    try {
+      createDownloadBatch.mockResolvedValueOnce({
+        batchId: 'batch-3',
+        items: [
+          { fileId: 'f1', taskId: 'task-1', status: 'pending' },
+          { fileId: 'f2', taskId: 'task-2', status: 'pending' },
+        ],
+      });
+      activateDownloadTask
+        .mockRejectedValueOnce({ response: { status: 403, data: { message: '无权下载' } } })
+        .mockResolvedValueOnce({
+          taskId: 'task-2',
+          status: 'streamable',
+          expectedSize: 10,
+          downloadUrl: '/api/files/f2/download?taskTicket=ok',
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        });
+      const store = useDownloadsStore();
+      await store.requestBatch([
+        { fileId: 'f1', fileName: 'a.bin' },
+        { fileId: 'f2', fileName: 'b.bin' },
+      ]);
+      await vi.advanceTimersByTimeAsync(3_000);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.batches[0].items.map(item => item.status)).toEqual(['error', 'started']);
+      expect(triggerBrowserDownload).toHaveBeenCalledTimes(1);
+      expect(messageInfo).toHaveBeenCalledWith(expect.stringContaining('1 个未开始'));
+      store.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('取消完成后忽略先前在途轮询的旧结果', async () => {

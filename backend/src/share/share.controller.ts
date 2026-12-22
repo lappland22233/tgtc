@@ -12,6 +12,7 @@ import {
   UseGuards,
   HttpException,
   HttpStatus,
+  NotFoundException,
 } from '@nestjs/common';
 import { Request, Response, CookieOptions } from 'express';
 import { createHash, randomBytes } from 'crypto';
@@ -30,6 +31,9 @@ import { FileService } from '../file/file.service';
 import { CreateShareDto, UpdateShareDto, VerifyPasswordDto } from './share.dto';
 import { ShareTargetType } from '../common/entities/share-link.entity';
 import { MediaTicketService } from '../common/services/media-ticket.service';
+import { DownloadTaskService } from '../file/download-task.service';
+import { DOWNLOAD_ERROR_CODES, DownloadResourceException } from '../file/download-resource-coordinator.service';
+import { CreateDownloadTaskBatchDto } from '../file/dto/create-download-task-batch.dto';
 
 /**
  * 分享访问凭据 HttpOnly Cookie 名。
@@ -94,6 +98,7 @@ export class ShareController {
     private readonly configCacheService: ConfigCacheService,
     private readonly streamResponder: StreamResponderService,
     private readonly mediaTicketService: MediaTicketService,
+    private readonly downloadTasks: DownloadTaskService,
   ) {}
 
   /**
@@ -143,16 +148,36 @@ export class ShareController {
     const limit = Number(await this.configCacheService.get('sec_share_rate_limit', '60')) || 60;
     const windowMs = (Number(await this.configCacheService.get('sec_share_rate_window', '60')) || 60) * 1000;
     const lockMs = (Number(await this.configCacheService.get('sec_share_rate_ban', '60')) || 60) * 1000;
+    const tokenDigest = createHash('sha256').update(`share-rate:${token}`).digest('hex');
     const result = await this.rateLimitService.checkAndIncrement(
-      `share:${ip}:${token}`,
+      `share:${ip}:${tokenDigest}`,
       'share_access',
       limit,
       lockMs,
       windowMs,
     );
     if (!result.allowed) {
-      throw new HttpException('访问过于频繁，请稍后再试', HttpStatus.TOO_MANY_REQUESTS);
+      throw new DownloadResourceException({
+        status: HttpStatus.TOO_MANY_REQUESTS,
+        errorCode: DOWNLOAD_ERROR_CODES.RATE_LIMITED,
+        message: '访问过于频繁，请稍后再试',
+        scope: 'system',
+        retryAfterMs: Math.max(1, result.waitMinutes || 1) * 1000,
+      });
     }
+  }
+
+  /** 分享任务归属：linkId + visitor 摘要，绝不把 token 明文写入 ownerKey/限流表。 */
+  private shareTaskOwnerKey(linkId: string, visitorHash: string): string {
+    return `share:${createHash('sha256').update(`${linkId}:${visitorHash}`).digest('hex')}`;
+  }
+
+  private getExistingVisitorHash(req: Request): string | null {
+    const visitor = typeof req.cookies?.[SHARE_VISITOR_COOKIE] === 'string'
+      ? req.cookies[SHARE_VISITOR_COOKIE] as string
+      : '';
+    if (!visitor || visitor.length < 32) return null;
+    return createHash('sha256').update(`share-visitor:${visitor}`).digest('hex');
   }
 
   /**
@@ -344,6 +369,98 @@ export class ShareController {
    * - 若分享有密码，必须携带有效的访问凭据（HttpOnly Cookie `share_access` 优先，兼容期接受 query ?access=）
    * - fileId 必须属于此分享的 target
    */
+  // ==================== 分享域下载任务（与登录域共用状态机） ====================
+
+  @Post('s/:token/download-tasks/batch')
+  async createShareDownloadTasks(
+    @Param('token') token: string,
+    @Body() dto: CreateDownloadTaskBatchDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    await this.assertShareRateLimit(token, req);
+    const accessJwt = this.getAccessJwt(req);
+    const { link, files } = await this.shareService.getShareDownloadTaskTargets(token, dto.fileIds, accessJwt);
+    const visitorHash = this.getOrCreateVisitorHash(req, res);
+    const ownerKey = this.shareTaskOwnerKey(link.id, visitorHash);
+    const inputs = files.map(file => ({
+      ownerKey,
+      fileId: file.id,
+      contentVersion: file.uploadVersion,
+      expectedSize: Number(file.size),
+      downloadUrl: `/api/s/${encodeURIComponent(token)}/download/${encodeURIComponent(file.id)}`,
+      countsTowardCache: true,
+    }));
+    const limit = Number(await this.configCacheService.get('sec_share_rate_limit', '60')) || 60;
+    const windowSec = Number(await this.configCacheService.get('sec_share_rate_window', '60')) || 60;
+    const estimatedWaitMs = Math.max(0, Math.ceil(inputs.length / Math.max(1, limit)) - 1) * windowSec * 1000;
+    const batch = this.downloadTasks.createDeferredBatch(
+      inputs,
+      Date.now() + Math.min(2 * 60 * 60 * 1000, estimatedWaitMs + 10 * 60 * 1000),
+    );
+    return {
+      batchId: batch.batchId,
+      items: files.map((file, index) => ({
+        fileId: file.id,
+        fileName: file.originalName,
+        size: Number(file.size),
+        taskId: batch.views[index]?.taskId,
+        status: batch.views[index]?.status ?? 'pending',
+        message: batch.views[index]?.message,
+      })),
+    };
+  }
+
+  @Post('s/:token/download-tasks/:taskId/activate')
+  async activateShareDownloadTask(
+    @Param('token') token: string,
+    @Param('taskId') taskId: string,
+    @Req() req: Request,
+  ) {
+    const accessJwt = this.getAccessJwt(req);
+    const link = await this.shareService.getUsableShareLink(token, accessJwt, false);
+    const visitorHash = this.getExistingVisitorHash(req);
+    if (!visitorHash) throw new NotFoundException('下载任务不存在或已过期');
+    const ownerKey = this.shareTaskOwnerKey(link.id, visitorHash);
+    if (this.downloadTasks.isPendingTask(taskId, ownerKey)) {
+      const info = this.downloadTasks.getTaskFileInfo(taskId, ownerKey);
+      await this.shareService.assertShareFileDownloadable(link, info.fileId);
+      await this.assertShareRateLimit(token, req);
+    }
+    return this.downloadTasks.activate(taskId, ownerKey);
+  }
+
+  @Get('s/:token/download-tasks/:taskId')
+  async getShareDownloadTask(
+    @Param('token') token: string,
+    @Param('taskId') taskId: string,
+    @Req() req: Request,
+  ) {
+    const link = await this.shareService.getUsableShareLink(token, this.getAccessJwt(req), false);
+    const visitorHash = this.getExistingVisitorHash(req);
+    if (!visitorHash) throw new NotFoundException('下载任务不存在或已过期');
+    const ownerKey = this.shareTaskOwnerKey(link.id, visitorHash);
+    const info = this.downloadTasks.getTaskFileInfo(taskId, ownerKey);
+    await this.shareService.assertShareFileDownloadable(link, info.fileId);
+    return this.downloadTasks.refresh(taskId, ownerKey);
+  }
+
+  @Delete('s/:token/download-tasks/:taskId')
+  async cancelShareDownloadTask(
+    @Param('token') token: string,
+    @Param('taskId') taskId: string,
+    @Req() req: Request,
+  ) {
+    const accessJwt = this.getAccessJwt(req);
+    const link = await this.shareService.getUsableShareLink(token, accessJwt, false);
+    const visitorHash = this.getExistingVisitorHash(req);
+    if (!visitorHash) throw new NotFoundException('下载任务不存在或已过期');
+    const ownerKey = this.shareTaskOwnerKey(link.id, visitorHash);
+    const info = this.downloadTasks.getTaskFileInfo(taskId, ownerKey);
+    await this.shareService.assertShareFileDownloadable(link, info.fileId);
+    return this.downloadTasks.cancel(taskId, ownerKey);
+  }
+
   @Get('s/:token/download/:fileId')
   async downloadFile(
     @Param('token') token: string,
@@ -351,39 +468,59 @@ export class ShareController {
     @Req() req: Request,
     @Res() res: Response,
   ) {
-    await this.assertShareRateLimit(token, req);
     const ip = getClientIp(req);
-    const result = await this.shareService.getShareDownloadStream(
-      token,
-      fileId,
-      this.getAccessJwt(req),
-      ip,
-      req.headers.range,
-      typeof req.headers['if-range'] === 'string' ? req.headers['if-range'] : undefined,
-      // 与预览共用访客标识：多段 Range / 断点续传视为同一次逻辑访问，只扣一次额度
-      this.getOrCreateVisitorHash(req, res),
-    );
+    const accessJwt = this.getAccessJwt(req);
+    const visitorHash = this.getOrCreateVisitorHash(req, res);
+    const link = await this.shareService.getUsableShareLink(token, accessJwt, true);
+    const ownerKey = this.shareTaskOwnerKey(link.id, visitorHash);
 
-    const isRange = result.start !== undefined && result.end !== undefined && result.total !== undefined;
-    await this.streamResponder.send({
-      res,
-      status: isRange ? 206 : undefined,
-      range: isRange ? { start: result.start!, end: result.end!, total: result.total! } : undefined,
-      headers: {
-        'Content-Type': result.contentType,
-        // 分享下载始终用 attachment 触发浏览器原生下载 UI，不内联预览
-        'Content-Disposition': buildContentDisposition('attachment', result.filename),
-        'Content-Length': result.size.toString(),
-        ETag: result.etag || '"0"',
-        'Accept-Ranges': 'bytes',
-        'Cache-Control': 'no-store, no-cache, must-revalidate',
-        'Referrer-Policy': 'no-referrer',
-        'X-Content-Type-Options': 'nosniff',
-      },
-      stream: result.stream,
-      accessLogId: result.accessLogId,
-      updateAccessLog: (id, bytes) => this.fileService.updateAccessLogResponseSize(id, bytes),
-    });
+    // 先拿活跃流租约，再消费 taskTicket；无效/缺失/重放票据仍走分享入口限流。
+    const streamLease = this.fileService.acquireDownloadStreamLease({ ip, kind: 'cached' });
+    const releaseStreamLease = () => streamLease.release();
+    res.once('close', releaseStreamLease);
+    try {
+      if (res.destroyed) {
+        releaseStreamLease();
+        return;
+      }
+      const taskTicket = typeof req.query.taskTicket === 'string' ? req.query.taskTicket : undefined;
+      const ticketAccepted = taskTicket
+        ? this.downloadTasks.consumeTicket(taskTicket, ownerKey, fileId)
+        : false;
+      if (!ticketAccepted) await this.assertShareRateLimit(token, req);
+
+      const result = await this.shareService.getShareDownloadStream(
+        token,
+        fileId,
+        accessJwt,
+        ip,
+        req.headers.range,
+        typeof req.headers['if-range'] === 'string' ? req.headers['if-range'] : undefined,
+        visitorHash,
+      );
+
+      const isRange = result.start !== undefined && result.end !== undefined && result.total !== undefined;
+      await this.streamResponder.send({
+        res,
+        status: isRange ? 206 : undefined,
+        range: isRange ? { start: result.start!, end: result.end!, total: result.total! } : undefined,
+        headers: {
+          'Content-Type': result.contentType,
+          'Content-Disposition': buildContentDisposition('attachment', result.filename),
+          'Content-Length': result.size.toString(),
+          ETag: result.etag || '"0"',
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+          'Referrer-Policy': 'no-referrer',
+          'X-Content-Type-Options': 'nosniff',
+        },
+        stream: result.stream,
+        accessLogId: result.accessLogId,
+        updateAccessLog: (id, bytes) => this.fileService.updateAccessLogResponseSize(id, bytes),
+      });
+    } finally {
+      releaseStreamLease();
+    }
   }
 
   /** 为已验证的分享访问签发短期媒体预览票据；密码凭据仅从 HttpOnly Cookie 读取。 */

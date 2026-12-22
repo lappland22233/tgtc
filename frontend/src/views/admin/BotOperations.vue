@@ -605,9 +605,9 @@ onBeforeUnmount(() => {
 <style scoped>
 .bot-operations {
   display: grid;
-  gap: 16px;
+  gap: 18px;
   min-width: 0;
-  color: var(--text-primary);
+  color: var(--workspace-text);
 }
 
 .bot-operations :deep(:is(.ops-user, .ops-list)) {
@@ -621,11 +621,15 @@ onBeforeUnmount(() => {
 }
 
 .bot-operations :deep(h2) {
-  font-size: 18px;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
 }
 
 .bot-operations :deep(h3) {
-  font-size: 16px;
+  font-size: 14px;
+  font-weight: 650;
   overflow-wrap: anywhere;
 }
 
@@ -675,18 +679,19 @@ onBeforeUnmount(() => {
   min-height: 44px;
   padding: 6px 12px;
   font: inherit;
-  color: var(--text-primary);
-  background: var(--color-bg-surface);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-sm);
+  color: var(--workspace-text);
+  background: var(--workspace-surface);
+  border: 1px solid var(--workspace-border);
+  border-radius: var(--radius-md);
   cursor: pointer;
   text-decoration: none;
+  transition: background var(--duration-fast), border-color var(--duration-fast), color var(--duration-fast);
 }
 
 .bot-operations :deep(:is(.ops-tabs [aria-current="page"], .ops-tabs [aria-pressed="true"], .ops-btn.primary)) {
   color: var(--workspace-accent);
   border-color: var(--border-accent);
-  background: var(--color-bg-selected);
+  background: var(--workspace-selected);
 }
 
 .bot-operations :deep(:is(.ops-btn.danger, .ops-error)) {
@@ -699,9 +704,9 @@ onBeforeUnmount(() => {
 }
 
 .bot-operations :deep(:is(.ops-form, .ops-row, .ops-confirm, .ops-summary)) {
-  background: var(--color-bg-surface);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
+  background: var(--workspace-surface);
+  border: 1px solid var(--workspace-border);
+  border-radius: var(--radius-lg);
   padding: 16px;
   min-width: 0;
 }

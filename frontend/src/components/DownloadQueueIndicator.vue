@@ -1,6 +1,6 @@
 <template>
   <div
-    v-if="store.hasActiveJobs"
+    v-if="store.hasActiveJobs || activeBatches.length > 0"
     class="download-queue"
     :class="{ 'queue-embedded': embedded }"
     role="status"
@@ -8,7 +8,7 @@
   >
     <div class="download-queue__header">
       <span class="download-queue__title">
-        下载队列（{{ store.jobs.length }}）
+        下载队列（{{ queueTotal }}）
       </span>
       <span class="download-queue__hint">{{ headerHint }}</span>
     </div>
@@ -44,20 +44,61 @@
         </div>
       </li>
     </ul>
+    <div v-for="batch in activeBatches" :key="batch.id" class="download-queue__batch">
+      <div class="download-queue__row">
+        <span class="download-queue__name">批量下载 · 共 {{ batch.items.length }} 个文件</span>
+        <button
+          type="button"
+          class="download-queue__cancel"
+          :aria-label="'取消尚未开始的批量下载'"
+          @click="store.cancelBatch(batch.id)"
+        >
+          取消
+        </button>
+      </div>
+      <div class="download-queue__batch-progress" :title="batch.message || ''">
+        <template v-for="entry in batchProgress(batch)" :key="entry.label">
+          <span v-if="entry.count > 0" class="download-queue__status">{{ entry.label }} {{ entry.count }}</span>
+        </template>
+      </div>
+      <p v-if="batch.message" class="download-queue__batch-message">{{ batch.message }}</p>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue';
 import FileTypeIcon from './FileTypeIcon.vue';
-import { useDownloadsStore, downloadStatusLabel } from '../stores/downloads';
+import { useDownloadsStore, downloadStatusLabel, type DownloadBatch } from '../stores/downloads';
 
 defineProps<{ embedded?: boolean }>();
 
 const store = useDownloadsStore();
+const activeBatches = computed(() =>
+  store.batches.filter(batch => !batch.cancelled && (!batch.finished || batch.pausedReason)),
+);
+const queueTotal = computed(() =>
+  store.jobs.length + activeBatches.value.reduce(
+    (sum, batch) => sum + batch.items.filter(item => !['started', 'error', 'cancelled'].includes(item.status)).length,
+    0,
+  ),
+);
+
+function batchProgress(batch: DownloadBatch): Array<{ label: string; count: number }> {
+  const count = (statuses: string[]) => batch.items.filter(item => statuses.includes(item.status)).length;
+  return [
+    { label: '已交给浏览器', count: count(['started']) },
+    { label: '准备/排队', count: count(['activating', 'queued']) },
+    { label: '待激活', count: count(['pending']) },
+    { label: '未开始', count: count(['error', 'cancelled']) },
+  ];
+}
 
 /** 头部提示：排队时说明原因，就绪/直通时说明正在交给浏览器下载 */
 const headerHint = computed(() => {
+  if (activeBatches.value.some(batch => batch.pausedReason === 'rate')) return '下载频率受限，稍后自动继续';
+  if (activeBatches.value.some(batch => batch.pausedReason === 'credential')) return '分享凭据失效，等待重新验证';
+  if (activeBatches.value.length > 0) return '逐个准备文件，请允许浏览器多文件下载';
   if (store.queuedJobs.length > 0) {
     const reason = store.queuedJobs[0]?.queueReason;
     return reason === 'upstream' ? '下载连接繁忙，等待中' : '服务器资源紧张，排队中';
@@ -138,6 +179,28 @@ const headerHint = computed(() => {
   list-style: none;
   max-height: 220px;
   overflow-y: auto;
+}
+
+.download-queue__batch {
+  margin-top: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-overlay);
+}
+
+.download-queue__batch-progress {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: var(--space-1);
+}
+
+.download-queue__batch-message {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
 }
 
 .download-queue__item {

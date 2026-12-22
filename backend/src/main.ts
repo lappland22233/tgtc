@@ -287,7 +287,7 @@ async function bootstrap() {
   const httpIdleSeconds = Number(process.env.HTTP_IDLE_TIMEOUT_SECONDS);
   const httpIdleTimeoutMs = Number.isSafeInteger(httpIdleSeconds) && httpIdleSeconds > 0
     ? httpIdleSeconds * 1000
-    : 180 * 1000;
+    : 240 * 1000;
   httpServer.timeout = httpIdleTimeoutMs;        // 空闲超时，数据传输中不超时
   httpServer.keepAliveTimeout = 65 * 1000;       // Keep-Alive 连接空闲超时（略大于 LB 60s）
   httpServer.headersTimeout = 66 * 1000;          // 请求头超时（需大于 keepAliveTimeout）

@@ -121,6 +121,34 @@
           </template>
         </template>
 
+        <!-- 多选目标菜单：只暴露批量语义明确的动作 -->
+        <template v-else-if="target?.kind === 'selection'">
+          <div class="ctx-header">已选 {{ target.count }} 项</div>
+          <div class="ctx-item" role="menuitem" tabindex="-1" @click="emitAction('batch-download')">
+            <t-icon name="download" class="ctx-icon" />下载所选
+          </div>
+          <div class="ctx-item" role="menuitem" tabindex="-1" @click="emitAction('batch-copy-links')">
+            <t-icon name="link" class="ctx-icon" />复制下载链接
+          </div>
+          <div class="ctx-divider" />
+          <div class="ctx-item" role="menuitem" tabindex="-1" @click="emitAction('batch-tag')">
+            <t-icon name="tag" class="ctx-icon" />批量标签
+          </div>
+          <div class="ctx-item" role="menuitem" tabindex="-1" @click="emitAction('batch-move')">
+            <t-icon name="folder-move" class="ctx-icon" />移动到...
+          </div>
+          <div v-if="(target.imageCount ?? 0) > 0" class="ctx-item" role="menuitem" tabindex="-1" @click="emitAction('batch-markdown')">
+            <t-icon name="image" class="ctx-icon" />批量 MK（{{ target.imageCount }}）
+          </div>
+          <div class="ctx-divider" />
+          <div class="ctx-item danger" role="menuitem" tabindex="-1" @click="emitAction('batch-delete')">
+            <t-icon name="delete" class="ctx-icon" />批量删除
+          </div>
+          <div class="ctx-item" role="menuitem" tabindex="-1" @click="emitAction('clear-selection')">
+            <t-icon name="close" class="ctx-icon" />清除选择
+          </div>
+        </template>
+
         <!-- 文件夹目标菜单 -->
         <template v-else-if="target?.kind === 'folder'">
           <div class="ctx-header" :title="target.folder.name">{{ target.folder.name }}</div>
@@ -172,9 +200,10 @@ import type { Folder } from '../../stores/folders';
 /** 用户自助永久删除冷静期（与后端 FILE_FORCE_DELETE_WAIT_MS 一致） */
 const FORCE_DELETE_WAIT_MS = 60_000;
 
-/** 右键菜单目标：文件 / 文件夹 / 空白处 */
+/** 右键菜单目标：文件 / 多选集合 / 文件夹 / 空白处 */
 export type CtxTarget =
   | { kind: 'file'; file: FileItem }
+  | { kind: 'selection'; fileIds: string[]; count: number; imageCount?: number }
   | { kind: 'folder'; folder: Folder }
   | { kind: 'blank' };
 

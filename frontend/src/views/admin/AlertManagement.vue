@@ -1,10 +1,5 @@
 <template>
   <div class="alerts-page">
-    <div class="page-header">
-      <h1>告警管理</h1>
-      <p>查看和确认系统告警通知</p>
-    </div>
-
     <!-- 统计卡片与操作 -->
     <div class="alert-summary-bar">
       <t-card class="alert-summary-card">

@@ -1,9 +1,6 @@
 <template>
   <div class="user-activity-page">
-    <div class="page-header">
-      <h1>用户活跃</h1>
-      <p>用户活跃度分析与活跃排行榜</p>
-    </div>
+    <WorkspacePageHeader title="用户活跃" subtitle="用户活跃度分析与活跃排行榜" />
 
     <!-- Time Range Selector -->
     <div class="toolbar">

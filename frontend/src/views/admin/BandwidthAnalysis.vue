@@ -1,10 +1,5 @@
 <template>
   <div class="bandwidth-page">
-    <div class="page-header">
-      <h1>带宽分析</h1>
-      <p>带宽使用趋势与 Top 文件 / IP 排行</p>
-    </div>
-
     <!-- Time Range Selector -->
     <div class="toolbar">
       <t-radio-group v-model="timeRange" variant="default-filled" @change="fetchData">

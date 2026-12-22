@@ -82,8 +82,13 @@
 | `POST` | `/api/files/:id/download-link` | 创建下载直链（三种模式，额外做同源写校验） |
 | `POST` | `/api/files/:id/media-ticket` | 签发媒体预览票据（TTL 300 秒，避免把 JWT 写进 URL） |
 | `POST` | `/api/files/:id/download-tasks` | 创建下载任务（两阶段下载第一阶段，返回排队原因与队列位置） |
+| `POST` | `/api/files/download-tasks/batch` | 批量创建 pending 下载任务（校验权限/大小，不预占资源；单批上限由 `FILE_DOWNLOAD_MAX_BATCH_FILES` 控制） |
+| `POST` | `/api/download-tasks/:taskId/activate` | 显式激活 pending 任务（幂等；仅实际激活计入口限流） |
 | `GET` | `/api/download-tasks/:taskId` | 查询下载任务状态（仅创建者本人） |
 | `DELETE` | `/api/download-tasks/:taskId` | 取消排队中的下载任务（仅创建者本人） |
+| `POST` | `/api/s/:token/download-tasks/batch` | 匿名分享批量创建 pending 任务（重新校验分享状态/密码/目录归属） |
+| `POST` | `/api/s/:token/download-tasks/:taskId/activate` | 分享任务显式激活（逐文件计分享入口限流，每文件访问额度仍在正文扣减） |
+| `GET/DELETE` | `/api/s/:token/download-tasks/:taskId` | 查询/取消当前访客的分享下载任务 |
 | `POST` | `/api/api-keys` | 创建 API 密钥（明文仅返回一次） |
 | `GET` | `/api/api-keys` | 我的 API 密钥列表 |
 | `DELETE` | `/api/api-keys/:id` | 撤销密钥（即时失效） |

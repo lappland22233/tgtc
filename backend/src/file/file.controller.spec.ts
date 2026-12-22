@@ -108,6 +108,7 @@ function buildMediaController(
       etag: '"test"',
     }),
     getPublicMediaStreamWithRange: jest.fn().mockResolvedValue(null),
+    acquireDownloadStreamLease: jest.fn(() => ({ release: jest.fn() })),
   };
   service.rateLimitService = { checkAndIncrement: jest.fn().mockResolvedValue({ allowed: true }) };
   const admission = new PublicMediaAdmissionService();

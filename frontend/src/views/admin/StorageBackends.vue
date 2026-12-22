@@ -1,9 +1,6 @@
 <template>
   <div class="storage-backends-page">
-    <div class="page-header">
-      <h1>存储后端管理</h1>
-      <p>管理 S3 / WebDAV / Google Drive 存储账号池与默认上传后端（仅超级管理员可见）</p>
-    </div>
+    <WorkspacePageHeader title="存储后端管理" subtitle="管理 S3 / WebDAV / Google Drive 存储账号池与默认上传后端（仅超级管理员可见）" />
 
     <!-- 默认后端 + 凭据加密状态 -->
     <section class="card status-card" aria-label="存储配置">
@@ -128,6 +125,7 @@
       </div>
 
       <t-table
+        v-if="!isMobile"
         :data="filteredAccounts"
         :columns="columns"
         row-key="id"
@@ -191,6 +189,57 @@
           </div>
         </template>
       </t-table>
+
+      <div v-if="isMobile" class="mobile-card-list">
+        <div v-if="filteredAccounts.length === 0 && !loading" class="empty-hint">暂无存储账号</div>
+        <article v-for="row in filteredAccounts" :key="row.id" class="mobile-card">
+          <div class="mobile-card-row">
+            <div class="name-cell">
+              <span class="account-name">{{ row.name }}</span>
+              <div v-if="row.type === 'gdrive' && (row.config as any)?.email" class="account-email">
+                {{ (row.config as any).email }}
+              </div>
+            </div>
+            <t-tag :theme="statusTheme(row.status)" variant="light">{{ statusLabel(row.status) }}</t-tag>
+          </div>
+          <div class="mobile-card-meta">
+            <t-tag theme="primary" variant="light">{{ typeLabel(row.type) }}</t-tag>
+            <t-switch
+              :value="row.enabled"
+              :disabled="row.status === 'revoked'"
+              size="small"
+              :aria-label="`切换 ${row.name} 启用状态`"
+              @change="(v: boolean) => toggleEnabled(row, Boolean(v))"
+            />
+          </div>
+          <div v-if="row.type === 'gdrive' && row.quotaTotalBytes" class="quota-cell">
+            <t-progress
+              :percentage="quotaPercentage(row)"
+              :color="quotaPercentage(row) > 90 ? 'var(--color-danger)' : undefined"
+              size="small"
+            />
+            <span class="quota-text">{{ formatBytes(row.quotaUsedBytes) }} / {{ formatBytes(row.quotaTotalBytes) }}</span>
+          </div>
+          <div class="health-cell">
+            <span>成功 {{ formatTime(row.lastSuccessAt) }}</span>
+            <span v-if="row.lastFailureAt" class="error-summary">失败 {{ formatTime(row.lastFailureAt) }}（{{ row.lastFailureCode }}）</span>
+          </div>
+          <div class="row-actions mobile-card-actions">
+            <t-button variant="text" size="small" :loading="rowBusy === row.id" @click="testAccount(row)">测试</t-button>
+            <t-button variant="text" size="small" :disabled="row.status === 'revoked'" @click="openEdit(row)">编辑</t-button>
+            <t-button
+              variant="text"
+              size="small"
+              :theme="row.type === 'gdrive' ? 'primary' : 'default'"
+              @click="openRotate(row)"
+            >
+              {{ row.type === 'gdrive' ? '重新授权' : '轮换' }}
+            </t-button>
+            <t-button v-if="row.type === 'gdrive'" variant="text" size="small" :loading="rowBusy === row.id" @click="refreshQuota(row)">配额</t-button>
+            <t-button variant="text" size="small" theme="danger" :disabled="row.status === 'revoked'" @click="revokeAccount(row)">撤销</t-button>
+          </div>
+        </article>
+      </div>
     </section>
 
     <!-- 创建/编辑对话框 -->
@@ -552,6 +601,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { DialogPlugin } from 'tdesign-vue-next/es/dialog';
 import MessagePlugin from '@/utils/message';
 import { getErrorMessage } from '@/utils/error';
+import { useMobile } from '@/composables/useMobile';
 import {
   extractOAuthCode,
   classifyOAuthCallback,
@@ -581,6 +631,7 @@ import {
   type StorageOverview,
 } from '@/api/storage-backends';
 
+const isMobile = useMobile();
 const loading = ref(false);
 const saving = ref(false);
 const defaultSaving = ref(false);

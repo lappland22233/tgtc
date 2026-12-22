@@ -955,8 +955,8 @@ describe('DownloadResourceCoordinatorService', () => {
     it('队列策略与布尔开关的缺失/非法值回退默认', () => {
       expect(normalizeUpstreamQueuePolicy('bounded_fit')).toBe('bounded_fit');
       expect(normalizeUpstreamQueuePolicy(' BOUNDED_FIT ')).toBe('bounded_fit');
-      expect(normalizeUpstreamQueuePolicy('unknown')).toBe('strict_fifo');
-      expect(normalizeUpstreamQueuePolicy(null)).toBe('strict_fifo');
+      expect(normalizeUpstreamQueuePolicy('unknown')).toBe('bounded_fit');
+      expect(normalizeUpstreamQueuePolicy(null)).toBe('bounded_fit');
       expect(normalizeBooleanFlag('false', true)).toBe(false);
       expect(normalizeBooleanFlag('', true)).toBe(true);
       expect(normalizeBooleanFlag(undefined, false)).toBe(false);

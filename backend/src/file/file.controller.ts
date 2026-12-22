@@ -60,6 +60,7 @@ import { FileRecycleService } from './file-recycle.service';
 import { FileAccessControlService } from './file-access-control.service';
 import { FileUploadConfigService } from './file-upload-config.service';
 import { CreateDownloadTaskDto } from './dto/create-download-task.dto';
+import { CreateDownloadTaskBatchDto } from './dto/create-download-task-batch.dto';
 import { PublicMediaAdmissionService, PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES } from '../common/services/public-media-admission.service';
 import { UploadConcurrencyService } from './upload-concurrency.service';
 
@@ -334,7 +335,16 @@ export class FileController {
     // 此时若照常占槽将永久泄漏该 IP 的并发额度。
     let releaseMediaSlot = () => {};
     let releaseGlobalMediaSlot = () => {};
+    let releaseUnifiedStreamLease = () => {};
     try {
+      // 所有流式出口共享三层硬上限；公开媒体小文件按原设计豁免匿名每 IP 桶。
+      const streamLease = this.fileService.acquireDownloadStreamLease({
+        ip: getClientIp(req),
+        enforcePerIp: false,
+        kind: 'media',
+      });
+      releaseUnifiedStreamLease = () => streamLease.release();
+      res.once('close', releaseUnifiedStreamLease);
       // 独立全局上限覆盖小媒体豁免 per-IP 槽后的慢连接与多 IP 并发。
       const globalAdmission = this.publicMediaAdmission.acquire();
       let globalReleased = false;
@@ -429,6 +439,7 @@ export class FileController {
         // R8：异常处理本身失败时也必须归还槽位，且 close/错误路径可重复安全释放。
         releaseMediaSlot();
         releaseGlobalMediaSlot();
+        releaseUnifiedStreamLease();
       }
     }
   }
@@ -660,11 +671,90 @@ export class FileController {
    * 任务本身不持有流：前端拿到 streamable 后仍触发浏览器原生下载（同源 cookie 鉴权），
    * 从而在不引入第二套取流路径的前提下把服务器负载与排队状态暴露给用户。
    */
+  @Post('download-tasks/batch')
+  @UseGuards(JwtOrApiKeyAuthGuard)
+  async createDownloadTaskBatch(
+    @CurrentUser() user: User,
+    @Req() req: Request,
+    @Body() dto: CreateDownloadTaskBatchDto,
+  ) {
+    await this.assertDownloadRateLimit(user, getClientIp(req));
+    const nocache = hasAdminPrivileges(user) && Boolean(dto?.nocache);
+    const items: Array<{
+      fileId: string;
+      fileName?: string;
+      size?: number;
+      taskId?: string;
+      status: string;
+      errorCode?: string;
+      message?: string;
+    }> = [];
+    const inputs: Array<Parameters<DownloadTaskService['create']>[0]> = [];
+
+    for (const fileId of dto.fileIds) {
+      try {
+        const file = await this.fileService.findOne(fileId, user);
+        if (file.status && file.status !== 'ready') {
+          throw new BadRequestException('文件尚未就绪，暂时无法下载');
+        }
+        const expectedSize = Number(file.size);
+        if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0) {
+          throw new BadRequestException('文件大小无效，暂时无法创建下载任务');
+        }
+        inputs.push({
+          ownerKey: `user:${user.id}`,
+          fileId: file.id,
+          contentVersion: file.uploadVersion,
+          expectedSize,
+          downloadUrl: `/api/files/${file.id}/download${nocache ? '?nocache=1' : ''}`,
+          countsTowardCache: !nocache && !this.fileCacheService.isNoCacheMode(),
+        });
+        items.push({
+          fileId: file.id,
+          fileName: file.originalName,
+          size: expectedSize,
+          status: 'pending',
+        });
+      } catch (error) {
+        items.push({
+          fileId,
+          status: 'error',
+          errorCode: (error as { errorCode?: string }).errorCode ?? 'DOWNLOAD_FILE_UNAVAILABLE',
+          message: (error as Error).message || '文件不可下载',
+        });
+      }
+    }
+
+    if (inputs.length === 0) return { batchId: null, items };
+
+    const rateLimit = Number(await this.configCacheService.get('sec_download_rate_limit', '10')) || 10;
+    const rateWindowSec = Number(await this.configCacheService.get('sec_download_rate_window', '60')) || 60;
+    const estimatedWaitMs = Math.max(0, Math.ceil(inputs.length / Math.max(1, rateLimit)) - 1) * rateWindowSec * 1000;
+    const batchExpiresAt = Date.now() + Math.min(
+      2 * 60 * 60 * 1000,
+      Math.max(this.fileCacheService.downloadTaskRetentionMs, estimatedWaitMs + 5 * 60 * 1000),
+    );
+    const batch = this.downloadTasks.createDeferredBatch(inputs, batchExpiresAt);
+    const created = new Map(batch.views.map(view => [view.taskId, view]));
+    let cursor = 0;
+    for (const item of items) {
+      if (item.status !== 'pending') continue;
+      const view = batch.views[cursor++];
+      if (!view) continue;
+      item.taskId = view.taskId;
+      item.status = view.status;
+      item.message = view.message;
+      void created;
+    }
+    return { batchId: batch.batchId, items };
+  }
+
   @Post(':id/download-tasks')
   @UseGuards(JwtOrApiKeyAuthGuard)
   async createDownloadTask(
     @Param('id') id: string,
     @CurrentUser() user: User,
+    @Req() req: Request,
     @Body() dto: CreateDownloadTaskDto,
   ) {
     const file = await this.fileService.findOne(id, user);
@@ -672,6 +762,7 @@ export class FileController {
     if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0) {
       throw new BadRequestException('文件大小无效，暂时无法创建下载任务');
     }
+    await this.assertDownloadRateLimit(user, getClientIp(req));
     const nocache = Boolean(dto?.nocache);
     return this.downloadTasks.create({
       ownerKey: `user:${user.id}`,
@@ -683,6 +774,34 @@ export class FileController {
     });
   }
 
+  private async assertDownloadRateLimit(user: User, clientIp: string): Promise<void> {
+    const downloadRateLimit = Number(await this.configCacheService.get('sec_download_rate_limit', '10')) || 10;
+    const downloadRateWindow = Number(await this.configCacheService.get('sec_download_rate_window', '60')) || 60;
+    const downloadRateBan = Number(await this.configCacheService.get('sec_download_rate_ban', '1')) || 1;
+    const rateLimitResult = await this.rateLimitService.checkAndIncrement(
+      `download:${user.id}:${clientIp}`,
+      'download',
+      downloadRateLimit,
+      downloadRateBan * 60 * 1000,
+      downloadRateWindow * 1000,
+    );
+    if (!rateLimitResult.allowed) {
+      const waitMinutes = rateLimitResult.waitMinutes || downloadRateBan;
+      const retryAfterMs = Math.max(1, waitMinutes) * 60 * 1000;
+      this.logger.warn(
+        `下载入口限流: user=${user.id} ip=${clientIp} `
+        + `limit=${downloadRateLimit}/${downloadRateWindow}s wait=${waitMinutes}min`,
+      );
+      throw new DownloadResourceException({
+        status: HttpStatus.TOO_MANY_REQUESTS,
+        errorCode: DOWNLOAD_ERROR_CODES.RATE_LIMITED,
+        message: `下载过于频繁，请在 ${waitMinutes} 分钟后重试`,
+        scope: 'system',
+        retryAfterMs,
+      });
+    }
+  }
+
   @Get(':id/download')
   @UseGuards(JwtOrApiKeyAuthGuard)
   async download(
@@ -691,49 +810,34 @@ export class FileController {
     @Req() req: Request,
     @Res() res: Response,
   ) {
+    const clientIp = getClientIp(req);
+    let releaseStreamLease = () => {};
     try {
-      // 下载限流：从安全配置动态读取阈值（热更新，无需重启）
-      // 键用 user+ip 组合，避免共享出口 IP 下其他用户被牵连限流
-      const clientIp = getClientIp(req);
-      const downloadRateLimit = Number(await this.configCacheService.get('sec_download_rate_limit', '10')) || 10;
-      const downloadRateWindow = Number(await this.configCacheService.get('sec_download_rate_window', '60')) || 60;
-      const downloadRateBan = Number(await this.configCacheService.get('sec_download_rate_ban', '1')) || 1;
-      const rateLimitResult = await this.rateLimitService.checkAndIncrement(
-        `download:${user.id}:${clientIp}`,
-        'download',
-        downloadRateLimit,                     // maxAttempts
-        downloadRateBan * 60 * 1000,           // lockDurationMs
-        downloadRateWindow * 1000,             // windowMs
-      );
-
-      if (!rateLimitResult.allowed) {
-        const waitMinutes = rateLimitResult.waitMinutes || downloadRateBan;
-        // 限流是「客户端可以自己退避解决」的确定性拒绝，与回源拥堵完全不同因。
-        // 补结构化错误码与 Retry-After，否则下载器只会立即重连并持续加深锁定。
-        const retryAfterMs = Math.max(1, waitMinutes) * 60 * 1000;
-        this.logger.warn(
-          `下载入口限流: user=${user.id} ip=${clientIp} file=${id} `
-          + `limit=${downloadRateLimit}/${downloadRateWindow}s wait=${waitMinutes}min`,
-        );
-        throw new DownloadResourceException({
-          status: HttpStatus.TOO_MANY_REQUESTS,
-          errorCode: DOWNLOAD_ERROR_CODES.RATE_LIMITED,
-          message: `下载过于频繁，请在 ${waitMinutes} 分钟后重试`,
-          scope: 'system',
-          retryAfterMs,
-        });
+      // 先取得活跃流租约，再消费票据/限流：容量拒绝不能烧掉一次性 taskTicket。
+      const streamLease = this.fileCacheService.acquireStreamLease({
+        ownerKey: `user:${user.id}`,
+        ip: clientIp,
+        kind: 'cached',
+      });
+      releaseStreamLease = () => streamLease.release();
+      if (res.destroyed) {
+        releaseStreamLease();
+        return;
       }
+      res.once('close', releaseStreamLease);
 
       // 请求级无缓存：仅管理员可通过 ?nocache=1|true 强制实时回源直通，普通用户/API Key 传参忽略
       const isAdmin = hasAdminPrivileges(user);
       const noCacheRequested = isAdmin && (req.query.nocache === '1' || req.query.nocache === 'true');
 
-      // 两阶段下载第二阶段：任务票据原子消费（单次有效）。
-      // 命中时把任务已持有的磁盘预约交接给本次正文请求，使其不再重新排队；
-      // 无效/已消费/归属或文件不匹配则静默忽略，走常规准入路径（不影响旧前端与直接下载）。
+      // 两阶段下载第二阶段：有效票据表示本次请求已在任务创建/激活时计费，
+      // 直接采用其预约（如有）；无票据、无效或重放仍按原入口限流。
       const taskTicket = typeof req.query.taskTicket === 'string' ? req.query.taskTicket : undefined;
-      if (taskTicket) {
-        this.downloadTasks.consumeTicket(taskTicket, `user:${user.id}`, id);
+      const ticketAccepted = taskTicket
+        ? this.downloadTasks.consumeTicket(taskTicket, `user:${user.id}`, id)
+        : false;
+      if (!ticketAccepted) {
+        await this.assertDownloadRateLimit(user, clientIp);
       }
 
       // Range 请求支持（仅缓存命中时可用）
@@ -790,6 +894,8 @@ export class FileController {
       });
     } catch (error) {
       this.streamResponder.handleError(res, error, '下载失败', req);
+    } finally {
+      releaseStreamLease();
     }
   }
 

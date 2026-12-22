@@ -58,7 +58,9 @@
         :selected-count="selectedFileIds.length"
         :image-count="selectedImages.length"
         :busy="isBatchDeleting"
+        :downloading="batchDownloading"
         :tag-filters="filteredTagItems"
+        @batch-download="downloadSelected"
         @convert-markdown="convertToMarkdown"
         @copy-links="copyDownloadLinks"
         @batch-tag="openBatchTagDialog"
@@ -515,6 +517,7 @@ const showUploadModal = ref(false);
 const isDraggedOver = ref(false);
 const markdownResult = ref('');
 const selectedFileIds = ref<string[]>([]);
+const batchDownloading = ref(false);
 const dropFiles = ref<File[]>([]);
 /** 页面级拖拽采集结果（含目录结构），转发给上传弹窗处理，避免双重入队 */
 const dropCollected = ref<DropCollectResult | null>(null);
@@ -771,8 +774,28 @@ function openCtxMenuAt(x: number, y: number, target: CtxTarget) {
   ctxMenu.y = y;
   ctxMenu.visible = true;
 }
+function buildSelectionTarget(ids: string[]): CtxTarget {
+  const files = displayFiles.value.filter(file => ids.includes(file.id));
+  return {
+    kind: 'selection',
+    fileIds: ids,
+    count: ids.length,
+    imageCount: files.filter(file => file.mimeType.startsWith('image/')).length,
+  };
+}
+
+function resolveFileMenuTarget(file: FileItem): CtxTarget {
+  const selected = isFileActionable(file) ? selectedFileIds.value : [];
+  if (selected.includes(file.id) && selected.length > 1) {
+    return buildSelectionTarget([...selected]);
+  }
+  // 右键未选中文件时先切换为仅选它，保证所有入口看到的单文件操作与选择一致。
+  if (isFileActionable(file)) selectedFileIds.value = [file.id];
+  return { kind: 'file', file };
+}
+
 function openFileCtxMenu(e: MouseEvent, file: FileItem) {
-  openCtxMenuAt(e.clientX, e.clientY, { kind: 'file', file });
+  openCtxMenuAt(e.clientX, e.clientY, resolveFileMenuTarget(file));
 }
 function openFolderCtxMenu(e: MouseEvent, folder: Folder) {
   openCtxMenuAt(e.clientX, e.clientY, { kind: 'folder', folder });
@@ -796,7 +819,7 @@ function handleTouchStart(e: TouchEvent, kind: 'file' | 'folder' | 'blank', item
   longPressTimer = setTimeout(() => {
     longPressFired = true;
     try { navigator.vibrate?.(10); } catch { /* 部分浏览器不支持震动 */ }
-    if (kind === 'file') openCtxMenuAt(touchStartPos.x, touchStartPos.y, { kind: 'file', file: item as FileItem });
+    if (kind === 'file') openCtxMenuAt(touchStartPos.x, touchStartPos.y, resolveFileMenuTarget(item as FileItem));
     else if (kind === 'folder') openCtxMenuAt(touchStartPos.x, touchStartPos.y, { kind: 'folder', folder: item as Folder });
     else openCtxMenuAt(touchStartPos.x, touchStartPos.y, { kind: 'blank' });
   }, 550);
@@ -836,6 +859,22 @@ function onMobileFolderClick(folder: Folder) {
 /** 菜单动作统一分发 */
 async function onCtxAction(action: string, target: CtxTarget | null) {
   if (!target) return;
+
+  if (target.kind === 'selection') {
+    switch (action) {
+      case 'batch-download': await downloadSelected(target.fileIds); break;
+      case 'batch-copy-links': await copyDownloadLinks(target.fileIds); break;
+      case 'batch-tag': selectedFileIds.value = [...target.fileIds]; openBatchTagDialog(); break;
+      case 'batch-move': openMoveDialogForFiles([...target.fileIds]); break;
+      case 'batch-delete': selectedFileIds.value = [...target.fileIds]; openBatchDeleteDialog(); break;
+      case 'clear-selection': clearSelection(); break;
+      case 'batch-markdown':
+        selectedFileIds.value = [...target.fileIds];
+        convertToMarkdown();
+        break;
+    }
+    return;
+  }
 
   if (target.kind === 'file') {
     const file = target.file;
@@ -1402,6 +1441,37 @@ async function copyMediaLink(row: FileItem) {
   }
 }
 
+function selectedReadyFiles(): FileItem[] {
+  return displayFiles.value.filter(file =>
+    selectedFileIds.value.includes(file.id) && isFileActionable(file) && (!file.status || file.status === 'ready'),
+  );
+}
+
+async function downloadSelected(fileIds?: string[]): Promise<void> {
+  if (batchDownloading.value) return;
+  const ids = fileIds ?? selectedFileIds.value;
+  const files = ids === selectedFileIds.value
+    ? selectedReadyFiles()
+    : displayFiles.value.filter(file =>
+      ids.includes(file.id) && isFileActionable(file) && (!file.status || file.status === 'ready'),
+    );
+  if (files.length === 0) {
+    MessagePlugin.warning('当前所选没有已就绪、可下载的文件');
+    return;
+  }
+  batchDownloading.value = true;
+  try {
+    await downloads.requestBatch(
+      files.map(file => ({ fileId: file.id, fileName: file.originalName, size: file.size })),
+      { kind: 'user' },
+    );
+  } catch (error: unknown) {
+    MessagePlugin.error(getDownloadErrorMessage(error) ?? getErrorMessage(error));
+  } finally {
+    batchDownloading.value = false;
+  }
+}
+
 async function downloadFile(row: FileItem) {
   // 两阶段下载：先创建下载任务获得真实的资源可用性/排队原因，
   // 服务器资源可用时立即触发浏览器原生下载；繁忙时进入排队并由全局指示器展示进度与取消。
@@ -1556,8 +1626,9 @@ async function copyMarkdown() {
 }
 
 /** 批量复制下载链接（G11-10 + G11-11：await/catch + 私有文件检测统计） */
-async function copyDownloadLinks() {
-  const files = displayFiles.value.filter(f => selectedFileIds.value.includes(f.id) && !f.isDeleted);
+async function copyDownloadLinks(fileIds?: string[]) {
+  const selectedIds = fileIds ?? selectedFileIds.value;
+  const files = displayFiles.value.filter(f => selectedIds.includes(f.id) && !f.isDeleted);
   if (files.length === 0) {
     MessagePlugin.warning('没有可复制的文件');
     return;

@@ -172,8 +172,17 @@ verify_nginx_text() {
   fi
   if (( read_timeout_invalid == 0 )) && [[ -z "$read_timeout" ]]; then
     problems+='/api/bot-dl/ 未显式配置 proxy_read_timeout（无法保证大于后端空闲超时）'$'\n'
-  elif (( read_timeout_invalid == 0 && read_timeout < 200 )); then
-    problems+="/api/bot-dl/ proxy_read_timeout=${read_timeout}s 过小（应 >= 200s，且不得设置固定总时长）"$'\n'
+  elif (( read_timeout_invalid == 0 && read_timeout <= 240 )); then
+    problems+="/api/bot-dl/ proxy_read_timeout=${read_timeout}s 过小（Node 默认空闲 240s，代理必须严格大于 240s，且不得设置固定总时长）"$'\n'
+  fi
+  if ! printf '%s\n' "$directives" | grep -Eqi '^[[:space:]]*proxy_set_header[[:space:]]+Host[[:space:]]+\$host'; then
+    problems+='/api/bot-dl/ 缺少 proxy_set_header Host $host（同源/CSRF 与虚拟主机识别需要）'$'\n'
+  fi
+  if ! printf '%s\n' "$directives" | grep -Eqi '^[[:space:]]*proxy_set_header[[:space:]]+X-Forwarded-For[[:space:]]+'; then
+    problems+='/api/bot-dl/ 缺少 X-Forwarded-For 透传（客户端 IP 限流会失真）'$'\n'
+  fi
+  if ! printf '%s\n' "$directives" | grep -Eqi '^[[:space:]]*proxy_set_header[[:space:]]+X-Forwarded-Proto[[:space:]]+'; then
+    problems+='/api/bot-dl/ 缺少 X-Forwarded-Proto 透传（HTTPS 判定会失真）'$'\n'
   fi
   if printf '%s\n' "$directives" | grep -Eq 'proxy_set_header[[:space:]]+Range[[:space:]]+""'; then
     problems+='/api/bot-dl/ 显式清空了 Range 请求头（会破坏断点续传）'$'\n'

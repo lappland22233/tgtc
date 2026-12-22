@@ -1,11 +1,5 @@
 <template>
   <div class="bot-usage-page">
-    <div class="page-header">
-      <h1>Bot 使用</h1>
-      <router-link to="/admin/bot-operations">打开 Bot 收件管理</router-link>
-      <p>Telegram Bot 收到文件、直链下载量、去重用户与带宽消耗（收到文件来自直链签发记录，下载来自访问日志）</p>
-    </div>
-
     <!-- Time Range Selector -->
     <div class="toolbar">
       <t-radio-group v-model="timeRange" variant="default-filled" @change="fetchData">

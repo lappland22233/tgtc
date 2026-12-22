@@ -352,9 +352,27 @@ export class FileCacheService implements OnApplicationShutdown {
     return this.taskRetentionMs;
   }
 
+  get downloadMaxActiveTasksPerUser(): number {
+    return this.resources.getConfig().maxActiveTasksPerUser;
+  }
+
+  get downloadMaxBatchFiles(): number {
+    return this.resources.getConfig().maxBatchFiles;
+  }
+
   /** 当前是否处于无缓存模式 */
   isNoCacheMode(): boolean {
     return this.noCacheMode;
+  }
+
+  /** 申请流式响应容量租约（所有下载/媒体/分享/Bot 出口共用的三层硬上限） */
+  acquireStreamLease(input: {
+    ownerKey?: string;
+    ip?: string;
+    enforcePerIp?: boolean;
+    kind?: 'cached' | 'follower' | 'build' | 'spool' | 'direct' | 'media';
+  }) {
+    return this.resources.acquireStreamLease(input);
   }
 
   /** 下载是否应优先尝试 Premium 用户账号（MTProto）回源 */
@@ -373,6 +391,8 @@ export class FileCacheService implements OnApplicationShutdown {
         spoolGraceStr, directWindowStr, directWaitStr, taskRetentionStr,
         upstreamQueuePolicyStr, volumePeerReserveStr, preferUserAccountStr,
         userStreamMaxConcurrencyStr, userFailureCooldownStr,
+        maxActiveStreamsStr, maxActiveStreamsPerUserStr, maxActiveStreamsPerIpStr,
+        maxActiveTasksPerUserStr, maxBatchFilesStr,
       ] = await Promise.all([
         this.configCache.get(CACHE_CONFIG_KEYS.MAX_SIZE_GB, CACHE_CONFIG_DEFAULTS[CACHE_CONFIG_KEYS.MAX_SIZE_GB]),
         this.configCache.get(CACHE_CONFIG_KEYS.MIN_FREE_DISK_GB, CACHE_CONFIG_DEFAULTS[CACHE_CONFIG_KEYS.MIN_FREE_DISK_GB]),
@@ -391,6 +411,11 @@ export class FileCacheService implements OnApplicationShutdown {
         this.configCache.get(d.PREFER_USER_ACCOUNT, dd[d.PREFER_USER_ACCOUNT]),
         this.configCache.get(d.USER_STREAM_MAX_CONCURRENCY, dd[d.USER_STREAM_MAX_CONCURRENCY]),
         this.configCache.get(d.USER_FAILURE_COOLDOWN_SECONDS, dd[d.USER_FAILURE_COOLDOWN_SECONDS]),
+        this.configCache.get(d.MAX_ACTIVE_STREAMS, dd[d.MAX_ACTIVE_STREAMS]),
+        this.configCache.get(d.MAX_ACTIVE_STREAMS_PER_USER, dd[d.MAX_ACTIVE_STREAMS_PER_USER]),
+        this.configCache.get(d.MAX_ACTIVE_STREAMS_PER_IP, dd[d.MAX_ACTIVE_STREAMS_PER_IP]),
+        this.configCache.get(d.MAX_ACTIVE_TASKS_PER_USER, dd[d.MAX_ACTIVE_TASKS_PER_USER]),
+        this.configCache.get(d.MAX_BATCH_FILES, dd[d.MAX_BATCH_FILES]),
       ]);
       this.maxCacheSizeBytes = Math.max(1, parseInt(maxSizeStr) || 10) * 1024 * 1024 * 1024;
       this.minFreeDiskBytes = Math.max(0.5, parseFloat(minFreeStr) || 1) * 1024 * 1024 * 1024;
@@ -421,6 +446,17 @@ export class FileCacheService implements OnApplicationShutdown {
         d.USER_FAILURE_COOLDOWN_SECONDS,
         userFailureCooldownStr,
       ) * 1000;
+      const maxActiveStreams = Math.floor(normalizeDownloadConfigNumber(d.MAX_ACTIVE_STREAMS, maxActiveStreamsStr));
+      const maxActiveStreamsPerUser = Math.floor(
+        normalizeDownloadConfigNumber(d.MAX_ACTIVE_STREAMS_PER_USER, maxActiveStreamsPerUserStr),
+      );
+      const maxActiveStreamsPerIp = Math.floor(
+        normalizeDownloadConfigNumber(d.MAX_ACTIVE_STREAMS_PER_IP, maxActiveStreamsPerIpStr),
+      );
+      const maxActiveTasksPerUser = Math.floor(
+        normalizeDownloadConfigNumber(d.MAX_ACTIVE_TASKS_PER_USER, maxActiveTasksPerUserStr),
+      );
+      const maxBatchFiles = Math.floor(normalizeDownloadConfigNumber(d.MAX_BATCH_FILES, maxBatchFilesStr));
       this.resources.configure({
         minFreeBytes: this.minFreeDiskBytes,
         maxReservedBytes: maxReservedGb > 0 ? maxReservedGb * 1024 * 1024 * 1024 : 0,
@@ -435,6 +471,11 @@ export class FileCacheService implements OnApplicationShutdown {
         upstreamQueuePolicy,
         userStreamMaxConcurrency,
         userFailureCooldownMs,
+        maxActiveStreams,
+        maxActiveStreamsPerUser,
+        maxActiveStreamsPerIp,
+        maxActiveTasksPerUser,
+        maxBatchFiles,
       });
 
       // 无缓存模式翻转：false → true 时中止所有进行中的缓存构建
@@ -465,8 +506,8 @@ export class FileCacheService implements OnApplicationShutdown {
         `, user 账号并发上限 ${userStreamMaxConcurrency}, 瞬时失败冷却 ${userFailureCooldownMs / 1000}s`,
       );
       if (!prevNoCacheMode && this.noCacheMode) {
-        this.logger.warn('无缓存模式已启用：中止所有进行中的缓存构建，后续下载实时回源直通');
-        this.sessionCoordinator.abortAllBuildSessions();
+        // 热切换只影响后续请求；在途 build 继续完成，避免一次配置变更同时中断全部用户。
+        this.logger.warn('无缓存模式已启用：仅影响后续下载，已开始的缓存构建继续完成');
       }
     } catch (err) {
       this.logger.warn(`加载缓存配置失败，使用默认值: ${(err as Error).message}`);

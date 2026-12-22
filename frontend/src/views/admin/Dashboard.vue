@@ -1,9 +1,6 @@
 <template>
   <div>
-    <div class="page-header">
-      <h1>管理后台</h1>
-      <p>系统运行概览和数据统计</p>
-    </div>
+    <WorkspacePageHeader title="管理后台" subtitle="系统运行概览和数据统计" />
 
     <div class="stats-grid">
       <div class="stat-card">

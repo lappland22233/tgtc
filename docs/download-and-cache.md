@@ -142,14 +142,14 @@ curl -C - -OJ "https://your-domain.example/api/bot-dl/<token>"
 
 为避免代理侧再次放大占用、破坏 Range/`206` 语义或最先断开长传输：
 
-- **模板**：`scripts/release/nginx-download.conf.template`（`/api/bot-dl/` 与 `/api/s/` 直通片段）——`proxy_buffering off`、`proxy_request_buffering off`、`proxy_cache off`、`proxy_max_temp_file_size 0`、`gzip off`、`proxy_read_timeout 210s`、不设固定总时长、Range/`If-Range` 透传、`map $uri $tgtc_redacted_uri` 日志脱敏、代理临时目录声明与容量告警清单。
-- **部署自检**：`scripts/release/check-download-proxy.sh`——静态校验 Nginx 下载 location + 真实 HTTP 探针（`206` / `Content-Range` / `Accept-Ranges` / 强 `ETag` + `If-Range` 不匹配回 `200` + 磁盘余量阈值）；配套回归测试 `scripts/release/tests/check-download-proxy.test.sh`（16 用例）。
+- **模板**：`scripts/release/nginx-download.conf.template`（覆盖 `/api/bot-dl/`、`/api/s/`、公开媒体、`/media/` 与站内单文件下载/预览等流式出口的直通段，以及 CDN + Nginx 的 H3/H2 回源边界）——`proxy_buffering off`、`proxy_request_buffering off`、`proxy_cache off`、`proxy_max_temp_file_size 0`、`gzip off`、`proxy_read_timeout 270s`、不设固定总时长、Range/`If-Range` 透传、显式 Host/X-Forwarded-For/X-Forwarded-Proto、`map $uri $tgtc_redacted_uri` 日志脱敏、代理临时目录声明与容量告警清单。公网到 CDN、CDN 到 Nginx 可按能力使用 H3/H2，Nginx 到本机 Node 保持 HTTP/1.1。
+- **部署自检**：`scripts/release/check-download-proxy.sh`——静态校验 Nginx 下载 location + 真实 HTTP 探针（`206` / `Content-Range` / `Accept-Ranges` / 强 `ETag` + `If-Range` 不匹配回 `200` + 磁盘余量阈值）；配套回归测试 `scripts/release/tests/check-download-proxy.test.sh`（21 用例）。
 - **生产 Nginx 不在本仓库**，本模板只是片段，**实际应用由运维执行**；部署后必须运行自检脚本验收。
 
 运维要点：
 
 - Bot API 统计端口默认关闭。需要统计时在其服务单元显式添加 `--http-stat-port`。开启后暴露的 stats 端点**必须自行限制为仅本机可访问**（绑定回环 / 防火墙 / 仅允许受控监控来源），不要直接暴露公网。
-- **4GiB 分卷场景**建议将 `FILE_DOWNLOAD_DIRECT_WAIT_SECONDS` 上调到 `180`（仍须小于 Nginx `proxy_read_timeout` `210s`）。
+- **4GiB 分卷场景**建议将 `FILE_DOWNLOAD_DIRECT_WAIT_SECONDS` 上调到 `180`（仍须小于 Nginx `proxy_read_timeout` `270s`）。
 - 源码部署请在 Bot API 的 systemd 单元中显式配置首字节 `120s`、空闲 `120s`、最大连接 `100`、最大文件 `0`（不限）、workdir 清理阈值 `20GiB`/目标 `15GiB`/间隔 `3600s`/TTL `86400s`/最低余量 `1GiB`/未知大小余量 `512MiB` 与 `--temp-dir`。
 
 

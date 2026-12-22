@@ -100,6 +100,10 @@ export function isRedirectInProgress(): boolean {
   return isRedirecting;
 }
 
+function isSharePublicPage(): boolean {
+  return typeof window !== 'undefined' && /^\/s(?:\/|$)/.test(window.location.pathname);
+}
+
 // 恢复 redirect 状态（登录成功后调用）
 export function clearRedirectState() {
   resetRedirectState();
@@ -188,6 +192,9 @@ client.interceptors.response.use(
     // （登录态失效被 WAF 拦截是最常见的场景）。若让它先被归类为「CDN 代理层错误」，
     // 下面这段登录重定向就永远走不到，用户会卡在一个无法恢复的报错上。
     if (status === 401) {
+      const requestUrl = error.config?.url || '';
+      // 公开分享域 401 只表示分享密码凭据失效，由分享页切回密码验证，绝不跳登录页。
+      if (/^\/s\//.test(requestUrl) || isSharePublicPage()) return Promise.reject(error);
       if (!isAuthPage() && !isRedirecting) {
         startRedirect();
       }

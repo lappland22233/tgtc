@@ -1,10 +1,5 @@
 <template>
   <div class="file-type-page">
-    <div class="page-header">
-      <h1>文件类型</h1>
-      <p>文件类型分布统计与容量分析</p>
-    </div>
-
     <!-- Time Range Selector -->
     <div class="toolbar">
       <t-radio-group v-model="timeRange" variant="default-filled" @change="fetchData">

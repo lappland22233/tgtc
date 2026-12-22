@@ -1,26 +1,25 @@
 # ---------------------------------------------------------------------------
-# TGTC 下载端点反向代理模板（生产 Nginx）
+# TGTC 反向代理模板（CDN + Nginx，公网优先 H3/H2，回源 Node 保持 H1.1）
 #
-# 背景：text.lappland.top 4GiB 分卷下载事件中，代理侧隐藏占用了约 3G 临时文件，
-# 并且 Range/If-Range 与 206 语义缺乏保障。本模板的目标是让下载响应**直通**：
-#   - 不缓冲、不缓存、不落盘（proxy_max_temp_file_size 0）；
-#   - 不改写、不剥离 ETag / Accept-Ranges / Content-Range；
-#   - 超时层级大于后端 Node 空闲超时，且**不设置固定总时长**（否则长传输必被截断）；
-#   - 访问日志不落完整下载 Token（应用侧已脱敏，代理侧用下面的 map 兜底）。
+# 目标：
+#   - 客户端到 CDN、CDN 到 Nginx 按实际能力优先 HTTP/3，其次 HTTP/2、HTTP/1.1；
+#   - Nginx 到本机 Nest/Express 始终 HTTP/1.1（应用不监听 TLS/QUIC）；
+#   - 所有流式下载直通：不缓冲/不缓存/不落盘，透传 Range/If-Range/ETag/结构化错误；
+#   - 超时层级严格大于 Node 空闲超时（默认 240s），不设置固定总时长；
+#   - 代理访问日志不落完整 Bot/分享 Token。
 #
 # 用法：
-#   1) 把 `http 段` 片段放到 http{} 内（map 只允许在 http 上下文）；
-#   2) 把 `server 段` 片段放到目标站点的 server{} 内；
-#   3) 替换 __UPSTREAM__ / __LOG_DIR__（其余保持默认）；
-#   4) 部署后执行 scripts/release/check-download-proxy.sh 做自检。
+#   1) 将 http 段放入 http{}（map 只能在 http 上下文）；
+#   2) 将流式 location 段放入目标 HTTPS server{}；
+#   3) 需要 Nginx 直连 QUIC 时，按实际 Nginx 版本/模块启用下方 HTTPS server 参考；
+#   4) 替换 __UPSTREAM__ / __LOG_DIR__ / __DOMAIN__ / 证书路径与可信 CDN 网段；
+#   5) 部署后执行 scripts/release/check-download-proxy.sh 验收。
 #
-# 注意：本仓库不包含生产 Nginx 配置，本文件只是模板；实际应用由运维执行。
+# 注意：本文件只是模板，生产应用由运维执行。
 # ---------------------------------------------------------------------------
 
 
 # ============================ http 段（放在 http{} 内） ============================
-# 凭据路径脱敏：/api/bot-dl/<token> 与 /api/s/<分享token> 的路径段本身就是凭据，
-# 不得以明文进入 Nginx 访问日志。
 map $uri $tgtc_redacted_uri {
     default                     $uri;
     "~^/api/bot-dl/"            "/api/bot-dl/[REDACTED]";
@@ -32,68 +31,191 @@ log_format tgtc_download '$remote_addr - $remote_user [$time_local] '
                          '$status $body_bytes_sent "$http_referer" "$http_user_agent" '
                          'rt=$request_time urt=$upstream_response_time';
 
-# 显式声明代理临时目录，便于监控其所在卷（即使本端点为直通，仍需可见性）。
+# 显式声明代理临时目录，便于监控其所在卷。
 # proxy_temp_path /var/lib/nginx/tmp/proxy 1 2;
 # client_body_temp_path /var/lib/nginx/tmp/client_body 1 2;
 
 
-# ========================== server 段（放在 server{} 内） ==========================
-# Bot 匿名直链：下载响应的唯一正确姿势是「直通」
+# ========================== 流式 location 段（放入 HTTPS server{}） ==========================
+# 这些 location 统一使用：无缓冲、无缓存、无临时文件落盘、关闭 gzip、透传 Range 头，
+# proxy_read_timeout 必须大于 Node HTTP_IDLE_TIMEOUT_SECONDS*1000（默认 240s）。
+# 注意：location 内显式写 proxy_set_header 后不会再继承 server 级配置，必须每块写全。
+
+# Bot 匿名直链
 location ^~ /api/bot-dl/ {
     proxy_pass __UPSTREAM__;
     proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
 
-    # 关键三项：关闭响应缓冲、关闭代理缓存、禁止完整响应落临时文件
     proxy_buffering off;
     proxy_request_buffering off;
     proxy_cache off;
     proxy_max_temp_file_size 0;
-
-    # 不要改写或剥离断点续传相关头：
-    #   - Range / If-Range 默认整包透传，**禁止**写 `proxy_set_header Range "";`
-    #   - ETag / Accept-Ranges / Content-Range 默认透传，**禁止**用 proxy_hide_header 隐藏
-    #   - gzip 会移除 ETag，此处显式关闭
     gzip off;
     proxy_redirect off;
+    proxy_next_upstream off;
 
-    # 超时分层：必须大于后端 Node 空闲超时（HTTP_IDLE_TIMEOUT_SECONDS，默认 180s）。
-    # 不要设置固定总时长（如 proxy_read_timeout 过小会把 4GiB 长传输直接截断）。
+    # 禁止写 proxy_set_header Range ""，禁止隐藏 ETag/Accept-Ranges/Content-Range。
     proxy_connect_timeout 10s;
-    proxy_send_timeout 180s;
-    proxy_read_timeout 210s;
-
-    # 下载端点是 GET，无请求体；保持极小上限避免被当作上传通道
+    proxy_send_timeout 240s;
+    proxy_read_timeout 270s;
     client_max_body_size 1m;
 
     access_log __LOG_DIR__/bot-dl.access.log tgtc_download;
 }
 
-# 分享下载路径同样需要直通与脱敏（如站点启用了 /api/s/ 下载）
+# 分享下载 / 预览 / 媒体流（路径含分享 token，访问日志已脱敏）
 location ^~ /api/s/ {
     proxy_pass __UPSTREAM__;
     proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
     proxy_buffering off;
     proxy_request_buffering off;
     proxy_cache off;
     proxy_max_temp_file_size 0;
     gzip off;
     proxy_redirect off;
+    proxy_next_upstream off;
     proxy_connect_timeout 10s;
-    proxy_send_timeout 180s;
-    proxy_read_timeout 210s;
+    proxy_send_timeout 240s;
+    proxy_read_timeout 270s;
     client_max_body_size 1m;
+
     access_log __LOG_DIR__/share.access.log tgtc_download;
 }
 
-# frame-ancestors 只能由 HTTP 响应头下发（meta CSP 不支持该指令），请在 server{} 级配置：
-#   add_header Content-Security-Policy "frame-ancestors 'none';" always;
+# 公开媒体与媒体票据（/api/files/media/:id、/api/files/media-ticket、公开媒体 Range）
+location ^~ /api/files/media {
+    proxy_pass __UPSTREAM__;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
 
-# 反向检查清单（部署后由 check-download-proxy.sh 自动校验）：
-#   [ ] /api/bot-dl/ 内存在 `proxy_buffering off`
-#   [ ] 存在 `proxy_max_temp_file_size 0`
-#   [ ] 未启用 `proxy_cache <zone>`（仅允许 `proxy_cache off`）
-#   [ ] `proxy_read_timeout` >= 200s 且未设置固定总时长
-#   [ ] Range 请求返回 206 且带 Content-Range / Accept-Ranges / ETag
-#   [ ] If-Range 不匹配时返回完整 200（不返回 206）
-#   [ ] 访问日志使用 $tgtc_redacted_uri（不落完整下载 Token）
-#   [ ] proxy_temp_path 所在卷有容量告警（空闲 < 10GiB 告警）
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_cache off;
+    proxy_max_temp_file_size 0;
+    gzip off;
+    proxy_redirect off;
+    proxy_next_upstream off;
+    proxy_connect_timeout 10s;
+    proxy_send_timeout 240s;
+    proxy_read_timeout 270s;
+    client_max_body_size 1m;
+
+    access_log __LOG_DIR__/share.access.log tgtc_download;
+}
+
+# /media/* 与 /files/public/* 在 Nest 内部重写到流式端点，同样不能走默认缓冲。
+location ^~ /media/ {
+    proxy_pass __UPSTREAM__;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_cache off;
+    proxy_max_temp_file_size 0;
+    gzip off;
+    proxy_redirect off;
+    proxy_next_upstream off;
+    proxy_connect_timeout 10s;
+    proxy_send_timeout 240s;
+    proxy_read_timeout 270s;
+    client_max_body_size 1m;
+}
+
+# 站内文件下载与预览：只匹配单文件流式路径，不误伤 /download-tasks 等 JSON API。
+location ~ ^/api/files/[^/]+/(download|preview)$ {
+    proxy_pass __UPSTREAM__;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_cache off;
+    proxy_max_temp_file_size 0;
+    gzip off;
+    proxy_redirect off;
+    proxy_next_upstream off;
+    proxy_connect_timeout 10s;
+    proxy_send_timeout 240s;
+    proxy_read_timeout 270s;
+    client_max_body_size 1m;
+}
+
+# 其余 /api/、静态资源与上传由常规 location 反向代理到同一 __UPSTREAM__；
+# 常规 location 不要开启 proxy_cache，上传需按业务上限单独配置 client_max_body_size。
+# 若前端使用 WebSocket/Engine.IO（当前告警走 REST 轮询），WebSocket 仍是 TCP 上的
+# HTTP/1.1 Upgrade，需要独立 location 转发 Upgrade/Connection，不能由 H3 代替。
+
+
+# ========================== HTTPS / H2 / H3 server 参考（按需启用） ==========================
+# 仅当 `nginx -V` 确认 --with-http_v3_module 且 TLS 库支持 QUIC 时启用 QUIC 监听。
+# 旧版 Nginx 可能使用 `listen 443 ssl http2;` / `listen 443 quic;` 写法，按现网版本调整。
+# 0-RTT 初始关闭，避免非安全方法被 early data 重放；确认安全后再单独评估。
+#
+# server {
+#     listen 443 ssl;
+#     http2 on;
+#     listen 443 quic reuseport;
+#     http3 on;
+#     server_name __DOMAIN__;
+#
+#     ssl_certificate     __CERT_FULLCHAIN__;
+#     ssl_certificate_key __CERT_PRIVATE_KEY__;
+#     ssl_protocols TLSv1.2 TLSv1.3;
+#     ssl_early_data off;
+#
+#     # 由 CDN 回源时，只信任 CDN 回源网段发来的真实 IP 头；不要信任任意来源。
+#     # set_real_ip_from __CDN_TRUSTED_CIDR__;
+#     # real_ip_header X-Forwarded-For;
+#     # real_ip_recursive on;
+#
+#     # 客户端直连源站时通告 H3；CDN 场景由 CDN 管理客户端侧 Alt-Svc。
+#     # 源站 Alt-Svc 不能让不支持回源 H3 的 CDN 自动改用 QUIC。
+#     add_header Alt-Svc 'h3=":443"; ma=300' always;
+#     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+#
+#     # 常规代理：Nginx → Node 保持 H1.1
+#     location / {
+#         proxy_pass __UPSTREAM__;
+#         proxy_http_version 1.1;
+#         proxy_set_header Host $host;
+#         proxy_set_header X-Real-IP $remote_addr;
+#         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+#         proxy_set_header X-Forwarded-Proto $scheme;
+#     }
+#
+#     # 将上方“流式 location 段”粘贴到这里。
+# }
+#
+# CDN 配置要点：客户端开 H2/H3；回源优先 H3，能力不足时固定 H2；下载关闭缓存/缓冲/
+# 压缩改写，透传 206/416/If-Range/Retry-After/X-Tgtc-Error-Code，响应开始后不自动重试。
+# Nginx limit_conn 只能限制连接数，不能限制 H2/H3 复用连接上的并发流；并发流由应用层
+# 活跃流三层租约控制（全局 / 用户 / 匿名 IP）。
+
+
+# 反向检查清单（check-download-proxy.sh 自动校验静态规则与真实探针）：
+#   [ ] CDN 到 Nginx 回源协议已确认，TCP 443 保留 H2/H1.1，UDP 443 按能力开启 QUIC
+#   [ ] 全部流式 location 关闭 proxy_buffering/proxy_cache/临时文件与 gzip
+#   [ ] proxy_read_timeout 270s > Node HTTP_IDLE_TIMEOUT_SECONDS=240s，未设置固定总时长
+#   [ ] Range/If-Range 透传，206/416/If-Range 语义正确，错误头保留
+#   [ ] Host/X-Forwarded-For/X-Forwarded-Proto 显式转给 Node，真实 IP 限流不误伤
+#   [ ] 访问日志使用 $tgtc_redacted_uri，不落完整 Bot/分享 Token
+#   [ ] 代理临时卷、缓存卷、TDLib workdir 有容量告警

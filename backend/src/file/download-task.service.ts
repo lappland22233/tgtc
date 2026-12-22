@@ -1,7 +1,7 @@
-import { Injectable, Logger, NotFoundException, OnApplicationShutdown, OnModuleInit, Optional } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, OnApplicationShutdown, OnModuleInit, Optional } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
-import { LessThan, Repository } from 'typeorm';
+import { In, LessThan, Repository } from 'typeorm';
 import { randomUUID } from 'crypto';
 import { FileCacheService } from './file-cache.service';
 import { DownloadTask } from '../common/entities/download-task.entity';
@@ -33,7 +33,7 @@ import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
  * - 任务状态以内存为权威（与仓库"只支持单后端实例"的约束一致），同时落库一份最终状态：
  *   重启时把遗留的非终态任务标记为过期，避免前端拿旧 taskId 无限轮询；过期记录定时清理。
  */
-export type DownloadTaskStatus = 'queued' | 'streamable' | 'cancelled' | 'expired';
+export type DownloadTaskStatus = 'pending' | 'queued' | 'streamable' | 'cancelled' | 'expired';
 
 /** 传输模式：走正式缓存/临时暂存，或结构性不可行时的有界直通 */
 export type DownloadTaskMode = 'cache' | 'direct';
@@ -108,6 +108,21 @@ interface DownloadTaskRecord {
   handedOff?: boolean;
   /** 异步排队申请预约进行中，避免创建/轮询重复入队 */
   reservationPending?: boolean;
+  /** 所属延迟批次（仅进程内调度，不落库） */
+  batchId?: string;
+}
+
+interface DeferredBatchRecord {
+  id: string;
+  ownerKey: string;
+  taskIds: Set<string>;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface DeferredBatchCreateResult {
+  batchId: string;
+  views: DownloadTaskView[];
 }
 
 /** 任务状态过期检查间隔（同时回收过期记录） */
@@ -121,6 +136,8 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
   private readonly tasks = new Map<string, DownloadTaskRecord>();
   /** 票据索引：ticket → taskId（原子消费时立即删除） */
   private readonly ticketIndex = new Map<string, string>();
+  /** pending 批次：同一 owner 仅允许一个仍有未激活任务的批次 */
+  private readonly pendingBatches = new Map<string, DeferredBatchRecord>();
   private stopPeriodic: (() => void) | null = null;
 
   constructor(
@@ -143,7 +160,7 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
     if (!this.taskRepository) return;
     try {
       const result = await this.taskRepository.update(
-        { status: 'queued' },
+        { status: In(['pending', 'queued', 'streamable']) },
         { status: 'expired', errorCode: 'DOWNLOAD_TASK_EXPIRED' },
       );
       const stale = result.affected ?? 0;
@@ -177,48 +194,13 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
    * - 其余 → 进入真实 FIFO 队列等待预约（异步），状态查询仍走只读探测。
    */
   create(input: CreateDownloadTaskInput): DownloadTaskView {
+    const reusable = this.findReusableActiveTask(input.ownerKey, input.fileId, input.contentVersion);
+    if (reusable) return this.toView(reusable);
+    this.assertActiveTaskCapacity(input.ownerKey);
     const now = Date.now();
-    const retentionMs = this.fileCacheService.downloadTaskRetentionMs;
-    const record: DownloadTaskRecord = {
-      id: randomUUID(),
-      ownerKey: input.ownerKey,
-      fileId: input.fileId,
-      contentVersion: input.contentVersion,
-      expectedSize: input.expectedSize,
-      downloadUrl: input.downloadUrl,
-      countsTowardCache: input.countsTowardCache,
-      status: 'queued',
-      createdAt: now,
-      updatedAt: now,
-      expiresAt: now + retentionMs,
-      abortController: new AbortController(),
-    };
+    const record = this.newRecord(input, 'queued', now + this.fileCacheService.downloadTaskRetentionMs);
     this.tasks.set(record.id, record);
-    this.evaluate(record);
-
-    if (record.reservation) {
-      // evaluate 已在探测放行时同步持有预约并签发票据
-    } else if (record.status === 'streamable' && !record.mode) {
-      // 缓存命中：无需新增磁盘占用，但仍签发票据以便正文请求走同一交接路径
-      const granted = this.tryHoldReservationNow(record);
-      if (granted) {
-        record.reservation = granted;
-        this.issueTicket(record);
-        record.message = '已为该任务预留磁盘空间，正在开始下载';
-      } else {
-        // 探测与授予之间存在竞态（并发抢占/磁盘刚被占满）：不能把任务留在 streamable——
-        // 那样它既没有预约也没有票据，正文请求会拿不到资源且没有任何重试路径。
-        record.status = 'queued';
-        record.queueReason = 'server_load';
-        record.message = '正在排队等待磁盘资源，请稍候';
-        this.startAcquire(record);
-      }
-    } else if (record.status === 'queued') {
-      // 需要等待：以真实队列等待预约（等待期间仍可由用户取消）
-      this.startAcquire(record);
-    }
-
-    this.persistIfChanged(record);
+    this.beginActivation(record);
     this.logger.debug(
       `下载任务创建: ${record.id} file=${record.fileId} status=${record.status}` +
       `${record.queueReason ? ` reason=${record.queueReason}` : ''}`,
@@ -226,7 +208,165 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
     return this.toView(record);
   }
 
-  /** 查询任务状态（每次查询都重新评估队列情况） */
+  /**
+   * 批量创建延迟任务：pending 不占资源、不探测队列，只有 activate 才推进。
+   * 同一 owner 只允许一个仍有 pending 项的批次，避免用无成本空任务耗尽内存。
+   */
+  createDeferredBatch(inputs: CreateDownloadTaskInput[], expiresAt?: number): DeferredBatchCreateResult {
+    const ownerKey = inputs[0]?.ownerKey;
+    if (!ownerKey) throw new BadRequestException('批量下载至少需要一个文件');
+    if (inputs.some(input => input.ownerKey !== ownerKey)) {
+      throw new BadRequestException('批量下载任务归属不一致');
+    }
+    if (this.hasPendingBatch(ownerKey)) {
+      throw new DownloadResourceException({
+        status: 429,
+        errorCode: DOWNLOAD_ERROR_CODES.SERVER_BUSY,
+        message: '已有一个批量下载正在准备，请等待其全部开始或取消后再发起新批次',
+        scope: 'global',
+        retryAfterMs: 5_000,
+      });
+    }
+    const maxFiles = this.fileCacheService.downloadMaxBatchFiles;
+    if (inputs.length > maxFiles) {
+      throw new BadRequestException(`单次批量下载最多 ${maxFiles} 个文件`);
+    }
+    const now = Date.now();
+    const retention = this.fileCacheService.downloadTaskRetentionMs;
+    const batchExpiresAt = Math.max(now + retention, expiresAt ?? 0);
+    const batchId = randomUUID();
+    const batch: DeferredBatchRecord = {
+      id: batchId,
+      ownerKey,
+      taskIds: new Set(),
+      createdAt: now,
+      expiresAt: batchExpiresAt,
+    };
+    const views: DownloadTaskView[] = [];
+    for (const input of inputs) {
+      const record = this.newRecord(input, 'pending', batchExpiresAt);
+      record.batchId = batchId;
+      batch.taskIds.add(record.id);
+      this.tasks.set(record.id, record);
+      this.persistIfChanged(record);
+      views.push(this.toView(record));
+    }
+    this.pendingBatches.set(batchId, batch);
+    return { batchId, views };
+  }
+
+  /** 显式激活前查询是否真的有待激活任务（供控制器只在 pending→active 时计限流）。 */
+  isPendingTask(taskId: string, ownerKey: string): boolean {
+    return this.requireOwned(taskId, ownerKey).status === 'pending';
+  }
+
+  /** 分享域激活/查询前需重新校验文件仍属于该分享；只暴露必要的文件绑定信息。 */
+  getTaskFileInfo(taskId: string, ownerKey: string): { fileId: string; contentVersion?: string | number } {
+    const record = this.requireOwned(taskId, ownerKey);
+    return { fileId: record.fileId, contentVersion: record.contentVersion };
+  }
+
+  /** 显式激活 pending 任务；已激活/终态幂等返回现状，不重复计费。 */
+  activate(taskId: string, ownerKey: string): DownloadTaskView {
+    const record = this.requireOwned(taskId, ownerKey);
+    if (record.status !== 'pending') return this.toView(record);
+    if (Date.now() > record.expiresAt) {
+      this.evaluate(record);
+      this.persistIfChanged(record);
+      return this.toView(record);
+    }
+    this.assertActiveTaskCapacity(ownerKey, record.id);
+    this.beginActivation(record);
+    return this.toView(record);
+  }
+
+  private newRecord(input: CreateDownloadTaskInput, status: DownloadTaskStatus, expiresAt: number): DownloadTaskRecord {
+    const now = Date.now();
+    return {
+      id: randomUUID(),
+      ownerKey: input.ownerKey,
+      fileId: input.fileId,
+      contentVersion: input.contentVersion,
+      expectedSize: input.expectedSize,
+      downloadUrl: input.downloadUrl,
+      countsTowardCache: input.countsTowardCache,
+      status,
+      createdAt: now,
+      updatedAt: now,
+      expiresAt,
+      abortController: new AbortController(),
+    };
+  }
+
+  private beginActivation(record: DownloadTaskRecord): void {
+    if (record.status === 'pending') {
+      record.status = 'queued';
+      this.removePendingFromBatch(record);
+    }
+    this.evaluate(record);
+    if (record.status === 'queued') this.startAcquire(record);
+    this.persistIfChanged(record);
+  }
+
+  private findReusableActiveTask(
+    ownerKey: string,
+    fileId: string,
+    contentVersion?: string | number,
+  ): DownloadTaskRecord | undefined {
+    for (const record of this.tasks.values()) {
+      if (
+        record.ownerKey === ownerKey
+        && record.fileId === fileId
+        && record.contentVersion === contentVersion
+        && (record.status === 'queued' || record.status === 'streamable')
+        && !record.handedOff
+      ) {
+        return record;
+      }
+    }
+    return undefined;
+  }
+
+  private assertActiveTaskCapacity(ownerKey: string, allowTaskId?: string): void {
+    const limit = this.fileCacheService.downloadMaxActiveTasksPerUser;
+    let active = 0;
+    for (const record of this.tasks.values()) {
+      if (
+        record.id !== allowTaskId
+        && record.ownerKey === ownerKey
+        && (record.status === 'queued' || record.status === 'streamable')
+        && !record.handedOff
+      ) {
+        active += 1;
+      }
+    }
+    if (active >= limit) {
+      throw new DownloadResourceException({
+        status: 429,
+        errorCode: DOWNLOAD_ERROR_CODES.STREAM_CAPACITY_EXCEEDED,
+        message: `当前账号同时准备的下载任务过多（上限 ${limit}），请稍后重试`,
+        scope: 'global',
+        retryAfterMs: 5_000,
+      });
+    }
+  }
+
+  private hasPendingBatch(ownerKey: string): boolean {
+    for (const batch of this.pendingBatches.values()) {
+      if (batch.ownerKey === ownerKey && batch.taskIds.size > 0) return true;
+    }
+    return false;
+  }
+
+  private removePendingFromBatch(record: DownloadTaskRecord): void {
+    if (!record.batchId) return;
+    const batch = this.pendingBatches.get(record.batchId);
+    if (!batch) return;
+    batch.taskIds.delete(record.id);
+    if (batch.taskIds.size === 0) this.pendingBatches.delete(batch.id);
+  }
+
+  /** 查询任务状态（pending 不自动激活；其余每次查询都重新评估队列情况） */
   refresh(taskId: string, ownerKey: string): DownloadTaskView {
     const record = this.requireOwned(taskId, ownerKey);
     this.evaluate(record);
@@ -239,8 +379,9 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
     const record = this.requireOwned(taskId, ownerKey);
     // 预约已交接给正文请求：该次传输已开始，取消不再生效（避免中途砍掉下载）
     if (record.handedOff) return this.toView(record);
-    if (record.status === 'queued' || record.status === 'streamable') {
+    if (record.status === 'pending' || record.status === 'queued' || record.status === 'streamable') {
       this.releaseResources(record, '用户取消');
+      if (record.status === 'pending') this.removePendingFromBatch(record);
       record.status = 'cancelled';
       record.message = '下载任务已取消';
       record.queueReason = undefined;
@@ -255,16 +396,14 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
   /**
    * 原子消费一次性票据（正文 GET 携带 `?taskTicket=` 时调用）。
    *
-   * 校验归属/文件/有效期后，把任务持有的磁盘预约交接给同会话的正文请求，
-   * 使其 `reserve()` 直接采用、不再重新排队。票据单次有效：无论成功与否都会失效。
+   * 票据同时代表“已结算的一次正文授权”和可选的预约交接：缓存命中/direct 没有预约
+   * 也必须验票成功并标记 handedOff；有预约时沿用原 handOffToSession。单次有效。
    */
   consumeTicket(ticket: string, ownerKey: string, fileId: string): boolean {
     if (!ticket) return false;
     const taskId = this.ticketIndex.get(ticket);
     if (!taskId) return false;
-    // 立刻失效，避免并发重放
     this.ticketIndex.delete(ticket);
-
     const record = this.tasks.get(taskId);
     if (!record) return false;
     const matches = record.ticket === ticket;
@@ -272,17 +411,28 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
     record.ticket = undefined;
     record.ticketExpiresAt = undefined;
     if (!matches || record.ownerKey !== ownerKey || record.fileId !== fileId) return false;
-    // 票据过期后不得再消费：此时预约已被 evaluate() 释放，采用会导致「交接了不存在的资源」
-    if (ticketExpiresAt !== undefined && Date.now() > ticketExpiresAt) return false;
-    if (!record.reservation || !record.reservation.active) return false;
+    if (ticketExpiresAt !== undefined && Date.now() > ticketExpiresAt) {
+      if (!record.handedOff && !record.reservation) {
+        record.status = 'expired';
+        record.errorCode = 'DOWNLOAD_TASK_EXPIRED';
+        record.message = '下载授权已过期，请重新发起下载';
+        record.updatedAt = Date.now();
+        this.persistIfChanged(record);
+      }
+      return false;
+    }
+    if (record.handedOff || record.status !== 'streamable') return false;
 
     const reservation = record.reservation;
     record.reservation = undefined;
     record.handedOff = true;
     record.updatedAt = Date.now();
     record.message = '资源已交给下载请求，正在传输';
-    this.fileCacheService.handOffDownloadReservation(record.fileId, record.contentVersion, reservation);
-    this.logger.debug(`下载任务票据已消费并交接预约: ${record.id} file=${record.fileId}`);
+    if (reservation?.active) {
+      this.fileCacheService.handOffDownloadReservation(record.fileId, record.contentVersion, reservation);
+    }
+    this.persistIfChanged(record);
+    this.logger.debug(`下载任务票据已消费: ${record.id} file=${record.fileId} reservation=${Boolean(reservation)}`);
     return true;
   }
 
@@ -305,13 +455,14 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
     this.stopPeriodic = null;
     // 关闭时释放全部持有的预约（含等待中的排队项），避免预约与上游租约残留
     for (const record of this.tasks.values()) {
-      if (record.status === 'queued') {
+      if (record.status === 'queued' || record.status === 'pending') {
         record.message = '服务正在重启，下载任务已取消，请稍后重试';
       }
       this.releaseResources(record, '服务关闭');
-      if (record.status === 'queued') record.status = 'cancelled';
+      if (record.status === 'queued' || record.status === 'pending') record.status = 'cancelled';
     }
     this.tasks.clear();
+    this.pendingBatches.clear();
     this.ticketIndex.clear();
     // 回收交接池中尚未被采用的预约
     this.fileCacheService.purgeExpiredDownloadReservations();
@@ -378,6 +529,7 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
       if (this.isStructuralRejection(error)) {
         record.mode = 'direct';
         this.markStreamable(record, '文件较大，将以直通方式下载（不占用本地缓存）');
+        this.ensureTicket(record);
         this.persistIfChanged(record);
         return;
       }
@@ -427,7 +579,9 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
     if (record.status === 'cancelled') return;
     record.updatedAt = Date.now();
     if (Date.now() > record.expiresAt) {
+      const wasPending = record.status === 'pending';
       this.releaseResources(record, '任务过期');
+      if (wasPending) this.removePendingFromBatch(record);
       record.status = 'expired';
       record.errorCode = 'DOWNLOAD_TASK_EXPIRED';
       record.message = '下载任务已过期，请重新发起下载';
@@ -436,32 +590,35 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
       record.retryAfterMs = undefined;
       return;
     }
+    // pending 只能由显式 activate 推进，查询状态绝不能偷偷预占资源。
+    if (record.status === 'pending') return;
 
-    // 票据过期但客户端始终未发起正文请求：立即释放预约并把任务放回排队。
-    // 否则单次 4GiB 预约会按 reservedPendingBytes 占用到任务保留期（默认 900s），
-    // 多个被放弃的任务足以挤占物理预算，逼迫其他大文件降级直通。
-    if (
-      record.reservation
-      && record.ticketExpiresAt !== undefined
-      && Date.now() > record.ticketExpiresAt
-    ) {
-      this.releaseResources(record, '票据超时未使用');
-      // releaseResources 会 abort 共享的 AbortController；若不重建，
-      // 后续 acquireReservation 拿到的是已 abort 的 signal，会立刻放弃排队，
-      // 任务将永远停在 queued 直到过期。
-      record.abortController = new AbortController();
-      record.status = 'queued';
-      record.message = '下载准备已超时，正在重新准备';
-      // 直接重新排队并返回：不能继续往下走到 probe 分支，
-      // 否则 probe.admitted 会把任务置为 streamable —— 既无预约也无票据。
-      this.startAcquire(record);
-      return;
+    // 票据过期但客户端始终未发起正文请求：有预约时释放并重新排队，避免大文件预约被占死。
+    const ticketExpired = record.ticketExpiresAt !== undefined && Date.now() > record.ticketExpiresAt;
+    if (ticketExpired) {
+      if (record.reservation) {
+        this.releaseResources(record, '票据超时未使用');
+        record.abortController = new AbortController();
+        record.status = 'queued';
+        record.message = '下载准备已超时，正在重新准备';
+        this.startAcquire(record);
+        return;
+      }
+      if (record.status === 'streamable' && !record.handedOff) {
+        // 缓存命中/direct 的票据只授权一次下载；过期后重新发起才能重新计费，绝不免费重签。
+        this.releaseResources(record, '票据超时未使用');
+        record.status = 'expired';
+        record.errorCode = 'DOWNLOAD_TASK_EXPIRED';
+        record.message = '下载授权已过期，请重新发起下载';
+        return;
+      }
     }
 
-    // 结构性直通：真实下载不占本地缓存，保持可下载且无需预约
+    // 结构性直通：不占本地缓存，但仍需一次性授权票据。
     if (record.mode === 'direct') {
-      if (record.status !== 'streamable') {
+      if (record.status !== 'streamable' || (!record.ticket && !record.handedOff)) {
         this.markStreamable(record, '文件较大，将以直通方式下载（不占用本地缓存）');
+        if (!record.handedOff) this.ensureTicket(record);
       }
       return;
     }
@@ -472,13 +629,15 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
         this.markStreamable(record, record.handedOff
           ? '资源已交给下载请求，正在传输'
           : '已为该任务预留磁盘空间，正在开始下载');
+        if (record.reservation && !record.handedOff) this.ensureTicket(record);
       }
       return;
     }
 
-    // 已发布缓存命中：无需任何新增磁盘占用，可直接下载
+    // 已发布缓存命中：无需任何新增磁盘占用，直接签发一次性票据。
     if (this.fileCacheService.getCachedPathSync(record.fileId)) {
       this.markStreamable(record, '文件已就绪，正在开始下载');
+      this.ensureTicket(record);
       return;
     }
 
@@ -486,8 +645,6 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
       countsTowardCache: record.countsTowardCache,
     });
     if (probe.admitted) {
-      // 探测放行不等于已持有资源：必须同步拿到预约并签发票据，否则轮询会把
-      // 多个任务同时标成可下载，正文 GET 再重新竞争。
       const granted = this.tryHoldReservationNow(record);
       if (granted) {
         record.reservation = granted;
@@ -505,16 +662,19 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
     record.status = 'queued';
     record.errorCode = undefined;
     if (probe.structural) {
-      // 结构性不可行（完整暂存放不下）：真实下载会降级为有界直通，
-      // 因此任务必须**立即变为可下载**；停在 queued 会让前端一直轮询到过期（历史缺陷）。
       record.mode = 'direct';
       this.markStreamable(record, '文件较大，将以直通方式下载（不占用本地缓存）');
+      this.ensureTicket(record);
       return;
     }
     record.queueReason = probe.reason as DownloadQueueReason;
     record.queuePosition = probe.queuePosition;
     record.retryAfterMs = probe.retryAfterMs;
     record.message = this.queueMessage(record.queueReason, probe.queuePosition);
+  }
+
+  private ensureTicket(record: DownloadTaskRecord): void {
+    if (!record.ticket && !record.handedOff) this.issueTicket(record);
   }
 
   private markStreamable(record: DownloadTaskRecord, message: string): void {
@@ -536,14 +696,14 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
   }
 
   private toView(record: DownloadTaskRecord): DownloadTaskView {
-    const deliverable = record.status === 'streamable' || record.status === 'queued';
+    const deliverable = !record.handedOff && (record.status === 'streamable' || record.status === 'queued');
     return {
       taskId: record.id,
       status: record.status,
       expectedSize: record.expectedSize,
       expiresAt: new Date(record.expiresAt).toISOString(),
       ...(deliverable ? { downloadUrl: this.deliverableUrl(record) } : {}),
-      // 票据只在实际持有预约时下发：没有预约就没有可交接的资源
+      // 票据只在下发状态且尚未交接时给出
       ...(deliverable && record.ticket && record.ticketExpiresAt
         ? { ticket: record.ticket, ticketExpiresAt: new Date(record.ticketExpiresAt).toISOString() }
         : {}),
@@ -602,7 +762,16 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
       // 只按 `reservation || ticket` 判断会让它继续占住协调器 FIFO 队列并推高他人的 queuePosition。
       // releaseResources 会 abort 该任务自己的 signal，等待中的排队项随之取消（幂等）。
       if (now > record.expiresAt && record.status !== 'cancelled') {
+        const wasPending = record.status === 'pending';
+        const wasStreamable = record.status === 'streamable';
         this.releaseResources(record, '任务过期回收');
+        if (wasPending) this.removePendingFromBatch(record);
+        if (wasPending || wasStreamable) {
+          record.status = 'expired';
+          record.errorCode = 'DOWNLOAD_TASK_EXPIRED';
+          record.message = '下载任务已过期，请重新发起下载';
+          this.persistIfChanged(record);
+        }
       }
       if (now > record.expiresAt + retentionMs) {
         this.tasks.delete(id);

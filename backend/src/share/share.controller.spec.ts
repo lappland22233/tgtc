@@ -18,6 +18,7 @@ describe('ShareController.verifyPassword（SEC-103）', () => {
       {} as any,
       {} as any,
       {} as any,
+      {} as any,
     );
     return { controller, shareService };
   }
@@ -80,6 +81,7 @@ describe('ShareController.previewShareWithMediaTicket 限流键安全', () => {
       configCacheService as any,
       streamResponder as any,
       mediaTicketService as any,
+      {} as any,
     );
     return { controller, shareService, rateLimitService, streamResponder, mediaTicketService };
   }

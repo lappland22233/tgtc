@@ -1,18 +1,17 @@
 <template>
   <div class="telegram-accounts-page">
-    <div class="page-header">
-      <h1>Telegram 账号池</h1>
-      <p>统一管理 Bot / 用户账号、镜像备份规则与任务队列（仅超级管理员可见）</p>
-    </div>
+    <WorkspacePageHeader title="Telegram 账号池" subtitle="统一管理 Bot / 用户账号、镜像备份规则与任务队列（仅超级管理员可见）" />
 
-    <nav class="tg-outline" aria-label="账号池分区导航">
-      <a href="#tg-overview" class="tg-outline-link">状态总览</a>
-      <a href="#tg-replication" class="tg-outline-link">副本扩散策略</a>
-      <a href="#tg-accounts" class="tg-outline-link">账号管理</a>
-      <a href="#tg-mirror" class="tg-outline-link">镜像规则</a>
-      <a href="#tg-backfill" class="tg-outline-link">历史补偿</a>
-      <a href="#tg-tasks" class="tg-outline-link">镜像任务</a>
-    </nav>
+    <AdminSectionOutline
+      :items="[
+        { id: 'tg-overview', label: '状态总览' },
+        { id: 'tg-replication', label: '副本扩散策略' },
+        { id: 'tg-accounts', label: '账号管理' },
+        { id: 'tg-mirror', label: '镜像规则' },
+        { id: 'tg-backfill', label: '历史补偿' },
+        { id: 'tg-tasks', label: '镜像任务' },
+      ]"
+    />
 
     <TelegramOverviewSection
       :overview="overview"

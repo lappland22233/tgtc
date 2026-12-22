@@ -1,10 +1,5 @@
 <template>
   <div class="source-analysis-page">
-    <div class="page-header">
-      <h1>来源分析</h1>
-      <p>流量来源渠道与用户环境分析</p>
-    </div>
-
     <!-- Time Range Selector -->
     <div class="toolbar">
       <t-radio-group v-model="timeRange" variant="default-filled" @change="onTimeRangeChange">

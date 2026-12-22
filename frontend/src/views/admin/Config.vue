@@ -1,24 +1,25 @@
 <template>
   <div class="system-config-page">
-    <div class="page-header flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h1>系统配置</h1>
-        <p>配置站点信息、认证安全、上传缓存、下载调度、Telegram Bot 与 IP 封禁</p>
-      </div>
-      <div v-if="dirty" class="cfg-dirty-badge" role="status">
-        有未保存修改
-      </div>
-    </div>
+    <WorkspacePageHeader
+      title="系统配置"
+      subtitle="配置站点信息、认证安全、上传缓存、下载调度、Telegram Bot 与 IP 封禁"
+    >
+      <template v-if="dirty" #actions>
+        <span class="cfg-dirty-badge" role="status">有未保存修改</span>
+      </template>
+    </WorkspacePageHeader>
 
-    <nav class="cfg-outline" aria-label="系统配置导航">
-      <a href="#config-site" class="cfg-outline-link">网站标题</a>
-      <a href="#config-auth" class="cfg-outline-link">认证与邮件</a>
-      <a href="#config-upload" class="cfg-outline-link">文件上传</a>
-      <a href="#config-cache" class="cfg-outline-link">文件缓存</a>
-      <a href="#config-download" class="cfg-outline-link">下载调度</a>
-      <a href="#config-bot" class="cfg-outline-link">Bot 设置</a>
-      <a href="#config-ipban" class="cfg-outline-link">IP 封禁</a>
-    </nav>
+    <AdminSectionOutline
+      :items="[
+        { id: 'config-site', label: '网站标题' },
+        { id: 'config-auth', label: '认证与邮件' },
+        { id: 'config-upload', label: '文件上传' },
+        { id: 'config-cache', label: '文件缓存' },
+        { id: 'config-download', label: '下载调度' },
+        { id: 'config-bot', label: 'Bot 设置' },
+        { id: 'config-ipban', label: 'IP 封禁' },
+      ]"
+    />
 
     <ConfigSiteSection
       v-model:site-config="siteConfig"

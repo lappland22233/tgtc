@@ -15,6 +15,9 @@ declare module 'vue' {
     AdminFilterBar: typeof import('./src/components/admin/AdminFilterBar.vue')['default']
     AdminMetricCard: typeof import('./src/components/admin/AdminMetricCard.vue')['default']
     AdminMobileCard: typeof import('./src/components/admin/AdminMobileCard.vue')['default']
+    AdminResponsiveTable: typeof import('./src/components/admin/AdminResponsiveTable.vue')['default']
+    AdminSection: typeof import('./src/components/admin/AdminSection.vue')['default']
+    AdminSectionOutline: typeof import('./src/components/admin/AdminSectionOutline.vue')['default']
     AlertBanner: typeof import('./src/components/AlertBanner.vue')['default']
     ApiKeyManager: typeof import('./src/components/settings/ApiKeyManager.vue')['default']
     ConfigAuthSmtpSection: typeof import('./src/components/admin/config/ConfigAuthSmtpSection.vue')['default']
@@ -93,6 +96,7 @@ declare module 'vue' {
     UploadQueueRow: typeof import('./src/components/upload/UploadQueueRow.vue')['default']
     WorkspaceAdminNavigation: typeof import('./src/components/WorkspaceAdminNavigation.vue')['default']
     WorkspaceBrand: typeof import('./src/components/WorkspaceBrand.vue')['default']
+    WorkspacePageHeader: typeof import('./src/components/workspace/WorkspacePageHeader.vue')['default']
     WorkspaceTransfers: typeof import('./src/components/WorkspaceTransfers.vue')['default']
   }
 }

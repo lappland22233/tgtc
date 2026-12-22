@@ -57,30 +57,30 @@ sed 's/proxy_cache off;/proxy_cache tgtc_zone;/' "$TEMPLATE_CONF" > "$CACHE_ON"
 check '启用 proxy_cache → 判定失败' '1' "$(verify_nginx_text "$(cat "$CACHE_ON")" >/dev/null 2>&1; echo $?)"
 
 SHORT_TIMEOUT="$TMP/short-timeout.conf"
-sed 's/proxy_read_timeout 210s;/proxy_read_timeout 60s;/' "$TEMPLATE_CONF" > "$SHORT_TIMEOUT"
+sed 's/proxy_read_timeout 270s;/proxy_read_timeout 60s;/' "$TEMPLATE_CONF" > "$SHORT_TIMEOUT"
 check 'proxy_read_timeout 过小 → 判定失败' '1' "$(verify_nginx_text "$(cat "$SHORT_TIMEOUT")" >/dev/null 2>&1; echo $?)"
 
-# 完整性回归：单位后缀不得被截断（210ms ≠ 210m），复合时长不得被静默截成前缀
+# 完整性回归：单位后缀不得被截断（270ms ≠ 270m），复合时长不得被静默截成前缀
 MS_TIMEOUT="$TMP/ms-timeout.conf"
-sed 's/proxy_read_timeout 210s;/proxy_read_timeout 210ms;/' "$TEMPLATE_CONF" > "$MS_TIMEOUT"
-check 'proxy_read_timeout 210ms → 判定失败（不误读为 210m）' '1' \
+sed 's/proxy_read_timeout 270s;/proxy_read_timeout 270ms;/' "$TEMPLATE_CONF" > "$MS_TIMEOUT"
+check 'proxy_read_timeout 270ms → 判定失败（不误读为 270m）' '1' \
   "$(verify_nginx_text "$(cat "$MS_TIMEOUT")" >/dev/null 2>&1; echo $?)"
 check 'proxy_read_timeout 非法值报告明确拒绝 ms' '1' \
   "$(verify_nginx_text "$(cat "$MS_TIMEOUT")" 2>/dev/null | grep -c '配置值非法' || true)"
 
 COMPOUND_TIMEOUT="$TMP/compound-timeout.conf"
-sed 's/proxy_read_timeout 210s;/proxy_read_timeout 3m30s;/' "$TEMPLATE_CONF" > "$COMPOUND_TIMEOUT"
+sed 's/proxy_read_timeout 270s;/proxy_read_timeout 3m30s;/' "$TEMPLATE_CONF" > "$COMPOUND_TIMEOUT"
 check 'proxy_read_timeout 3m30s → 判定失败（不截断为 3m）' '1' \
   "$(verify_nginx_text "$(cat "$COMPOUND_TIMEOUT")" >/dev/null 2>&1; echo $?)"
 
 THREE_MIN_TIMEOUT="$TMP/three-min-timeout.conf"
-sed 's/proxy_read_timeout 210s;/proxy_read_timeout 3m;/' "$TEMPLATE_CONF" > "$THREE_MIN_TIMEOUT"
+sed 's/proxy_read_timeout 270s;/proxy_read_timeout 3m;/' "$TEMPLATE_CONF" > "$THREE_MIN_TIMEOUT"
 check 'proxy_read_timeout 3m（180s）→ 判定失败' '1' \
   "$(verify_nginx_text "$(cat "$THREE_MIN_TIMEOUT")" >/dev/null 2>&1; echo $?)"
 
 FOUR_MIN_TIMEOUT="$TMP/four-min-timeout.conf"
-sed 's/proxy_read_timeout 210s;/proxy_read_timeout 4m;/' "$TEMPLATE_CONF" > "$FOUR_MIN_TIMEOUT"
-check 'proxy_read_timeout 4m（240s）→ 通过' '0' \
+sed 's/proxy_read_timeout 270s;/proxy_read_timeout 4m;/' "$TEMPLATE_CONF" > "$FOUR_MIN_TIMEOUT"
+check 'proxy_read_timeout 4m（240s）不大于 Node 240s → 判定失败' '1' \
   "$(verify_nginx_text "$(cat "$FOUR_MIN_TIMEOUT")" >/dev/null 2>&1; echo $?)"
 
 STRIP_RANGE="$TMP/strip-range.conf"

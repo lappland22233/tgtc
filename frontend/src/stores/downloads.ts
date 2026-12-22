@@ -1,12 +1,17 @@
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
 import {
+  activateDownloadTask,
   cancelDownloadTask,
+  createDownloadBatch,
   createDownloadTask,
+  downloadContextKey,
   fetchDownloadTask,
   type DownloadQueueReason,
+  type DownloadTaskContext,
   type DownloadTaskMode,
   type DownloadTaskStatus,
+  type DownloadTaskView,
 } from '../api/download-task';
 import { triggerBrowserDownload } from '../utils/download';
 import { getDownloadErrorMessage } from '../utils/error';
@@ -30,6 +35,29 @@ export interface DownloadJob {
   createdAt: number;
 }
 
+export interface BatchDownloadItem {
+  fileId: string;
+  fileName: string;
+  size?: number;
+  taskId?: string;
+  status: 'pending' | 'activating' | 'queued' | 'started' | 'error' | 'cancelled';
+  message?: string;
+  errorCode?: string;
+  queueReason?: DownloadQueueReason;
+}
+
+export interface DownloadBatch {
+  id: string;
+  contextKey: string;
+  context: DownloadTaskContext;
+  items: BatchDownloadItem[];
+  createdAt: number;
+  pausedReason?: 'rate' | 'credential';
+  message?: string;
+  cancelled?: boolean;
+  finished?: boolean;
+}
+
 /** 轮询退避边界：遵守服务端 retryAfterMs，同时避免过密轮询放大负载 */
 const MIN_POLL_MS = 1000;
 const MAX_POLL_MS = 5000;
@@ -44,6 +72,13 @@ export const useDownloadsStore = defineStore('downloads', () => {
   const generations = new Map<string, number>();
   let sessionGeneration = 0;
   const creating = new Map<string, Promise<DownloadJob | null>>();
+  const batches = ref<DownloadBatch[]>([]);
+  const batchBusy = new Set<string>();
+  const batchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  let batchSequence = 0;
+  let batchGeneration = 0;
+
+  const activeBatches = computed(() => batches.value);
 
   const activeJobs = computed(() => jobs.value);
   const queuedJobs = computed(() => jobs.value.filter(job => job.status === 'queued'));
@@ -305,6 +340,252 @@ export const useDownloadsStore = defineStore('downloads', () => {
     }
   }
 
+  function errorStatus(error: unknown): number | undefined {
+    return (error as { response?: { status?: number } })?.response?.status;
+  }
+
+  function errorRetryAfter(error: unknown): number {
+    const response = (error as { response?: { data?: { retryAfterMs?: unknown }; headers?: Record<string, unknown> } })?.response;
+    const dataMs = Number(response?.data?.retryAfterMs);
+    if (Number.isFinite(dataMs) && dataMs > 0) return dataMs;
+    const header = response?.headers?.['retry-after'];
+    const seconds = Number(header);
+    if (Number.isFinite(seconds) && seconds > 0) return seconds * 1000;
+    return 5_000;
+  }
+
+  function applyBatchItemView(item: BatchDownloadItem, view: DownloadTaskView): void {
+    item.message = view.message;
+    item.errorCode = view.errorCode;
+    item.queueReason = view.queueReason;
+    if (view.status === 'queued') item.status = 'queued';
+    else if (view.status === 'pending') item.status = 'pending';
+    else if (view.status === 'streamable') item.status = view.downloadUrl ? 'activating' : 'error';
+    else if (view.status === 'cancelled') item.status = 'cancelled';
+    else {
+      item.status = 'error';
+      item.message = view.message || '下载任务不可用';
+    }
+  }
+
+  function scheduleBatch(batchId: string, delayMs: number, fn: () => void): void {
+    const existing = batchTimers.get(batchId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      batchTimers.delete(batchId);
+      fn();
+    }, Math.max(0, delayMs));
+    batchTimers.set(batchId, timer);
+  }
+
+  function delay(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  function credentialError(error: unknown, context: DownloadTaskContext): boolean {
+    return errorStatus(error) === 401 && context.kind === 'share';
+  }
+
+  function finalizeBatchIfDone(batch: DownloadBatch): void {
+    if (batch.finished || batch.cancelled) return;
+    if (batch.items.some(item => ['pending', 'activating', 'queued'].includes(item.status))) return;
+    batch.finished = true;
+    const started = batch.items.filter(item => item.status === 'started').length;
+    const failed = batch.items.filter(item => item.status === 'error').length;
+    if (started > 0) {
+      MessagePlugin.info(
+        `批量下载已发起：${started} 个文件已交给浏览器${failed > 0 ? `，${failed} 个未开始` : ''}。请留意浏览器是否询问“允许下载多个文件”`,
+      );
+    } else if (failed > 0) {
+      MessagePlugin.warning('批量下载没有文件可交给浏览器，请查看未开始原因');
+    }
+  }
+
+  /** 请求批量下载：创建 pending 批次后由客户端按顺序激活，绝不并发创建全部资源预约。 */
+  async function requestBatch(
+    inputs: Array<{ fileId: string; fileName: string; size?: number }>,
+    context: DownloadTaskContext = { kind: 'user' },
+  ): Promise<DownloadBatch | null> {
+    if (inputs.length === 0) return null;
+    if (inputs.length > 50) {
+      MessagePlugin.warning('单次批量下载最多 50 个文件，请分批选择');
+      return null;
+    }
+    const generation = batchGeneration;
+    const view = await createDownloadBatch(inputs.map(item => item.fileId), {}, context);
+    if (generation !== batchGeneration) return null;
+    const inputMap = new Map(inputs.map(item => [item.fileId, item]));
+    const items: BatchDownloadItem[] = view.items.map(item => {
+      const source = inputMap.get(item.fileId);
+      return {
+        fileId: item.fileId,
+        fileName: item.fileName || source?.fileName || '未命名文件',
+        size: item.size ?? source?.size,
+        taskId: item.taskId,
+        status: item.taskId ? 'pending' : 'error',
+        message: item.message,
+        errorCode: item.errorCode,
+      };
+    });
+    const localId = view.batchId || `local:${++batchSequence}`;
+    const batch: DownloadBatch = {
+      id: localId,
+      contextKey: downloadContextKey(context),
+      context,
+      items,
+      createdAt: Date.now(),
+      finished: !view.batchId,
+    };
+    batches.value = [...batches.value, batch];
+    if (!view.batchId) {
+      function finalizeEmpty(): void {
+        const failed = batch.items.filter(item => item.status === 'error').length;
+        batch.finished = true;
+        if (failed > 0) MessagePlugin.warning('所选文件当前均不可下载，请查看未开始原因');
+      }
+      finalizeEmpty();
+      return batch;
+    }
+    const pendingCount = batch.items.filter(item => item.status === 'pending').length;
+    MessagePlugin.info(`已创建批量下载：将逐个准备 ${pendingCount} 个文件，请留意浏览器是否询问“允许下载多个文件”`);
+    queueMicrotask(() => { void pumpBatch(batch); });
+    return batch;
+  }
+
+  async function waitForBatchTask(batch: DownloadBatch, item: BatchDownloadItem): Promise<DownloadTaskView | null> {
+    while (!batch.cancelled && item.status === 'queued' && item.taskId) {
+      const retryMs = Math.min(MAX_POLL_MS, Math.max(MIN_POLL_MS, item.queueReason ? 1_500 : MIN_POLL_MS));
+      await delay(retryMs);
+      if (batch.cancelled) return null;
+      try {
+        const view = await fetchDownloadTask(item.taskId, batch.context);
+        applyBatchItemView(item, view);
+        if (view.status === 'queued') continue;
+        return view;
+      } catch (error) {
+        if (errorStatus(error) === 404 || errorStatus(error) === 410) {
+          item.status = 'error';
+          item.message = '下载任务已过期，请重新发起';
+          return null;
+        }
+        item.message = getDownloadErrorMessage(error) ?? '下载状态查询失败，正在重试';
+      }
+    }
+    return null;
+  }
+
+  async function pumpBatch(batch: DownloadBatch): Promise<void> {
+    if (batch.cancelled || batch.pausedReason || batch.finished || batchBusy.has(batch.id)) return;
+    batchBusy.add(batch.id);
+    const generation = batchGeneration;
+    try {
+      while (!batch.cancelled && !batch.pausedReason && generation === batchGeneration) {
+        const item = batch.items.find(candidate => candidate.status === 'pending');
+        if (!item) break;
+        if (!item.taskId) {
+          item.status = 'error';
+          item.message = '缺少任务标识';
+          continue;
+        }
+        item.status = 'activating';
+        item.message = '正在准备下载...';
+        let view: DownloadTaskView;
+        try {
+          view = await activateDownloadTask(item.taskId, batch.context);
+        } catch (error) {
+          if (generation !== batchGeneration || batch.cancelled) return;
+          if (credentialError(error, batch.context)) {
+            item.status = 'pending';
+            batch.pausedReason = 'credential';
+            batch.message = '分享访问凭据已失效，请重新验证密码后继续批量下载';
+            return;
+          }
+          if (errorStatus(error) === 429) {
+            item.status = 'pending';
+            const waitMs = errorRetryAfter(error);
+            batch.pausedReason = 'rate';
+            batch.message = `下载频率受限，${Math.max(1, Math.ceil(waitMs / 1000))} 秒后自动继续（${item.fileName}）`;
+            scheduleBatch(batch.id, waitMs, () => {
+              if (batch.pausedReason === 'rate') {
+                batch.pausedReason = undefined;
+                batch.message = undefined;
+                void pumpBatch(batch);
+              }
+            });
+            return;
+          }
+          item.status = 'error';
+          item.errorCode = (error as { errorCode?: string }).errorCode;
+          item.message = getDownloadErrorMessage(error) ?? '无法准备该文件，已跳过';
+          continue;
+        }
+        if (generation !== batchGeneration || batch.cancelled) return;
+        applyBatchItemView(item, view);
+        if (view.status === 'queued') {
+          view = (await waitForBatchTask(batch, item)) ?? view;
+        }
+        if (batch.cancelled || generation !== batchGeneration) return;
+        const afterStatus = item.status as BatchDownloadItem['status'];
+        if (afterStatus === 'error' || afterStatus === 'cancelled') continue;
+        if (view.status !== 'streamable' || !view.downloadUrl) {
+          item.status = 'error';
+          item.message = view.message || '下载任务不可用';
+          continue;
+        }
+        triggerBrowserDownload(view.downloadUrl, item.fileName);
+        item.status = 'started';
+        item.message = view.mode === 'direct'
+          ? '已开始直通下载（不占本地缓存）'
+          : '已交给浏览器下载';
+        // 控制启动节奏；真正并发响应由服务端全局/每用户流租约限制。
+        await delay(800);
+      }
+    } finally {
+      batchBusy.delete(batch.id);
+      if (generation === batchGeneration) finalizeBatchIfDone(batch);
+    }
+  }
+
+  /** 凭据失效或手动恢复后继续尚未激活的批次。 */
+  function resumeBatch(batchId: string): void {
+    const batch = batches.value.find(item => item.id === batchId);
+    if (!batch || batch.cancelled || batch.finished) return;
+    batch.pausedReason = undefined;
+    batch.message = undefined;
+    void pumpBatch(batch);
+  }
+
+  /** 取消批次：只取消 pending/queued 任务，已经交给浏览器的正文无法撤回。 */
+  async function cancelBatch(batchId: string): Promise<void> {
+    const batch = batches.value.find(item => item.id === batchId);
+    if (!batch || batch.cancelled) return;
+    batch.cancelled = true;
+    batch.pausedReason = undefined;
+    const timer = batchTimers.get(batchId);
+    if (timer) {
+      clearTimeout(timer);
+      batchTimers.delete(batchId);
+    }
+    const generation = batchGeneration;
+    await Promise.allSettled(batch.items.map(async (item) => {
+      if (item.status === 'started' || item.status === 'error' || item.status === 'cancelled') return;
+      item.status = 'cancelled';
+      if (!item.taskId) return;
+      try {
+        await cancelDownloadTask(item.taskId, batch.context);
+        if (generation !== batchGeneration) return;
+        item.message = '已取消未开始的下载任务';
+      } catch {
+        item.message = '取消请求已发送，任务可能已开始';
+      }
+    }));
+    if (generation === batchGeneration) MessagePlugin.info('已取消尚未开始的批量下载；浏览器中已开始的下载不受影响');
+  }
+
+  function latestBatchForContext(contextKey: string): DownloadBatch | undefined {
+    return batches.value.filter(batch => batch.contextKey === contextKey).slice(-1)[0];
+  }
+
   /** 页面重新可见时立即刷新一次，避免后台降频导致的长时间延迟 */
   function refreshOnVisible(): void {
     if (typeof document === 'undefined') return;
@@ -312,17 +593,25 @@ export const useDownloadsStore = defineStore('downloads', () => {
     for (const job of jobs.value) {
       if (job.status === 'queued') void poll(job.taskId);
     }
+    for (const batch of batches.value) {
+      if (!batch.cancelled && !batch.pausedReason && batch.finished === false) void pumpBatch(batch);
+    }
   }
 
   /** 停止全部轮询（登出/离开页面时调用） */
   function stopAll(): void {
     sessionGeneration++;
+    batchGeneration++;
     creating.clear();
     generations.clear();
     polling.clear();
+    batchBusy.clear();
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
+    for (const timer of batchTimers.values()) clearTimeout(timer);
+    batchTimers.clear();
     jobs.value = [];
+    batches.value = [];
   }
 
   return {
@@ -331,7 +620,13 @@ export const useDownloadsStore = defineStore('downloads', () => {
     queuedJobs,
     hasActiveJobs,
     isServerBusy,
+    batches,
+    activeBatches,
     requestDownload,
+    requestBatch,
+    resumeBatch,
+    cancelBatch,
+    latestBatchForContext,
     cancel,
     refreshOnVisible,
     stopAll,

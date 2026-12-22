@@ -1,9 +1,6 @@
 <template>
   <div class="security-page">
-    <div class="page-header">
-      <h1>安全监控</h1>
-      <p>告警处置、封禁管理与异常流量监控</p>
-    </div>
+    <WorkspacePageHeader title="安全监控" subtitle="告警处置、封禁管理与异常流量监控" />
 
     <t-tabs v-model="activeTab">
       <t-tab-panel value="alerts" label="告警管理" />

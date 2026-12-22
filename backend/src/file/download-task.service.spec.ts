@@ -1,4 +1,5 @@
 import { NotFoundException } from '@nestjs/common';
+import { In } from 'typeorm';
 import { DownloadTaskService } from './download-task.service';
 import { PeriodicTaskRegistry } from '../jobs/periodic-task.registry';
 
@@ -84,6 +85,8 @@ function makeService(options: {
     get downloadTaskRetentionMs() {
       return options.retentionMs ?? 900_000;
     },
+    downloadMaxActiveTasksPerUser: 4,
+    downloadMaxBatchFiles: 50,
   };
   const periodic = new PeriodicTaskRegistry();
   registries.push(periodic);
@@ -430,7 +433,7 @@ describe('DownloadTaskService', () => {
 
     await service.onModuleInit();
     expect(taskRepository.update).toHaveBeenCalledWith(
-      { status: 'queued' },
+      { status: In(['pending', 'queued', 'streamable']) },
       { status: 'expired', errorCode: 'DOWNLOAD_TASK_EXPIRED' },
     );
 
@@ -443,6 +446,48 @@ describe('DownloadTaskService', () => {
     await expect(service.onModuleInit()).resolves.toBeUndefined();
     await expect(service.cleanupExpiredTaskRecords()).resolves.toBeUndefined();
     expect(service.create(baseInput).status).toBe('streamable');
+  });
+
+  it('缓存命中任务不申请整文件磁盘预约，无预约票据也只能消费一次', () => {
+    const { service, reservations, fileCacheService } = makeService({ cached: true });
+    const view = service.create(baseInput);
+
+    expect(view.status).toBe('streamable');
+    expect(view.ticket).toBeDefined();
+    expect(reservations).toHaveLength(0);
+    expect(fileCacheService.tryReserveDownloadNow).not.toHaveBeenCalled();
+    expect(service.consumeTicket(view.ticket!, baseInput.ownerKey, baseInput.fileId)).toBe(true);
+    // 重放同一票据或已交接后的再次消费必须失败，正文将按普通请求计限流。
+    expect(service.consumeTicket(view.ticket!, baseInput.ownerKey, baseInput.fileId)).toBe(false);
+    expect(fileCacheService.handOffDownloadReservation).not.toHaveBeenCalled();
+  });
+
+  it('批量 pending 不预占资源，激活幂等且每次激活只推进对应任务', () => {
+    const { service, reservations } = makeService({ cached: false });
+    const batch = service.createDeferredBatch([
+      baseInput,
+      { ...baseInput, fileId: '55555555-5555-4555-8555-555555555555' },
+    ]);
+    expect(batch.views.map(view => view.status)).toEqual(['pending', 'pending']);
+    expect(reservations).toHaveLength(0);
+    expect(service.refresh(batch.views[0].taskId, baseInput.ownerKey).status).toBe('pending');
+    expect(reservations).toHaveLength(0);
+
+    const activated = service.activate(batch.views[0].taskId, baseInput.ownerKey);
+    expect(activated.status).toBe('streamable');
+    expect(reservations).toHaveLength(1);
+    // 重复激活已激活任务不重复占预约
+    expect(service.activate(batch.views[0].taskId, baseInput.ownerKey).status).toBe('streamable');
+    expect(reservations).toHaveLength(1);
+    expect(service.refresh(batch.views[1].taskId, baseInput.ownerKey).status).toBe('pending');
+  });
+
+  it('批量同 owner 只允许一个有 pending 项的批次，取消 pending 后释放名额', () => {
+    const { service } = makeService({ cached: true });
+    const first = service.createDeferredBatch([baseInput]);
+    expect(() => service.createDeferredBatch([baseInput])).toThrow(/已有一个批量下载/);
+    service.cancel(first.views[0].taskId, baseInput.ownerKey);
+    expect(() => service.createDeferredBatch([{ ...baseInput, fileId: '66666666-6666-4666-8666-666666666666' }])).not.toThrow();
   });
 
   it('关闭时取消排队任务并清空记录', async () => {

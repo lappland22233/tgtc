@@ -1,9 +1,6 @@
 <template>
   <div>
-    <div class="page-header">
-      <h1>文件管理</h1>
-      <p>管理系统所有文件，支持批量操作</p>
-    </div>
+    <WorkspacePageHeader title="文件管理" subtitle="管理系统所有文件，支持批量操作" />
 
     <div class="card">
       <div class="admin-toolbar">
@@ -19,9 +16,28 @@
         </div>
         <div class="admin-toolbar-actions">
           <t-button v-if="!isMobile" theme="primary" variant="outline" @click="batchDelete">批量删除（冷静期）</t-button>
+          <t-button
+            v-if="!isMobile"
+            theme="primary"
+            :loading="batchDownloading"
+            :disabled="selectedRows.length === 0 || batchDownloading"
+            @click="downloadSelected"
+          >
+            下载所选
+          </t-button>
           <!-- 移动端批量操作（G14-18）：进入多选模式后卡片显示勾选框，可批量删除 -->
           <t-button v-if="isMobile" theme="primary" variant="outline" @click="toggleMobileSelect">
             {{ mobileSelectMode ? '退出多选' : '多选' }}
+          </t-button>
+          <t-button
+            v-if="isMobile && mobileSelectMode"
+            theme="primary"
+            variant="outline"
+            :loading="batchDownloading"
+            :disabled="selectedRows.length === 0 || batchDownloading"
+            @click="downloadSelected"
+          >
+            下载所选 ({{ selectedRows.length }})
           </t-button>
           <t-button
             v-if="isMobile && mobileSelectMode"
@@ -291,7 +307,8 @@ import {
   type StalePathCleanupResult,
 } from '../../api/admin-files';
 import { formatSize, formatDate } from '@/utils/format';
-import { getErrorMessage } from '../../utils/error';
+import { getErrorMessage, getDownloadErrorMessage } from '../../utils/error';
+import { useDownloadsStore } from '../../stores/downloads';
 import { useMobile } from '../../composables/useMobile';
 import ThumbnailImg from '../../components/ThumbnailImg.vue';
 
@@ -301,6 +318,8 @@ const total = ref(0);
 const searchFile = ref('');
 const filterUploader = ref('');
 const selectedRows = ref<string[]>([]);
+const batchDownloading = ref(false);
+const downloads = useDownloadsStore();
 const sortBy = ref<string>('');
 const sortOrder = ref<string>('');
 
@@ -383,6 +402,7 @@ async function fetchAdminPage(pageNum: number, signal?: AbortSignal): Promise<{ 
 /** 加载指定页（有界分页：仅保留当前页数据） */
 async function loadPage(pageNum: number) {
   if (loading.value) return;
+  selectedRows.value = [];
   loading.value = true;
   try {
     const result = await fetchAdminPage(pageNum);
@@ -503,6 +523,32 @@ function forceDeleteFile(row: AdminFileItem) {
     },
     onClose: () => confirmDialog.destroy(),
   });
+}
+
+async function downloadSelected() {
+  if (batchDownloading.value) return;
+  const readyFiles = files.value.filter(file =>
+    selectedRows.value.includes(file.id) && !file.isDeleted && (!file.status || file.status === 'ready'),
+  );
+  if (readyFiles.length === 0) {
+    MessagePlugin.warning('当前没有已就绪且可下载的选中文件');
+    return;
+  }
+  batchDownloading.value = true;
+  try {
+    await downloads.requestBatch(
+      readyFiles.map(file => ({
+        fileId: file.id,
+        fileName: file.originalName,
+        size: Number(file.size),
+      })),
+      { kind: 'user' },
+    );
+  } catch (error: unknown) {
+    MessagePlugin.error(getDownloadErrorMessage(error) ?? getErrorMessage(error));
+  } finally {
+    batchDownloading.value = false;
+  }
 }
 
 function batchDelete() {

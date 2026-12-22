@@ -682,7 +682,7 @@ describe('FileCacheService no-cache mode', () => {
     await waitForDir(true);
   });
 
-  it('flips to no-cache on config.changed and config.batch-changed, aborting active sessions', async () => {
+  it('flips to no-cache on config.changed and config.batch-changed without aborting active builds', async () => {
     // config.changed：可变配置源模拟管理后台写入
     let noCacheConfig = 'false';
     const svc = new FileCacheService({
@@ -701,15 +701,17 @@ describe('FileCacheService no-cache mode', () => {
     upstream.write(Buffer.from('abc'));
     const { stream } = await resultPromise;
     const contentPromise = readStream(stream);
-    // 提前挂载断言：配置翻转触发的中止会使 follower reject
-    const contentExpectation = expect(contentPromise).rejects.toThrow('无缓存模式已启用，缓存构建已中止');
     const session = (svc as any).buildSessions.get(fileId);
 
     noCacheConfig = 'true';
     await svc.onConfigChanged({ key: 'FILE_CACHE_NO_CACHE_MODE', value: 'true' });
     expect(svc.isNoCacheMode()).toBe(true);
-    expect(upstream.destroyed).toBe(true);
-    await contentExpectation;
+    // 热切换只影响新请求：在途构建与其他客户端不能被同时中断。
+    expect(upstream.destroyed).toBe(false);
+    expect((svc as any).buildSessions.has(fileId)).toBe(true);
+    upstream.write(Buffer.from('def'));
+    upstream.end();
+    expect(Buffer.from(await contentPromise).toString()).toBe('abcdef');
     await session?.completion.catch(() => {});
     await nextTick();
     expect((svc as any).buildSessions.size).toBe(0);
@@ -1329,12 +1331,16 @@ describe('FileCacheService 下载调度配置规范化', () => {
     return svc;
   }
 
-  it('缺失配置回退仓库默认值：权重预算 8、直通窗口 1MiB、策略 strict_fifo', async () => {
+  it('缺失配置回退仓库默认值：权重预算 8、直通窗口 1MiB、策略 bounded_fit', async () => {
     const svc = await buildService();
     const cfg = svc.resources.getConfig();
     expect(cfg.maxConcurrentUpstreams).toBe(8);
     expect(cfg.directWindowBytes).toBe(1 * 1024 * 1024);
-    expect(cfg.upstreamQueuePolicy).toBe('strict_fifo');
+    expect(cfg.upstreamQueuePolicy).toBe('bounded_fit');
+    expect(cfg.maxActiveStreams).toBe(128);
+    expect(cfg.maxActiveStreamsPerUser).toBe(4);
+    expect(cfg.maxActiveStreamsPerIp).toBe(8);
+    expect(cfg.maxBatchFiles).toBe(50);
   });
 
   it('空串视为未配置，不再被 Number(\'\') 误判成 0', async () => {
@@ -1377,7 +1383,7 @@ describe('FileCacheService 下载调度配置规范化', () => {
     expect(snapshot.streams.directWindowBytesTotal).toBe(0);
     expect(snapshot.streams.followerBufferAllocations).toBe(0);
     // 队列策略与队首等待年龄同时可用，便于解释 503
-    expect(snapshot.upstreamQueuePolicy).toBe('strict_fifo');
+    expect(snapshot.upstreamQueuePolicy).toBe('bounded_fit');
     expect(snapshot.oldestUpstreamWaitMs).toBe(0);
     expect(snapshot.activeUpstreamWeight).toBe(0);
   });

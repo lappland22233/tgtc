@@ -1,5 +1,5 @@
 import { loadEnv } from 'vite';
-import { defineConfig } from 'vitest/config';
+import { defineConfig, configDefaults } from 'vitest/config';
 import vue from '@vitejs/plugin-vue';
 import tailwindcss from '@tailwindcss/vite';
 import Components from 'unplugin-vue-components/vite';
@@ -27,6 +27,8 @@ export default defineConfig(({ mode }) => {
     test: {
       fileParallelism: false,
       maxWorkers: 1,
+      // Playwright 真实浏览器用例由 `npm run test:e2e` 执行，不能被 Vitest 误收集。
+      exclude: [...configDefaults.exclude, 'e2e/**', 'test-results/**', 'playwright-report/**'],
       coverage: {
         provider: 'v8',
         include: ['src/**/*.{js,jsx,ts,tsx,mjs,mts,cjs,cts,vue}', 'scripts/**/*.mjs', 'public/**/*.js'],
