@@ -43,6 +43,7 @@ TEMPLATE_CONF="$TMP/template.conf"
 cp "$TEMPLATE" "$TEMPLATE_CONF"
 # 模板中的占位符不影响指令校验
 check '仓库模板通过配置校验' '0' "$(verify_nginx_text "$(cat "$TEMPLATE_CONF")" >/dev/null 2>&1; echo $?)"
+check '仓库模板 QUIC 静态规则通过' '0' "$(verify_quic_text "$(cat "$TEMPLATE_CONF")" >/dev/null 2>&1; echo $?)"
 
 check '仓库模板所有流式 location 通过校验' '0' \
   "$(verify_all_streaming_blocks "$(cat "$TEMPLATE_CONF")" >/dev/null 2>&1; echo $?)"
@@ -136,16 +137,39 @@ check 'Range 被降级为 200 → 失败' '1' "$(verify_probe_headers "$FULL_200
 check 'If-Range 不匹配返回 200 → 通过' '0' "$(verify_probe_if_range_mismatch "$IF_RANGE_MISMATCH" >/dev/null 2>&1; echo $?)"
 check 'If-Range 不匹配却返回 206 → 失败' '1' "$(verify_probe_if_range_mismatch "$IF_RANGE_206" >/dev/null 2>&1; echo $?)"
 
+GOOD_416=$'HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */100\r\n'
+BAD_416=$'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n'
+check '416 + Content-Range */total → 通过' '0' "$(verify_probe_416 "$GOOD_416" 100 >/dev/null 2>&1; echo $?)"
+check '越界 Range 返回 200 → 失败' '1' "$(verify_probe_416 "$BAD_416" 100 >/dev/null 2>&1; echo $?)"
+check '从 206 Content-Range 解析总长度' '100' "$(parse_probe_total_size "$GOOD_HEADERS")"
+
+QUIC_INCOMPLETE="$TMP/quic-incomplete.conf"
+cat > "$QUIC_INCOMPLETE" <<'EOF'
+server {
+    listen 443 ssl;
+    http2 on;
+    http3 on;
+}
+EOF
+check '仅声明 http3 on 但缺少 quic listen 与 early_data off → 失败' '1' \
+  "$(verify_quic_text "$(cat "$QUIC_INCOMPLETE")" >/dev/null 2>&1; echo $?)"
+
 # ---------------- 3) 端到端（curl 桩） ----------------
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/curl-ok" <<'SH'
 #!/usr/bin/env bash
 # 桩：-w '%{size_download}' 时输出分段体长度；否则输出响应头。
+if [[ "${1:-}" == '--version' ]]; then
+  printf 'curl 8.0.0 (x86_64) libcurl/8.0.0 HTTP3\n'
+  exit 0
+fi
 want_size=0
 mode=range
+range=''
 for arg in "$@"; do
   [[ "$arg" == *size_download* ]] && want_size=1
   [[ "$arg" == 'If-Range: '* ]] && mode=ifrange
+  [[ "$arg" == 'Range: '* ]] && range=${arg#Range: }
 done
 if [[ "$want_size" == 1 ]]; then
   printf '1'
@@ -153,6 +177,8 @@ if [[ "$want_size" == 1 ]]; then
 fi
 if [[ "$mode" == ifrange ]]; then
   printf 'HTTP/1.1 200 OK\r\nETag: "abc"\r\nContent-Length: 100\r\n\r\n'
+elif [[ "$range" == 'bytes=100-100' ]]; then
+  printf 'HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */100\r\n\r\n'
 else
   printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\nAccept-Ranges: bytes\r\nETag: "abc"\r\n\r\n'
 fi
@@ -160,6 +186,10 @@ SH
 cat > "$TMP/bin/curl-bad" <<'SH'
 #!/usr/bin/env bash
 # 桩：代理把 Range 降级为 200 且剥离 ETag（典型的"断点续传不可用"形态）
+if [[ "${1:-}" == '--version' ]]; then
+  printf 'curl 8.0.0 (x86_64) libcurl/8.0.0 HTTP3\n'
+  exit 0
+fi
 want_size=0
 for arg in "$@"; do
   [[ "$arg" == *size_download* ]] && want_size=1
@@ -170,7 +200,64 @@ if [[ "$want_size" == 1 ]]; then
 fi
 printf 'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n'
 SH
-chmod +x "$TMP/bin/curl-ok" "$TMP/bin/curl-bad"
+cat > "$TMP/bin/curl-no-h3" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1:-}" == '--version' ]]; then
+  printf 'curl 8.0.0 (x86_64) libcurl/8.0.0 HTTP2\n'
+  exit 0
+fi
+want_size=0
+mode=range
+range=''
+for arg in "$@"; do
+  [[ "$arg" == *size_download* ]] && want_size=1
+  [[ "$arg" == 'If-Range: '* ]] && mode=ifrange
+  [[ "$arg" == 'Range: '* ]] && range=${arg#Range: }
+done
+if [[ "$want_size" == 1 ]]; then
+  printf '1'
+  exit 0
+fi
+if [[ "$mode" == ifrange ]]; then
+  printf 'HTTP/1.1 200 OK\r\nETag: "abc"\r\nContent-Length: 100\r\n\r\n'
+elif [[ "$range" == 'bytes=100-100' ]]; then
+  printf 'HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */100\r\n\r\n'
+else
+  printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\nAccept-Ranges: bytes\r\nETag: "abc"\r\n\r\n'
+fi
+SH
+cat > "$TMP/bin/curl-h3-fail" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1:-}" == '--version' ]]; then
+  printf 'curl 8.0.0 (x86_64) libcurl/8.0.0 HTTP3\n'
+  exit 0
+fi
+for arg in "$@"; do
+  if [[ "$arg" == '--http3-only' ]]; then
+    exit 0
+  fi
+done
+want_size=0
+mode=range
+range=''
+for arg in "$@"; do
+  [[ "$arg" == *size_download* ]] && want_size=1
+  [[ "$arg" == 'If-Range: '* ]] && mode=ifrange
+  [[ "$arg" == 'Range: '* ]] && range=${arg#Range: }
+done
+if [[ "$want_size" == 1 ]]; then
+  printf '1'
+  exit 0
+fi
+if [[ "$mode" == ifrange ]]; then
+  printf 'HTTP/1.1 200 OK\r\nETag: "abc"\r\nContent-Length: 100\r\n\r\n'
+elif [[ "$range" == 'bytes=100-100' ]]; then
+  printf 'HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */100\r\n\r\n'
+else
+  printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\nAccept-Ranges: bytes\r\nETag: "abc"\r\n\r\n'
+fi
+SH
+chmod +x "$TMP/bin/curl-ok" "$TMP/bin/curl-bad" "$TMP/bin/curl-no-h3" "$TMP/bin/curl-h3-fail"
 
 run_script() {
   local curl_bin=$1 conf=$2 code=0
@@ -190,6 +277,17 @@ check '端到端：Nginx 配置违规 → 退出非零' '1' "$(run_script "$TMP/
 # 未设置 TGTC_TEST_DOWNLOAD_URL 时必须跳过而不是误报通过/失败
 SKIP_CODE=$(set +e; TGTC_NGINX_CONF="$TEMPLATE_CONF" bash "$SCRIPT" >/dev/null 2>&1; echo $?)
 check '端到端：缺少探测 URL → 跳过探针但整体通过' '0' "$SKIP_CODE"
+check '端到端：curl 无 HTTP/3 能力时整体仍可通过' '0' "$(run_script "$TMP/bin/curl-no-h3" "$TEMPLATE_CONF")"
+REQUIRE_H3_CODE=$(set +e
+  TGTC_CURL_BIN="$TMP/bin/curl-no-h3" \
+  TGTC_NGINX_CONF="$TEMPLATE_CONF" \
+  TGTC_TEST_DOWNLOAD_URL='http://example.test/api/bot-dl/probe' \
+  TGTC_REQUIRE_HTTP3=1 \
+  bash "$SCRIPT" >/dev/null 2>&1
+  echo $?
+)
+check '端到端：TGTC_REQUIRE_HTTP3=1 且 curl 无 H3 → 失败' '1' "$REQUIRE_H3_CODE"
+check '端到端：curl 支持 H3 但 QUIC 无响应 → 失败' '1' "$(run_script "$TMP/bin/curl-h3-fail" "$TEMPLATE_CONF")"
 
 if [[ "$failed" == 1 ]]; then
   printf 'FAILED: 下载端点自检测试存在失败用例（通过 %d / 共 %d）。\n' "$passed" "$total" >&2

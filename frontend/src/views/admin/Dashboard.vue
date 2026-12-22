@@ -2,31 +2,13 @@
   <div>
     <WorkspacePageHeader title="管理后台" subtitle="系统运行概览和数据统计" />
 
-    <div class="stats-grid">
-      <div class="stat-card">
-        <h3>总用户数</h3>
-        <div class="value">{{ stats.totalUsers }}</div>
-      </div>
-      <div class="stat-card">
-        <h3>活跃用户</h3>
-        <div class="value text-ok">{{ stats.activeUsers }}</div>
-      </div>
-      <div class="stat-card">
-        <h3>已封禁用户</h3>
-        <div class="value text-err">{{ stats.bannedUsers }}</div>
-      </div>
-      <div class="stat-card">
-        <h3>总文件数</h3>
-        <div class="value">{{ stats.totalFiles }}</div>
-      </div>
-      <div class="stat-card">
-        <h3>总存储量</h3>
-        <div class="value">{{ formatSize(stats.totalStorage) }}</div>
-      </div>
-      <div class="stat-card">
-        <h3>全站总访问</h3>
-        <div class="value text-brand">{{ stats.totalAccessCount }}</div>
-      </div>
+    <div class="metrics-grid">
+      <AdminMetricCard label="总用户数" :value="stats.totalUsers" />
+      <AdminMetricCard label="活跃用户" :value="stats.activeUsers" tone="ok" />
+      <AdminMetricCard label="已封禁用户" :value="stats.bannedUsers" tone="err" />
+      <AdminMetricCard label="总文件数" :value="stats.totalFiles" />
+      <AdminMetricCard label="总存储量" :value="formatSize(stats.totalStorage)" />
+      <AdminMetricCard label="全站总访问" :value="stats.totalAccessCount" tone="brand" />
     </div>
 
     <div class="dashboard-split-grid">
@@ -83,6 +65,8 @@
 import { shallowRef, computed, onMounted, onUnmounted } from 'vue';
 import { formatSize } from '@/utils/format';
 import { api } from '../../stores/auth';
+import AdminMetricCard from '@/components/admin/AdminMetricCard.vue';
+import WorkspacePageHeader from '@/components/workspace/WorkspacePageHeader.vue';
 
 const stats = shallowRef({
   totalUsers: 0,

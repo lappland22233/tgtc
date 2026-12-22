@@ -393,9 +393,24 @@ export class ShareController {
   ) {
     await this.assertShareRateLimit(token, req);
     const accessJwt = this.getAccessJwt(req);
-    const { link, files } = await this.shareService.getShareDownloadTaskTargets(token, dto.fileIds, accessJwt);
+    const { link, files, items: targetItems } = await this.shareService.getShareDownloadTaskTargets(
+      token,
+      dto.fileIds,
+      accessJwt,
+    );
     const visitorHash = this.getOrCreateVisitorHash(req, res);
     const ownerKey = this.shareTaskOwnerKey(link.id, visitorHash);
+    const items = targetItems.map(item => ({
+      fileId: item.fileId,
+      fileName: item.file?.originalName,
+      size: item.file ? Number(item.file.size) : undefined,
+      taskId: undefined as string | undefined,
+      status: item.status as string,
+      errorCode: item.errorCode,
+      message: item.message,
+    }));
+    if (files.length === 0) return { batchId: null, items };
+
     const inputs = files.map(file => ({
       ownerKey,
       fileId: file.id,
@@ -411,17 +426,16 @@ export class ShareController {
       inputs,
       Date.now() + Math.min(2 * 60 * 60 * 1000, estimatedWaitMs + 10 * 60 * 1000),
     );
-    return {
-      batchId: batch.batchId,
-      items: files.map((file, index) => ({
-        fileId: file.id,
-        fileName: file.originalName,
-        size: Number(file.size),
-        taskId: batch.views[index]?.taskId,
-        status: batch.views[index]?.status ?? 'pending',
-        message: batch.views[index]?.message,
-      })),
-    };
+    let cursor = 0;
+    for (const item of items) {
+      if (item.status !== 'pending') continue;
+      const view = batch.views[cursor++];
+      if (!view) continue;
+      item.taskId = view.taskId;
+      item.status = view.status;
+      item.message = view.message;
+    }
+    return { batchId: batch.batchId, items };
   }
 
   @Post('s/:token/download-tasks/:taskId/activate')

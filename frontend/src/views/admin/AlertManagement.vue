@@ -2,17 +2,11 @@
   <div class="alerts-page">
     <!-- 统计卡片与操作 -->
     <div class="alert-summary-bar">
-      <t-card class="alert-summary-card">
-        <div class="text-center">
-          <div class="alert-summary-label">未确认告警</div>
-          <div
-            class="alert-summary-value"
-            :class="unacknowledgedCount > 5 ? 'text-err' : 'text-warn'"
-          >
-            {{ unacknowledgedCount }}
-          </div>
-        </div>
-      </t-card>
+      <AdminMetricCard
+        label="未确认告警"
+        :value="unacknowledgedCount"
+        :tone="unacknowledgedCount > 5 ? 'err' : 'warn'"
+      />
       <t-popconfirm content="确认所有未确认告警？" @confirm="handleAcknowledgeAll">
         <t-button theme="warning" :disabled="unacknowledgedCount === 0">一键确认全部</t-button>
       </t-popconfirm>
@@ -38,6 +32,7 @@
     </div>
 
     <!-- Desktop table -->
+    <div v-if="!isMobile" class="card">
     <t-table
       v-if="!isMobile"
       :data="list"
@@ -71,6 +66,7 @@
         <span v-else class="text-muted">已确认</span>
       </template>
     </t-table>
+    </div>
 
     <!-- Mobile cards -->
     <div v-if="isMobile" class="mobile-card-list">
@@ -130,6 +126,7 @@ import { formatDate } from '@/utils/format';
 import MessagePlugin from '@/utils/message';
 import { getErrorMessage } from '@/utils/error';
 import { useMobile } from '../../composables/useMobile';
+import AdminMetricCard from '@/components/admin/AdminMetricCard.vue';
 
 interface AlertItem {
   id: string;

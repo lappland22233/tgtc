@@ -49,6 +49,11 @@ export interface DownloadConfigState {
   preferUserAccount: boolean;
   userStreamMaxConcurrency: number;
   userFailureCooldownSeconds: number;
+  maxBatchFiles: number;
+  maxActiveStreams: number;
+  maxActiveStreamsPerUser: number;
+  maxActiveStreamsPerIp: number;
+  maxActiveTasksPerUser: number;
 }
 
 export interface DownloadRuntime {

@@ -1,6 +1,6 @@
 <template>
   <section class="ops-user">
-    <header class="ops-list-head"><h2>TG 用户 {{ userId }}</h2><button class="ops-btn" type="button" @click="refresh">刷新用户</button></header>
+    <header class="ops-list-head"><h2>TG 用户 {{ userId }}</h2><t-button theme="default" variant="outline" type="button" @click="refresh">刷新用户</t-button></header>
     <p v-if="error" role="alert" class="ops-error">{{ error }}</p>
     <p v-else-if="!overview" role="status">正在加载…</p>
     <template v-if="overview">
@@ -17,7 +17,7 @@
         <h3 class="ops-quota__title">每日额度</h3>
         <label>
           单独额度
-          <input v-model.number="quotaInput" type="number" min="1" max="100000" step="1" placeholder="留空并保存 = 清除覆盖" />
+          <t-input-number v-model="quotaInput" :min="1" :max="100000" :step="1" placeholder="留空并保存 = 清除覆盖" />
         </label>
         <p>
           当前来源：{{ quotaSourceLabel || '默认额度' }}。
@@ -25,8 +25,8 @@
           {{ overview.quota.globalLimit ?? overview.quota.limit ?? '—' }} 个/天。
         </p>
         <div class="ops-actions">
-          <button class="ops-btn" type="button" :disabled="saving || !quotaDirty" @click="saveQuota()">保存额度</button>
-          <button class="ops-btn" type="button" :disabled="saving || overview.quota.override == null" @click="clearQuota">清除覆盖</button>
+          <t-button theme="default" variant="outline" type="button" :disabled="saving || !quotaDirty" @click="saveQuota()">保存额度</t-button>
+          <t-button theme="default" variant="outline" type="button" :disabled="saving || overview.quota.override == null" @click="clearQuota">清除覆盖</t-button>
         </div>
       </div>
       <div v-if="overview.ban" class="ops-confirm">
@@ -34,20 +34,20 @@
         <p>{{ formatDateTime(overview.ban.bannedAt, true) }}<span v-if="overview.ban.bannedBy"> · 操作用户 {{ overview.ban.bannedBy }}</span></p>
       </div>
       <template v-else>
-        <button v-if="!showBan" class="ops-btn danger" type="button" @click="showBan = true">封禁 TG 用户</button>
+        <t-button v-if="!showBan" theme="danger" variant="outline" type="button" @click="showBan = true">封禁 TG 用户</t-button>
         <form v-else class="ops-confirm" @submit.prevent="confirmBan">
-          <label>封禁原因<textarea v-model.trim="reason" required maxlength="500" rows="2" /></label>
+          <label>封禁原因<t-textarea v-model="reason" :maxlength="500" :autosize="{ minRows: 2, maxRows: 4 }" /></label>
           <p>封禁用户 {{ userId }} 将取消其未完成的收件任务并撤销有效直链。</p>
           <div class="ops-actions">
-            <button class="ops-btn danger" type="submit" :disabled="saving || !reason.trim()">确认封禁</button>
-            <button class="ops-btn" type="button" :disabled="saving" @click="showBan = false; reason = ''">返回</button>
+            <t-button theme="danger" type="submit" :disabled="saving || !reason.trim()">确认封禁</t-button>
+            <t-button theme="default" variant="outline" type="button" :disabled="saving" @click="showBan = false; reason = ''">返回</t-button>
           </div>
         </form>
       </template>
       <p v-if="notice" role="status">{{ notice }}</p>
     </template>
     <nav class="ops-tabs" aria-label="用户历史分类">
-      <button v-for="option in historyTabs" :key="option.kind" type="button" :aria-pressed="kind === option.kind" @click="kind = option.kind">{{ option.label }}</button>
+      <t-button v-for="option in historyTabs" :key="option.kind" theme="default" :variant="kind === option.kind ? 'base' : 'outline'" type="button" :aria-pressed="kind === option.kind" @click="kind = option.kind">{{ option.label }}</t-button>
     </nav>
     <BotOperationsList :key="kind + revision" :kind="kind" :user-id="userId" @changed="loadUser" />
   </section>

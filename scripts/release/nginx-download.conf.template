@@ -11,7 +11,7 @@
 # 用法：
 #   1) 将 http 段放入 http{}（map 只能在 http 上下文）；
 #   2) 将流式 location 段放入目标 HTTPS server{}；
-#   3) 需要 Nginx 直连 QUIC 时，按实际 Nginx 版本/模块启用下方 HTTPS server 参考；
+#   3) 将下方 HTTPS server 段放入 conf.d，替换域名与证书后即可启用 HTTP/2 与 HTTP/3；
 #   4) 替换 __UPSTREAM__ / __LOG_DIR__ / __DOMAIN__ / 证书路径与可信 CDN 网段；
 #   5) 部署后执行 scripts/release/check-download-proxy.sh 验收。
 #
@@ -165,46 +165,49 @@ location ~ ^/api/files/[^/]+/(download|preview)$ {
 # HTTP/1.1 Upgrade，需要独立 location 转发 Upgrade/Connection，不能由 H3 代替。
 
 
-# ========================== HTTPS / H2 / H3 server 参考（按需启用） ==========================
-# 仅当 `nginx -V` 确认 --with-http_v3_module 且 TLS 库支持 QUIC 时启用 QUIC 监听。
-# 旧版 Nginx 可能使用 `listen 443 ssl http2;` / `listen 443 quic;` 写法，按现网版本调整。
-# 0-RTT 初始关闭，避免非安全方法被 early data 重放；确认安全后再单独评估。
-#
-# server {
-#     listen 443 ssl;
-#     http2 on;
-#     listen 443 quic reuseport;
-#     http3 on;
-#     server_name __DOMAIN__;
-#
-#     ssl_certificate     __CERT_FULLCHAIN__;
-#     ssl_certificate_key __CERT_PRIVATE_KEY__;
-#     ssl_protocols TLSv1.2 TLSv1.3;
-#     ssl_early_data off;
-#
-#     # 由 CDN 回源时，只信任 CDN 回源网段发来的真实 IP 头；不要信任任意来源。
-#     # set_real_ip_from __CDN_TRUSTED_CIDR__;
-#     # real_ip_header X-Forwarded-For;
-#     # real_ip_recursive on;
-#
-#     # 客户端直连源站时通告 H3；CDN 场景由 CDN 管理客户端侧 Alt-Svc。
-#     # 源站 Alt-Svc 不能让不支持回源 H3 的 CDN 自动改用 QUIC。
-#     add_header Alt-Svc 'h3=":443"; ma=300' always;
-#     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
-#
-#     # 常规代理：Nginx → Node 保持 H1.1
-#     location / {
-#         proxy_pass __UPSTREAM__;
-#         proxy_http_version 1.1;
-#         proxy_set_header Host $host;
-#         proxy_set_header X-Real-IP $remote_addr;
-#         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-#         proxy_set_header X-Forwarded-Proto $scheme;
-#     }
-#
-#     # 将上方“流式 location 段”粘贴到这里。
-# }
-#
+# ========================== HTTPS / H2 / H3 server（可直接启用） ==========================
+# 启用前：
+#   1) `nginx -V` 确认 --with-http_v2_module；启用 QUIC 前再确认 --with-http_v3_module 与 TLS 库支持 QUIC；
+#   2) 替换 __DOMAIN__ / 证书路径 / __UPSTREAM__；
+#   3) 防火墙放行 TCP 443；启用 HTTP/3 时再放行 UDP 443；
+#   4) 旧版 Nginx 可能使用 `listen 443 ssl http2;` / `listen 443 quic;`，按现网版本调整。
+# 0-RTT 保持关闭，避免写请求与下载被 early data 重放。
+# TCP 443 同时提供 HTTP/2 与 HTTP/1.1 回退；HTTP/3 失败时客户端会回到 TCP。
+server {
+    listen 443 ssl;
+    http2 on;
+    listen 443 quic reuseport;
+    http3 on;
+    server_name __DOMAIN__;
+
+    ssl_certificate     __CERT_FULLCHAIN__;
+    ssl_certificate_key __CERT_PRIVATE_KEY__;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_early_data off;
+
+    # 由 CDN 回源时，只信任 CDN 回源网段发来的真实 IP 头；不要信任任意来源。
+    # set_real_ip_from __CDN_TRUSTED_CIDR__;
+    # real_ip_header X-Forwarded-For;
+    # real_ip_recursive on;
+
+    # 客户端直连源站时通告 H3。CDN 场景由 CDN 管理客户端侧 Alt-Svc，不要在源站重复通告。
+    # 源站 Alt-Svc 不能让不支持回源 H3 的 CDN 自动改用 QUIC。
+    add_header Alt-Svc 'h3=":443"; ma=300' always;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    # 常规代理：Nginx → Node 保持 H1.1
+    location / {
+        proxy_pass __UPSTREAM__;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # 将上方“流式 location 段”粘贴到这里。
+}
+
 # CDN 配置要点：客户端开 H2/H3；回源优先 H3，能力不足时固定 H2；下载关闭缓存/缓冲/
 # 压缩改写，透传 206/416/If-Range/Retry-After/X-Tgtc-Error-Code，响应开始后不自动重试。
 # Nginx limit_conn 只能限制连接数，不能限制 H2/H3 复用连接上的并发流；并发流由应用层

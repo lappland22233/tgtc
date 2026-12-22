@@ -275,6 +275,31 @@ describe('FolderShareBrowser 目录分页', () => {
     expect(wrapper.find('.load-more-row button').exists()).toBe(true);
     vi.unstubAllGlobals();
   });
+
+  it('多选后右键已选文件会给出下载所选入口', async () => {
+    const wrapper = mount(FolderShareBrowser, {
+      props: {
+        token: 'token',
+        rootFolder: root,
+        initialContents: contents([file('a'), file('b')]),
+        initialBreadcrumb: breadcrumb,
+      },
+      attachTo: document.body,
+      global: {
+        stubs: {
+          't-loading': { template: '<span />' },
+          't-button': { emits: ['click'], template: '<button @click="$emit(\'click\')"><slot /></button>' },
+        },
+      },
+    });
+    const checks = wrapper.findAll('.share-row-check');
+    await checks[0]!.setValue(true);
+    await checks[1]!.setValue(true);
+    await wrapper.findAll('.file-row')[0]!.trigger('contextmenu', { clientX: 20, clientY: 20 });
+    await wrapper.vm.$nextTick();
+    expect(document.body.textContent).toContain('下载所选');
+    wrapper.unmount();
+  });
 });
 
 // Keep the helper close to the tests so response construction remains explicit.

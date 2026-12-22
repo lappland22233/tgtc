@@ -560,6 +560,41 @@ describe('ShareService（L6/N2）', () => {
     });
   });
 
+  describe('getShareDownloadTaskTargets', () => {
+    const otherFileId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+
+    it('分享鉴权失败时整单拒绝', async () => {
+      shareLinkRepo.findOne.mockResolvedValue(null);
+      await expect(service.getShareDownloadTaskTargets('missing-token', [fileId]))
+        .rejects.toThrow(NotFoundException);
+    });
+
+    it('单个文件不可下载时记为该项错误，其余文件继续', async () => {
+      shareLinkRepo.findOne.mockResolvedValue(makeLink({
+        targetType: ShareTargetType.FOLDER,
+        targetId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      }));
+      folderBrowse.assertFileInShare.mockImplementation(async (_link: ShareLink, id: string) => {
+        if (id === otherFileId) throw new NotFoundException('文件不属于此分享');
+      });
+      fileRepo.findOne.mockImplementation(async ({ where }: { where: { id: string } }) => {
+        if (where.id === fileId) return Object.assign(makeFile(), { status: 'ready' });
+        return null;
+      });
+
+      const result = await service.getShareDownloadTaskTargets('tok123456789', [fileId, otherFileId]);
+      expect(result.files.map(file => file.id)).toEqual([fileId]);
+      expect(result.items).toEqual([
+        expect.objectContaining({ fileId, status: 'pending' }),
+        expect.objectContaining({
+          fileId: otherFileId,
+          status: 'error',
+          errorCode: 'DOWNLOAD_FILE_UNAVAILABLE',
+        }),
+      ]);
+    });
+  });
+
   describe('listMyShares / getShareById', () => {
     it('被软删的分享不出现在列表中（查询条件固定 isDeleted=false）', async () => {
       shareLinkRepo.findAndCount = jest.fn(async () => [[], 0]);

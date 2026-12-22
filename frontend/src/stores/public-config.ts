@@ -4,6 +4,8 @@ import api from '../api/client';
 
 /** 标题缺失 / 非字符串 / 空白时的统一回退值，与后端 public-config.service 一致 */
 export const DEFAULT_SITE_TITLE = '文件分发系统';
+/** 批量下载上限缺失时的回退值，与后端 FILE_DOWNLOAD_MAX_BATCH_FILES 默认值一致 */
+export const DEFAULT_DOWNLOAD_MAX_BATCH_FILES = 50;
 
 /** 初始化读取的超时上限：超时或失败均保留当前标题，不阻塞应用启动 */
 const FETCH_TIMEOUT_MS = 2_000;
@@ -17,6 +19,7 @@ const FETCH_TIMEOUT_MS = 2_000;
  */
 export const usePublicConfigStore = defineStore('public-config', () => {
   const siteTitle = ref(DEFAULT_SITE_TITLE);
+  const downloadMaxBatchFiles = ref(DEFAULT_DOWNLOAD_MAX_BATCH_FILES);
   /** 是否至少成功读取过一次服务端标题 */
   const loaded = ref(false);
 
@@ -28,6 +31,12 @@ export const usePublicConfigStore = defineStore('public-config', () => {
   function normalize(value: unknown): string {
     const trimmed = typeof value === 'string' ? value.trim() : '';
     return trimmed || DEFAULT_SITE_TITLE;
+  }
+
+  function normalizeBatchLimit(value: unknown): number {
+    const parsed = typeof value === 'number' ? value : Number(value);
+    if (!Number.isInteger(parsed) || parsed < 1) return DEFAULT_DOWNLOAD_MAX_BATCH_FILES;
+    return Math.min(200, parsed);
   }
 
   /**
@@ -44,6 +53,7 @@ export const usePublicConfigStore = defineStore('public-config', () => {
       .then((res) => {
         if (revision === requestRevision) {
           siteTitle.value = normalize(res.data?.data?.siteTitle);
+          downloadMaxBatchFiles.value = normalizeBatchLimit(res.data?.data?.downloadMaxBatchFiles);
           loaded.value = true;
         }
         return true;
@@ -72,5 +82,5 @@ export const usePublicConfigStore = defineStore('public-config', () => {
     document.title = title;
   }, { immediate: true, flush: 'sync' });
 
-  return { siteTitle, loaded, fetchSiteTitle, setSiteTitle };
+  return { siteTitle, downloadMaxBatchFiles, loaded, fetchSiteTitle, setSiteTitle };
 });

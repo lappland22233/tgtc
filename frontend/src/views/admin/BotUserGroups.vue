@@ -1,7 +1,7 @@
 <template>
   <section class="ops-groups" :aria-label="title">
     <form class="ops-form" @submit.prevent="applyFilters">
-      <label>搜索用户<input v-model.trim="draftKeyword" type="search" maxlength="64" :placeholder="searchPlaceholder" autocomplete="off" /></label>
+      <label>搜索用户<t-input v-model="draftKeyword" maxlength="64" :placeholder="searchPlaceholder" autocomplete="off" /></label>
       <label>时间范围<select v-model="draftRange">
         <option value="all">全部时间</option>
         <option value="24h">近 24 小时</option>
@@ -9,8 +9,8 @@
         <option value="30d">近 30 天</option>
       </select></label>
       <div class="ops-actions">
-        <button class="ops-btn primary" type="submit">查询</button>
-        <button class="ops-btn" type="button" @click="resetFilters">重置</button>
+        <t-button theme="primary" type="submit">查询</t-button>
+        <t-button theme="default" variant="outline" type="button" @click="resetFilters">重置</t-button>
       </div>
     </form>
 
@@ -19,7 +19,7 @@
         <h2>{{ title }}</h2>
         <p class="ops-group-hint">{{ hint }}</p>
       </div>
-      <button class="ops-btn" type="button" :disabled="loading" @click="loadRows">刷新</button>
+      <t-button theme="default" variant="outline" type="button" :disabled="loading" @click="loadRows">刷新</t-button>
     </div>
 
     <p v-if="error" role="alert" class="ops-error">{{ error }}</p>
@@ -49,8 +49,8 @@
     <nav v-if="!loading && !error && total > 0" class="ops-pages" aria-label="用户列表分页">
       <span>共 {{ total }} 位用户，第 {{ page }} / {{ pages }} 页</span>
       <div class="ops-actions">
-        <button class="ops-btn" type="button" :disabled="page <= 1" @click="goTo(page - 1)">上一页</button>
-        <button class="ops-btn" type="button" :disabled="page >= pages" @click="goTo(page + 1)">下一页</button>
+        <t-button theme="default" variant="outline" type="button" :disabled="page <= 1" @click="goTo(page - 1)">上一页</t-button>
+        <t-button theme="default" variant="outline" type="button" :disabled="page >= pages" @click="goTo(page + 1)">下一页</t-button>
       </div>
     </nav>
   </section>

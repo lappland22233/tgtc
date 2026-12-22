@@ -1,20 +1,20 @@
 <template>
   <section class="ops-list" :aria-label="listTitle">
     <form class="ops-form" @submit.prevent="applyFilters">
-      <label v-if="kind !== 'audit'">收件 Bot ID<input v-model.trim="draft.bot" inputmode="numeric" pattern="[0-9]+" autocomplete="off" /></label>
-      <label v-if="!userId && kind !== 'audit'">TG 用户 ID<input v-model.trim="draft.user" inputmode="numeric" pattern="[0-9]+" autocomplete="off" /></label>
+      <label v-if="kind !== 'audit'">收件 Bot ID<t-input v-model="draft.bot" autocomplete="off" /></label>
+      <label v-if="!userId && kind !== 'audit'">TG 用户 ID<t-input v-model="draft.user" autocomplete="off" /></label>
       <label v-if="kind !== 'audit'">状态<select v-model="draft.status">
         <option v-for="value in allowedStatuses" :key="value" :value="value">{{ labels[value] }}</option>
       </select></label>
       <label>开始时间<input v-model="draft.from" type="datetime-local" /></label>
       <label>结束时间<input v-model="draft.to" type="datetime-local" /></label>
       <div class="ops-actions">
-        <button class="ops-btn primary" type="submit">筛选</button>
-        <button class="ops-btn" type="button" @click="resetFilters">重置</button>
+        <t-button theme="primary" type="submit">筛选</t-button>
+        <t-button theme="default" variant="outline" type="button" @click="resetFilters">重置</t-button>
       </div>
     </form>
     <p v-if="filterError" role="alert" class="ops-error">{{ filterError }}</p>
-    <div class="ops-list-head"><h2>{{ listTitle }}</h2><button class="ops-btn" type="button" @click="loadRows">刷新</button></div>
+    <div class="ops-list-head"><h2>{{ listTitle }}</h2><t-button theme="default" variant="outline" type="button" @click="loadRows">刷新</t-button></div>
     <p v-if="notice" role="status">{{ notice }}</p>
     <p v-if="error" class="ops-error" role="alert">{{ error }}</p>
     <p v-if="loading" role="status">正在加载…</p>
@@ -58,21 +58,21 @@
           </template>
         </dl>
         <div v-if="row.kind === 'queue' && (row.status === 'queued' || row.status === 'running')" class="ops-actions">
-          <button class="ops-btn danger" type="button" :disabled="changing" @click="pending = row.id">取消任务</button>
+          <t-button theme="danger" variant="outline" type="button" :disabled="changing" @click="pending = row.id">取消任务</t-button>
         </div>
         <div v-if="row.kind === 'grants' && row.status === 'active'" class="ops-actions">
-          <button class="ops-btn" type="button" :disabled="replaying === row.id" @click="replay(row.id)">查看直链</button>
-          <button class="ops-btn danger" type="button" :disabled="changing" @click="pending = row.id">撤销直链</button>
+          <t-button theme="default" variant="outline" type="button" :disabled="replaying === row.id" @click="replay(row.id)">查看直链</t-button>
+          <t-button theme="danger" variant="outline" type="button" :disabled="changing" @click="pending = row.id">撤销直链</t-button>
         </div>
         <div v-if="revealed?.id === row.id" class="ops-form">
-          <label>有效直链<input :value="revealed.url" readonly @focus="($event.target as HTMLInputElement).select()" /></label>
-          <button class="ops-btn" type="button" @click="revealed = null">收起</button>
+          <label>有效直链<t-input :value="revealed.url" readonly /></label>
+          <t-button theme="default" variant="outline" type="button" @click="revealed = null">收起</t-button>
         </div>
         <div v-if="pending === row.id" class="ops-confirm" role="group" aria-label="确认操作">
           <p>{{ row.kind === 'queue' ? '确定取消此收件任务？' : '确定撤销此直链？原链接将停止提供下载。' }}</p>
           <div class="ops-actions">
-            <button class="ops-btn danger" type="button" :disabled="changing" @click="confirmChange(row.kind, row.id)">{{ row.kind === 'queue' ? '确认取消任务' : '确认撤销直链' }}</button>
-            <button class="ops-btn" type="button" :disabled="changing" @click="pending = ''">返回</button>
+            <t-button theme="danger" type="button" :disabled="changing" @click="confirmChange(row.kind, row.id)">{{ row.kind === 'queue' ? '确认取消任务' : '确认撤销直链' }}</t-button>
+            <t-button theme="default" variant="outline" type="button" :disabled="changing" @click="pending = ''">返回</t-button>
           </div>
         </div>
       </template>
@@ -80,8 +80,8 @@
     <nav v-if="!loading && !error && total > 0" class="ops-pages" aria-label="记录分页">
       <span>共 {{ total }} 条，第 {{ page }} / {{ pages }} 页</span>
       <div class="ops-actions">
-        <button class="ops-btn" type="button" :disabled="page <= 1" @click="goTo(page - 1)">上一页</button>
-        <button class="ops-btn" type="button" :disabled="page >= pages" @click="goTo(page + 1)">下一页</button>
+        <t-button theme="default" variant="outline" type="button" :disabled="page <= 1" @click="goTo(page - 1)">上一页</t-button>
+        <t-button theme="default" variant="outline" type="button" :disabled="page >= pages" @click="goTo(page + 1)">下一页</t-button>
       </div>
     </nav>
   </section>
@@ -158,6 +158,8 @@ let linkRequest: AbortController | undefined;
 let disposed = false;
 
 function applyFilters() {
+  draft.bot = draft.bot.trim();
+  draft.user = draft.user.trim();
   filterError.value = '';
   if ([draft.bot, draft.user].some(value => value && !/^\d+$/.test(value))) {
     filterError.value = '收件 Bot ID 和 TG 用户 ID 只能包含数字。';

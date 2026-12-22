@@ -12,18 +12,18 @@
       </t-radio-group>
     </div>
 
-    <div class="email-stats-card">
-      <div class="email-stats-title">验证邮件发送统计</div>
-      <div class="email-stats-grid">
-        <div><span>请求数</span><strong>{{ emailStats.total }}</strong></div>
-        <div><span>发送请求成功</span><strong class="success-text">{{ emailStats.success }}</strong></div>
-        <div><span>失败</span><strong class="failure-text">{{ emailStats.failure }}</strong></div>
-        <div><span>未知</span><strong>{{ emailStats.unknown }}</strong></div>
-        <div><span>SMTP接受率</span><strong>{{ emailStats.successRate }}%</strong></div>
+    <div class="card">
+      <h3 class="card-title">验证邮件发送统计</h3>
+      <div class="metrics-grid">
+        <AdminMetricCard label="请求数" :value="emailStats.total" />
+        <AdminMetricCard label="发送请求成功" :value="emailStats.success" tone="ok" />
+        <AdminMetricCard label="失败" :value="emailStats.failure" tone="err" />
+        <AdminMetricCard label="未知" :value="emailStats.unknown" />
+        <AdminMetricCard label="SMTP接受率" :value="`${emailStats.successRate}%`" />
       </div>
-      <div class="email-stats-result" :class="`result-${emailStats.result}`">
+      <p class="email-stats-result" :class="`result-${emailStats.result}`">
         {{ emailResultLabel }}（成功仅表示 SMTP 接受发送请求，不代表最终到达）
-      </div>
+      </p>
     </div>
 
     <!-- 筛选栏 -->
@@ -301,6 +301,7 @@ import MessagePlugin from '@/utils/message';
 import client from '../../api/client';
 import { useMobile } from '../../composables/useMobile';
 import { formatLogTimestamp } from '@/utils/format';
+import AdminMetricCard from '@/components/admin/AdminMetricCard.vue';
 
 interface AuditLogItem {
   id: string;

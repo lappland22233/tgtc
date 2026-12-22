@@ -50,6 +50,7 @@ declare module 'vue' {
     PreviewTextPanel: typeof import('./src/components/file/PreviewTextPanel.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
+    SelectionContextMenu: typeof import('./src/components/file/SelectionContextMenu.vue')['default']
     SideNav: typeof import('./src/components/SideNav.vue')['default']
     TagManager: typeof import('./src/components/TagManager.vue')['default']
     TAlert: typeof import('tdesign-vue-next')['Alert']

@@ -37,6 +37,11 @@ vi.mock('../utils/message', () => ({
   },
 }));
 
+const publicConfigState = { loaded: true, downloadMaxBatchFiles: 50, fetchSiteTitle: vi.fn() };
+vi.mock('./public-config', () => ({
+  usePublicConfigStore: () => publicConfigState,
+}));
+
 function queuedView(overrides: Record<string, unknown> = {}) {
   return {
     taskId: 'task-1',
@@ -66,6 +71,8 @@ describe('downloads store', () => {
     messageSuccess.mockReset();
     messageError.mockReset();
     messageWarning.mockReset();
+    publicConfigState.loaded = true;
+    publicConfigState.downloadMaxBatchFiles = 50;
   });
 
   it.each([404, 410])('clears a permanently missing download task (%s)', async (status) => {
@@ -532,6 +539,141 @@ describe('downloads store', () => {
       await vi.advanceTimersByTimeAsync(600);
       expect(fetchDownloadTask).toHaveBeenCalledTimes(1);
       expect(triggerBrowserDownload).toHaveBeenCalledWith('/api/files/f1/download?taskTicket=ok', 'a.bin');
+      store.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('批量激活遇容量 429 时提示连接繁忙并自动续跑', async () => {
+    vi.useFakeTimers();
+    try {
+      createDownloadBatch.mockResolvedValueOnce({
+        batchId: 'batch-capacity',
+        items: [{ fileId: 'f1', taskId: 'task-1', status: 'pending' }],
+      });
+      activateDownloadTask
+        .mockRejectedValueOnce({
+          response: {
+            status: 429,
+            data: { errorCode: 'DOWNLOAD_STREAM_CAPACITY_EXCEEDED', retryAfterMs: 4_000 },
+          },
+        })
+        .mockResolvedValueOnce({
+          taskId: 'task-1',
+          status: 'streamable',
+          expectedSize: 10,
+          downloadUrl: '/api/files/f1/download?taskTicket=ok',
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        });
+      const store = useDownloadsStore();
+      await store.requestBatch([{ fileId: 'f1', fileName: 'a.bin', size: 10 }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.batches[0].pausedReason).toBe('capacity');
+      expect(store.batches[0].message).toContain('下载连接繁忙');
+      await vi.advanceTimersByTimeAsync(4_100);
+      expect(activateDownloadTask).toHaveBeenCalledTimes(2);
+      store.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('超过公开上限时拆成顺序批次，且等上一批 pending 清空后再创建下一批', async () => {
+    vi.useFakeTimers();
+    try {
+      publicConfigState.downloadMaxBatchFiles = 1;
+      createDownloadBatch
+        .mockResolvedValueOnce({
+          batchId: 'batch-a',
+          items: [{ fileId: 'f1', taskId: 'task-1', status: 'pending' }],
+        })
+        .mockResolvedValueOnce({
+          batchId: 'batch-b',
+          items: [{ fileId: 'f2', taskId: 'task-2', status: 'pending' }],
+        });
+      activateDownloadTask.mockImplementation(async (taskId: string) => ({
+        taskId,
+        status: 'streamable',
+        expectedSize: 10,
+        downloadUrl: `/api/files/${taskId}/download?taskTicket=t`,
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      }));
+      const store = useDownloadsStore();
+      await store.requestBatch([
+        { fileId: 'f1', fileName: 'a.bin' },
+        { fileId: 'f2', fileName: 'b.bin' },
+      ]);
+      expect(createDownloadBatch).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(1_200);
+      expect(createDownloadBatch).toHaveBeenCalledTimes(2);
+      expect(createDownloadBatch.mock.calls[1][0]).toEqual(['f2']);
+      store.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('取消批次只取消尚未交给浏览器的任务', async () => {
+    vi.useFakeTimers();
+    try {
+      createDownloadBatch.mockResolvedValueOnce({
+        batchId: 'batch-cancel',
+        items: [
+          { fileId: 'f1', taskId: 'task-1', status: 'pending' },
+          { fileId: 'f2', taskId: 'task-2', status: 'pending' },
+        ],
+      });
+      activateDownloadTask.mockResolvedValue({
+        taskId: 'task-1',
+        status: 'queued',
+        expectedSize: 10,
+        retryAfterMs: 5_000,
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      });
+      cancelDownloadTask.mockResolvedValue({ taskId: 'task-1', status: 'cancelled' });
+      const store = useDownloadsStore();
+      const batch = await store.requestBatch([
+        { fileId: 'f1', fileName: 'a.bin' },
+        { fileId: 'f2', fileName: 'b.bin' },
+      ]);
+      await vi.advanceTimersByTimeAsync(0);
+      await store.cancelBatch(batch!.id);
+      expect(cancelDownloadTask).toHaveBeenCalled();
+      expect(store.batches[0].cancelled).toBe(true);
+      store.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('分享批量凭据失效时暂停，恢复后继续激活', async () => {
+    vi.useFakeTimers();
+    try {
+      createDownloadBatch.mockResolvedValueOnce({
+        batchId: 'batch-share',
+        items: [{ fileId: 'f1', taskId: 'task-1', status: 'pending' }],
+      });
+      activateDownloadTask
+        .mockRejectedValueOnce({ response: { status: 401 } })
+        .mockResolvedValueOnce({
+          taskId: 'task-1',
+          status: 'streamable',
+          expectedSize: 10,
+          downloadUrl: '/api/s/token/download/f1?taskTicket=ok',
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        });
+      const store = useDownloadsStore();
+      const batch = await store.requestBatch(
+        [{ fileId: 'f1', fileName: 'a.bin' }],
+        { kind: 'share', token: 'token' },
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.batches[0].pausedReason).toBe('credential');
+      store.resumeBatch(batch!.id);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(activateDownloadTask).toHaveBeenCalledTimes(2);
       store.stopAll();
     } finally {
       vi.useRealTimers();

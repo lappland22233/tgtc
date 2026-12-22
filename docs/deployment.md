@@ -262,7 +262,7 @@ HTTP 服务器参数：活动连接空闲超时默认 `240` 秒（`HTTP_IDLE_TIM
 - CDN 对下载关闭缓存/缓冲/压缩改写，透传 `206/416`、`Range`/`If-Range`、`Retry-After`、`X-Tgtc-Error-Code`，响应开始后不对失败流自动重试；源站仅允许 CDN 网段回源并正确还原客户端 IP。
 - 可信代理：Nginx 只信任 CDN 回源网段发来的真实 IP 头；后端 `TRUST_PROXY_HOPS` 必须等于实际可信层数（CDN + Nginx 通常为 2），避免分享/登录态/限流全部落入 CDN 单一 IP 桶或被伪造 XFF。
 - HTTP/2/3 仅降低客户端到边缘的连接数，源站流数、FD、内存不变；应用层三层活跃流硬上限仍是并发控制权威。回滚顺序：CDN 回源降 H2 → 停止源站 `Alt-Svc` → 关闭 UDP QUIC；TCP 上的 H2/H1.1 始终保留，Node 无需降级。
-- 部署后执行 `scripts/release/check-download-proxy.sh` 的 Range/If-Range/206/416 探针对 H1.1、H2 分别复测；具备 curl H3 能力时追加 `--http3-only` 探针，无法建立 QUIC 必须标记未验证/失败，不得当作通过。
+- 部署后执行 `scripts/release/check-download-proxy.sh`：默认协议与 `curl --http2` 分别复测 Range/If-Range/206/416；`curl` 具备 HTTP/3 能力时追加 `--http3-only` 探针，无法建立 QUIC 记失败。`curl` 无 H3 能力时记未验证；设置 `TGTC_REQUIRE_HTTP3=1` 时视为失败。
 
 
 
