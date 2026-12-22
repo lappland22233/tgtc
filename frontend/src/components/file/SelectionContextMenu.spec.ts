@@ -91,6 +91,22 @@ describe('SelectionContextMenu', () => {
     wrapper.unmount();
   });
 
+  it('键盘或辅助技术触发的外部 click 会关闭菜单', async () => {
+    const wrapper = mount(SelectionContextMenu, {
+      props: {
+        visible: true,
+        x: 20,
+        y: 20,
+        count: 1,
+        actions: [{ id: 'download', label: '下载' }],
+      },
+      attachTo: document.body,
+    });
+    document.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(wrapper.emitted('update:visible')?.[0]).toEqual([false]);
+    wrapper.unmount();
+  });
+
   it('卸载后不再响应 Escape', async () => {
     const wrapper = mount(SelectionContextMenu, {
       props: {

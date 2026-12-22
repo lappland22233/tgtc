@@ -54,6 +54,9 @@ const pos = reactive({ x: 0, y: 0 });
 /** 当前仍按下的指针。菜单打开时若手势未结束，要等这些指针抬起后才允许外部关闭。 */
 const activePointers = new Set<number>();
 let dismissArmed = false;
+/** 触摸长按松手后通常还会补一次 click；这次 click 不能当成外部关闭。 */
+let ignoreReleaseClick = false;
+let lastPointerType = '';
 
 function emitAction(id: string) {
   emit('action', id);
@@ -76,29 +79,56 @@ function onKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') close();
 }
 
+function isInsideMenu(target: EventTarget | null): boolean {
+  return Boolean(target && menuRef.value?.contains(target as Node));
+}
+
 function onPointerDown(event: PointerEvent) {
+  lastPointerType = event.pointerType;
   activePointers.add(event.pointerId);
   if (!props.visible) return;
   if (!dismissArmed) {
     if (activePointers.size === 1) return;
     dismissArmed = true;
   }
-  const target = event.target as Node | null;
-  if (target && menuRef.value?.contains(target)) return;
+  if (isInsideMenu(event.target)) return;
   close();
 }
 
 function onPointerUp(event: PointerEvent) {
   activePointers.delete(event.pointerId);
-  if (props.visible && activePointers.size === 0) dismissArmed = true;
+  if (props.visible && activePointers.size === 0) {
+    dismissArmed = true;
+    if (event.pointerType === 'touch' || event.pointerType === 'pen') {
+      ignoreReleaseClick = true;
+    }
+  }
+}
+
+function onDocClick(event: MouseEvent) {
+  if (!props.visible || !dismissArmed) return;
+  if (ignoreReleaseClick) {
+    ignoreReleaseClick = false;
+    return;
+  }
+  if (isInsideMenu(event.target)) return;
+  close();
+}
+
+function onFocusIn(event: FocusEvent) {
+  if (!props.visible || !dismissArmed) return;
+  if (isInsideMenu(event.target)) return;
+  close();
 }
 
 watch(() => props.visible, (visible) => {
   if (!visible) {
     dismissArmed = false;
+    ignoreReleaseClick = false;
     return;
   }
   dismissArmed = activePointers.size === 0;
+  ignoreReleaseClick = dismissArmed && (lastPointerType === 'touch' || lastPointerType === 'pen');
   pos.x = props.x;
   pos.y = props.y;
   void nextTick(() => adjustPosition());
@@ -106,12 +136,16 @@ watch(() => props.visible, (visible) => {
 
 onMounted(() => {
   document.addEventListener('keydown', onKeydown);
+  document.addEventListener('click', onDocClick);
+  document.addEventListener('focusin', onFocusIn);
   document.addEventListener('pointerdown', onPointerDown, true);
   document.addEventListener('pointerup', onPointerUp, true);
   document.addEventListener('pointercancel', onPointerUp, true);
 });
 onUnmounted(() => {
   document.removeEventListener('keydown', onKeydown);
+  document.removeEventListener('click', onDocClick);
+  document.removeEventListener('focusin', onFocusIn);
   document.removeEventListener('pointerdown', onPointerDown, true);
   document.removeEventListener('pointerup', onPointerUp, true);
   document.removeEventListener('pointercancel', onPointerUp, true);
