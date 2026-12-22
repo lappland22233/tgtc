@@ -51,8 +51,9 @@ const emit = defineEmits<{
 
 const menuRef = ref<HTMLElement | null>(null);
 const pos = reactive({ x: 0, y: 0 });
-/** 长按松手后浏览器会补一次 click；这段时间内忽略外部点击，避免菜单刚打开就被关掉。 */
-let ignoreOutsideClickUntil = 0;
+/** 长按打开菜单时手指往往还按着；松手后的合成 click 不能立刻关掉菜单。 */
+let touchGestureActive = false;
+let consumeReleaseClick = false;
 
 function emitAction(id: string) {
   emit('action', id);
@@ -73,7 +74,10 @@ function close() {
 
 function onDocClick() {
   if (!props.visible) return;
-  if (Date.now() < ignoreOutsideClickUntil) return;
+  if (consumeReleaseClick) {
+    consumeReleaseClick = false;
+    return;
+  }
   close();
 }
 
@@ -81,9 +85,32 @@ function onKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') close();
 }
 
+function onTouchStart() {
+  touchGestureActive = true;
+}
+
+function onTouchEnd() {
+  touchGestureActive = false;
+}
+
+function onPointerDown(event: PointerEvent) {
+  if (event.pointerType === 'touch' || event.pointerType === 'pen') {
+    touchGestureActive = true;
+  }
+}
+
+function onPointerUp(event: PointerEvent) {
+  if (event.pointerType === 'touch' || event.pointerType === 'pen') {
+    touchGestureActive = false;
+  }
+}
+
 watch(() => props.visible, (visible) => {
-  if (!visible) return;
-  ignoreOutsideClickUntil = Date.now() + 400;
+  if (!visible) {
+    consumeReleaseClick = false;
+    return;
+  }
+  consumeReleaseClick = touchGestureActive;
   pos.x = props.x;
   pos.y = props.y;
   void nextTick(() => adjustPosition());
@@ -92,10 +119,22 @@ watch(() => props.visible, (visible) => {
 onMounted(() => {
   document.addEventListener('click', onDocClick);
   document.addEventListener('keydown', onKeydown);
+  document.addEventListener('touchstart', onTouchStart, true);
+  document.addEventListener('touchend', onTouchEnd, true);
+  document.addEventListener('touchcancel', onTouchEnd, true);
+  document.addEventListener('pointerdown', onPointerDown, true);
+  document.addEventListener('pointerup', onPointerUp, true);
+  document.addEventListener('pointercancel', onPointerUp, true);
 });
 onUnmounted(() => {
   document.removeEventListener('click', onDocClick);
   document.removeEventListener('keydown', onKeydown);
+  document.removeEventListener('touchstart', onTouchStart, true);
+  document.removeEventListener('touchend', onTouchEnd, true);
+  document.removeEventListener('touchcancel', onTouchEnd, true);
+  document.removeEventListener('pointerdown', onPointerDown, true);
+  document.removeEventListener('pointerup', onPointerUp, true);
+  document.removeEventListener('pointercancel', onPointerUp, true);
 });
 </script>
 
