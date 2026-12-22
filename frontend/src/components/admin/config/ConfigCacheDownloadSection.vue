@@ -135,6 +135,36 @@
           <span class="cfg-control-hint">下载任务状态（排队/可下载）的保留时间</span>
         </div>
       </t-form-item>
+      <t-form-item label="单次批量下载上限 (个)">
+        <div class="cfg-control-row">
+          <t-input-number v-model="downloadConfig.maxBatchFiles" :min="1" :max="200" :step="1" />
+          <span class="cfg-control-hint">单次批量下载允许的文件数；超出后前端会按该上限拆成顺序批次</span>
+        </div>
+      </t-form-item>
+      <t-form-item label="全局活跃下载流上限">
+        <div class="cfg-control-row">
+          <t-input-number v-model="downloadConfig.maxActiveStreams" :min="8" :max="4096" :step="1" />
+          <span class="cfg-control-hint">全进程同时进行的流式下载响应硬上限，HTTP/2 与 HTTP/3 复用连接后仍以此为准</span>
+        </div>
+      </t-form-item>
+      <t-form-item label="单用户活跃下载流上限">
+        <div class="cfg-control-row">
+          <t-input-number v-model="downloadConfig.maxActiveStreamsPerUser" :min="1" :max="64" :step="1" />
+          <span class="cfg-control-hint">单个登录用户或 API Key 同时活跃的下载响应上限</span>
+        </div>
+      </t-form-item>
+      <t-form-item label="单 IP 活跃下载流上限">
+        <div class="cfg-control-row">
+          <t-input-number v-model="downloadConfig.maxActiveStreamsPerIp" :min="1" :max="128" :step="1" />
+          <span class="cfg-control-hint">匿名分享、Bot 直链与媒体流按客户端 IP 计算的并发上限</span>
+        </div>
+      </t-form-item>
+      <t-form-item label="单用户未交接任务上限">
+        <div class="cfg-control-row">
+          <t-input-number v-model="downloadConfig.maxActiveTasksPerUser" :min="1" :max="64" :step="1" />
+          <span class="cfg-control-hint">单个用户同时持有的 queued/streamable 下载任务上限，pending 批次不计入</span>
+        </div>
+      </t-form-item>
       <t-form-item>
         <div class="flex flex-wrap items-center gap-2">
           <t-button theme="primary" :disabled="!downloadLoaded" @click="emit('save-download')">保存调度配置</t-button>

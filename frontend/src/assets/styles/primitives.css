@@ -440,6 +440,15 @@
     margin-top: 8px;
   }
 
+  .toolbar,
+  .table-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+
   /* --- Admin Main Overflow Guard (replaces admin-content.css) --- */
   .workspace-main--admin :where(.card, .stat-card, .metric-card, .t-tabs, .t-table, .t-form__controls) {
     min-inline-size: 0;

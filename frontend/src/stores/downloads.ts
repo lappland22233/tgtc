@@ -14,8 +14,9 @@ import {
   type DownloadTaskView,
 } from '../api/download-task';
 import { triggerBrowserDownload } from '../utils/download';
-import { getDownloadErrorMessage } from '../utils/error';
+import { getApiErrorDetails, getDownloadErrorMessage } from '../utils/error';
 import MessagePlugin from '../utils/message';
+import { usePublicConfigStore } from './public-config';
 
 /** 前端任务模型（在服务端任务之上补充展示所需的文件名与来源页） */
 export interface DownloadJob {
@@ -53,7 +54,7 @@ export interface DownloadBatch {
   context: DownloadTaskContext;
   items: BatchDownloadItem[];
   createdAt: number;
-  pausedReason?: 'rate' | 'credential';
+  pausedReason?: 'rate' | 'capacity' | 'credential';
   message?: string;
   cancelled?: boolean;
   finished?: boolean;
@@ -403,14 +404,102 @@ export const useDownloadsStore = defineStore('downloads', () => {
     }
   }
 
+  function chunkBatchInputs<T>(items: T[], size: number): T[][] {
+    const chunks: T[][] = [];
+    for (let index = 0; index < items.length; index += size) {
+      chunks.push(items.slice(index, index + size));
+    }
+    return chunks;
+  }
+
+  function batchHasUnactivatedItems(batch: DownloadBatch): boolean {
+    return batch.items.some(item => item.status === 'pending' || item.status === 'activating');
+  }
+
+  async function waitUntilBatchPendingCleared(batch: DownloadBatch, generation: number): Promise<void> {
+    while (
+      generation === batchGeneration
+      && !batch.cancelled
+      && (batch.pausedReason || batchHasUnactivatedItems(batch))
+    ) {
+      await delay(200);
+    }
+  }
+
+  async function resolveBatchLimit(): Promise<number> {
+    const publicConfig = usePublicConfigStore();
+    if (!publicConfig.loaded) await publicConfig.fetchSiteTitle();
+    return publicConfig.downloadMaxBatchFiles;
+  }
+
+  async function continueChunkedBatches(
+    chunks: Array<Array<{ fileId: string; fileName: string; size?: number }>>,
+    context: DownloadTaskContext,
+    previous: DownloadBatch,
+    generation: number,
+  ): Promise<void> {
+    let current = previous;
+    for (const chunk of chunks) {
+      await waitUntilBatchPendingCleared(current, generation);
+      if (generation !== batchGeneration || current.cancelled) return;
+      try {
+        const next = await createSingleBatch(chunk, context, generation);
+        if (!next) return;
+        current = next;
+      } catch (error) {
+        recordFailedChunk(chunk, context, error);
+        return;
+      }
+    }
+  }
+
+  function recordFailedChunk(
+    chunk: Array<{ fileId: string; fileName: string; size?: number }>,
+    context: DownloadTaskContext,
+    error: unknown,
+  ): void {
+    const message = getDownloadErrorMessage(error) ?? '后续批次创建失败，剩余文件未开始';
+    const batch: DownloadBatch = {
+      id: `local:${++batchSequence}`,
+      contextKey: downloadContextKey(context),
+      context,
+      items: chunk.map(item => ({
+        fileId: item.fileId,
+        fileName: item.fileName,
+        size: item.size,
+        status: 'error',
+        message,
+      })),
+      createdAt: Date.now(),
+      finished: true,
+      message,
+    };
+    batches.value = [...batches.value, batch];
+    MessagePlugin.warning(message);
+  }
+
   /** 请求批量下载：创建 pending 批次后由客户端按顺序激活，绝不并发创建全部资源预约。 */
   async function requestBatch(
     inputs: Array<{ fileId: string; fileName: string; size?: number }>,
     context: DownloadTaskContext = { kind: 'user' },
   ): Promise<DownloadBatch | null> {
     if (inputs.length === 0) return null;
-    // 批次大小上限由后端动态配置 FILE_DOWNLOAD_MAX_BATCH_FILES 与 DTO 校验裁决，前端不重复硬编码。
     const generation = batchGeneration;
+    const limit = await resolveBatchLimit();
+    if (generation !== batchGeneration) return null;
+    const chunks = chunkBatchInputs(inputs, Math.max(1, limit));
+    const first = await createSingleBatch(chunks[0]!, context, generation);
+    if (first && chunks.length > 1) {
+      void continueChunkedBatches(chunks.slice(1), context, first, generation);
+    }
+    return first;
+  }
+
+  async function createSingleBatch(
+    inputs: Array<{ fileId: string; fileName: string; size?: number }>,
+    context: DownloadTaskContext,
+    generation: number,
+  ): Promise<DownloadBatch | null> {
     const view = await createDownloadBatch(inputs.map(item => item.fileId), {}, context);
     if (generation !== batchGeneration) return null;
     const inputMap = new Map(inputs.map(item => [item.fileId, item]));
@@ -505,10 +594,15 @@ export const useDownloadsStore = defineStore('downloads', () => {
           if (errorStatus(error) === 429) {
             item.status = 'pending';
             const waitMs = errorRetryAfter(error);
-            batch.pausedReason = 'rate';
-            batch.message = `下载频率受限，${Math.max(1, Math.ceil(waitMs / 1000))} 秒后自动继续（${item.fileName}）`;
+            const code = String(getApiErrorDetails(error).code ?? '').toUpperCase();
+            const capacityLimited = code === 'DOWNLOAD_STREAM_CAPACITY_EXCEEDED'
+              || code === 'DOWNLOAD_SERVER_BUSY';
+            batch.pausedReason = capacityLimited ? 'capacity' : 'rate';
+            batch.message = capacityLimited
+              ? `下载连接繁忙，${Math.max(1, Math.ceil(waitMs / 1000))} 秒后自动继续（${item.fileName}）`
+              : `下载频率受限，${Math.max(1, Math.ceil(waitMs / 1000))} 秒后自动继续（${item.fileName}）`;
             scheduleBatch(batch.id, waitMs, () => {
-              if (batch.pausedReason === 'rate') {
+              if (batch.pausedReason === 'rate' || batch.pausedReason === 'capacity') {
                 batch.pausedReason = undefined;
                 batch.message = undefined;
                 void pumpBatch(batch);

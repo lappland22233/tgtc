@@ -105,7 +105,16 @@
       </button>
 
       <!-- 文件行 -->
-      <div v-for="file in currentContents.files" :key="file.id" class="share-row file-row">
+      <div
+        v-for="file in currentContents.files"
+        :key="file.id"
+        class="share-row file-row"
+        @contextmenu.prevent="openShareMenu($event, file)"
+        @touchstart="onShareTouchStart($event, file)"
+        @touchmove="onShareTouchMove"
+        @touchend="onShareTouchEnd"
+        @touchcancel="onShareTouchEnd"
+      >
         <span class="col col-name">
           <input
             v-if="!file.status || file.status === 'ready'"
@@ -170,6 +179,16 @@
         ← 返回上级
       </t-button>
     </div>
+
+    <SelectionContextMenu
+      v-model:visible="shareMenu.visible"
+      :x="shareMenu.x"
+      :y="shareMenu.y"
+      :count="shareMenu.count"
+      :actions="shareMenu.actions"
+      aria-label="分享文件操作菜单"
+      @action="onShareMenuAction"
+    />
   </div>
 </template>
 
@@ -183,6 +202,7 @@ import { triggerBrowserDownload, LARGE_FILE_DOWNLOAD_TIP, isLargeFile } from '@/
 import { isPreviewable, getPreviewKind, buildSharePreviewUrl, buildShareThumbnailUrl } from '@/utils/preview';
 import { formatSizeCompact as formatSize } from '@/utils/format';
 import ThumbnailImg from '@/components/ThumbnailImg.vue';
+import SelectionContextMenu, { type SelectionMenuAction } from '@/components/file/SelectionContextMenu.vue';
 import { useMediaPlaybackStore, type MediaSessionItem } from '../../stores/mediaPlayback';
 
 interface FolderSummary {
@@ -239,6 +259,16 @@ const allSelected = computed(() =>
 );
 const shareContextKey = computed(() => downloadContextKey({ kind: 'share', token: props.token }));
 const shareBatch = computed(() => downloads.latestBatchForContext(shareContextKey.value));
+const shareMenu = reactive({
+  visible: false,
+  x: 0,
+  y: 0,
+  count: 0,
+  fileIds: [] as string[],
+  actions: [] as SelectionMenuAction[],
+});
+let shareLongPressTimer: ReturnType<typeof setTimeout> | null = null;
+const shareTouchStart = { x: 0, y: 0 };
 
 function toggleFileSelect(fileId: string): void {
   const index = selectedFileIds.value.indexOf(fileId);
@@ -252,6 +282,76 @@ function toggleSelectAll(): void {
   } else {
     selectedFileIds.value = selectableFiles.value.map(file => file.id);
   }
+}
+
+function resolveShareMenuFileIds(file: FileSummary): string[] {
+  if (selectedFileIds.value.includes(file.id) && selectedFileIds.value.length > 1) {
+    return [...selectedFileIds.value];
+  }
+  if (!file.status || file.status === 'ready') selectedFileIds.value = [file.id];
+  return [file.id];
+}
+
+function openShareMenuAt(x: number, y: number, file: FileSummary) {
+  const fileIds = resolveShareMenuFileIds(file);
+  shareMenu.fileIds = fileIds;
+  shareMenu.count = fileIds.length;
+  shareMenu.x = x;
+  shareMenu.y = y;
+  shareMenu.actions = fileIds.length > 1
+    ? [{ id: 'batch-download', label: '下载所选' }]
+    : [
+        { id: 'download', label: '下载' },
+        ...(isPreviewable(file.mimeType, file.name) ? [{ id: 'preview', label: '预览' }] : []),
+      ];
+  shareMenu.visible = true;
+}
+
+function openShareMenu(event: MouseEvent, file: FileSummary) {
+  openShareMenuAt(event.clientX, event.clientY, file);
+}
+
+function onShareTouchStart(event: TouchEvent, file: FileSummary) {
+  if (event.touches.length !== 1) {
+    onShareTouchEnd();
+    return;
+  }
+  const touch = event.touches[0]!;
+  shareTouchStart.x = touch.clientX;
+  shareTouchStart.y = touch.clientY;
+  if (shareLongPressTimer) clearTimeout(shareLongPressTimer);
+  shareLongPressTimer = setTimeout(() => {
+    shareLongPressTimer = null;
+    openShareMenuAt(shareTouchStart.x, shareTouchStart.y, file);
+  }, 550);
+}
+
+function onShareTouchMove(event: TouchEvent) {
+  if (!shareLongPressTimer) return;
+  const touch = event.touches[0];
+  if (!touch) return;
+  if (Math.abs(touch.clientX - shareTouchStart.x) > 10 || Math.abs(touch.clientY - shareTouchStart.y) > 10) {
+    clearTimeout(shareLongPressTimer);
+    shareLongPressTimer = null;
+  }
+}
+
+function onShareTouchEnd() {
+  if (shareLongPressTimer) {
+    clearTimeout(shareLongPressTimer);
+    shareLongPressTimer = null;
+  }
+}
+
+async function onShareMenuAction(action: string) {
+  if (action === 'batch-download') {
+    await downloadSelected();
+    return;
+  }
+  const file = currentContents.files.find(item => item.id === shareMenu.fileIds[0]);
+  if (!file) return;
+  if (action === 'download') await downloadFile(file);
+  if (action === 'preview') openPreview(file);
 }
 
 async function downloadSelected(): Promise<void> {
@@ -344,6 +444,7 @@ const hasUnloadedFiles = computed(() => filesHasMore.value || filesTotal.value >
 watch(
   () => [props.token, props.rootFolder.id, props.initialContents, props.initialBreadcrumb] as const,
   () => {
+    onShareTouchEnd();
     loadGeneration++;
     loadController?.abort();
     loadMoreController?.abort();
@@ -489,6 +590,7 @@ function buildFolderContentsUrl(folderId: string, page: number): string {
 }
 
 async function loadFolderContents(folderId: string) {
+  onShareTouchEnd();
   const generation = ++loadGeneration;
   loadController?.abort();
   loadMoreController?.abort();
@@ -610,6 +712,7 @@ async function loadMoreFiles() {
 }
 
 onUnmounted(() => {
+  onShareTouchEnd();
   loadGeneration++;
   loadController?.abort();
   loadMoreController?.abort();
