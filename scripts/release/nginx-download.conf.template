@@ -171,6 +171,8 @@ location ~ ^/api/files/[^/]+/(download|preview)$ {
 #   2) 替换 __DOMAIN__ / 证书路径 / __UPSTREAM__；
 #   3) 防火墙放行 TCP 443；启用 HTTP/3 时再放行 UDP 443；
 #   4) 旧版 Nginx 可能使用 `listen 443 ssl http2;` / `listen 443 quic;`，按现网版本调整。
+#   5) 同一 IP:443 上有多个 HTTPS 虚拟主机时，只能有一个 server 声明 `reuseport`；
+#      其余站点保留 `listen 443 quic;`，否则 `nginx -t` 会失败。
 # 0-RTT 保持关闭，避免写请求与下载被 early data 重放。
 # TCP 443 同时提供 HTTP/2 与 HTTP/1.1 回退；HTTP/3 失败时客户端会回到 TCP。
 server {

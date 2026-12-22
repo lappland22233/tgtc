@@ -56,7 +56,8 @@ const activePointers = new Set<number>();
 let dismissArmed = false;
 /** 触摸长按松手后通常还会补一次 click；这次 click 不能当成外部关闭。 */
 let ignoreReleaseClick = false;
-let lastPointerType = '';
+/** 菜单尚未打开时，刚结束的触摸/手写笔手势。只服务紧接着的那一次打开，不能带到后续键盘打开。 */
+let pendingTouchRelease = false;
 
 function emitAction(id: string) {
   emit('action', id);
@@ -76,6 +77,10 @@ function close() {
 }
 
 function onKeydown(event: KeyboardEvent) {
+  if (!props.visible) {
+    pendingTouchRelease = false;
+    return;
+  }
   if (event.key === 'Escape') close();
 }
 
@@ -83,8 +88,12 @@ function isInsideMenu(target: EventTarget | null): boolean {
   return Boolean(target && menuRef.value?.contains(target as Node));
 }
 
+function isTouchLike(pointerType: string): boolean {
+  return pointerType === 'touch' || pointerType === 'pen';
+}
+
 function onPointerDown(event: PointerEvent) {
-  lastPointerType = event.pointerType;
+  pendingTouchRelease = false;
   activePointers.add(event.pointerId);
   if (!props.visible) return;
   if (!dismissArmed) {
@@ -95,18 +104,32 @@ function onPointerDown(event: PointerEvent) {
   close();
 }
 
-function onPointerUp(event: PointerEvent) {
+function onPointerRelease(event: PointerEvent, cancelled = false) {
   activePointers.delete(event.pointerId);
-  if (props.visible && activePointers.size === 0) {
+  if (activePointers.size !== 0) return;
+  const touchLike = isTouchLike(event.pointerType);
+  if (props.visible) {
     dismissArmed = true;
-    if (event.pointerType === 'touch' || event.pointerType === 'pen') {
-      ignoreReleaseClick = true;
-    }
+    if (!cancelled && touchLike) ignoreReleaseClick = true;
+    return;
   }
+  pendingTouchRelease = !cancelled && touchLike;
+}
+
+function onPointerUp(event: PointerEvent) {
+  onPointerRelease(event);
+}
+
+function onPointerCancel(event: PointerEvent) {
+  onPointerRelease(event, true);
 }
 
 function onDocClick(event: MouseEvent) {
-  if (!props.visible || !dismissArmed) return;
+  if (!props.visible) {
+    pendingTouchRelease = false;
+    return;
+  }
+  if (!dismissArmed) return;
   if (ignoreReleaseClick) {
     ignoreReleaseClick = false;
     return;
@@ -119,10 +142,12 @@ watch(() => props.visible, (visible) => {
   if (!visible) {
     dismissArmed = false;
     ignoreReleaseClick = false;
+    pendingTouchRelease = false;
     return;
   }
   dismissArmed = activePointers.size === 0;
-  ignoreReleaseClick = dismissArmed && (lastPointerType === 'touch' || lastPointerType === 'pen');
+  ignoreReleaseClick = dismissArmed && pendingTouchRelease;
+  pendingTouchRelease = false;
   pos.x = props.x;
   pos.y = props.y;
   void nextTick(() => adjustPosition());
@@ -133,14 +158,14 @@ onMounted(() => {
   document.addEventListener('click', onDocClick);
   document.addEventListener('pointerdown', onPointerDown, true);
   document.addEventListener('pointerup', onPointerUp, true);
-  document.addEventListener('pointercancel', onPointerUp, true);
+  document.addEventListener('pointercancel', onPointerCancel, true);
 });
 onUnmounted(() => {
   document.removeEventListener('keydown', onKeydown);
   document.removeEventListener('click', onDocClick);
   document.removeEventListener('pointerdown', onPointerDown, true);
   document.removeEventListener('pointerup', onPointerUp, true);
-  document.removeEventListener('pointercancel', onPointerUp, true);
+  document.removeEventListener('pointercancel', onPointerCancel, true);
 });
 </script>
 

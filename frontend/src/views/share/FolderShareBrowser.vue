@@ -113,6 +113,7 @@
         @touchstart="onShareTouchStart($event, file)"
         @touchmove="onShareTouchMove"
         @touchend="onShareTouchEnd"
+        @touchcancel="onShareTouchEnd"
       >
         <span class="col col-name">
           <input
@@ -311,12 +312,16 @@ function openShareMenu(event: MouseEvent, file: FileSummary) {
 }
 
 function onShareTouchStart(event: TouchEvent, file: FileSummary) {
-  if (event.touches.length !== 1) return;
+  if (event.touches.length !== 1) {
+    onShareTouchEnd();
+    return;
+  }
   const touch = event.touches[0]!;
   shareTouchStart.x = touch.clientX;
   shareTouchStart.y = touch.clientY;
   if (shareLongPressTimer) clearTimeout(shareLongPressTimer);
   shareLongPressTimer = setTimeout(() => {
+    shareLongPressTimer = null;
     openShareMenuAt(shareTouchStart.x, shareTouchStart.y, file);
   }, 550);
 }
@@ -439,6 +444,7 @@ const hasUnloadedFiles = computed(() => filesHasMore.value || filesTotal.value >
 watch(
   () => [props.token, props.rootFolder.id, props.initialContents, props.initialBreadcrumb] as const,
   () => {
+    onShareTouchEnd();
     loadGeneration++;
     loadController?.abort();
     loadMoreController?.abort();
@@ -584,6 +590,7 @@ function buildFolderContentsUrl(folderId: string, page: number): string {
 }
 
 async function loadFolderContents(folderId: string) {
+  onShareTouchEnd();
   const generation = ++loadGeneration;
   loadController?.abort();
   loadMoreController?.abort();
@@ -705,6 +712,7 @@ async function loadMoreFiles() {
 }
 
 onUnmounted(() => {
+  onShareTouchEnd();
   loadGeneration++;
   loadController?.abort();
   loadMoreController?.abort();

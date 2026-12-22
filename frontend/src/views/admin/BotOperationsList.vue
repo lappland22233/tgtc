@@ -1,8 +1,8 @@
 <template>
   <section class="ops-list" :aria-label="listTitle">
     <form class="ops-form" @submit.prevent="applyFilters">
-      <label v-if="kind !== 'audit'">收件 Bot ID<t-input v-model="draft.bot" autocomplete="off" /></label>
-      <label v-if="!userId && kind !== 'audit'">TG 用户 ID<t-input v-model="draft.user" autocomplete="off" /></label>
+      <label v-if="kind !== 'audit'">收件 Bot ID<t-input v-model="draft.bot" inputmode="numeric" pattern="[0-9]+" autocomplete="off" /></label>
+      <label v-if="!userId && kind !== 'audit'">TG 用户 ID<t-input v-model="draft.user" inputmode="numeric" pattern="[0-9]+" autocomplete="off" /></label>
       <label v-if="kind !== 'audit'">状态<select v-model="draft.status">
         <option v-for="value in allowedStatuses" :key="value" :value="value">{{ labels[value] }}</option>
       </select></label>

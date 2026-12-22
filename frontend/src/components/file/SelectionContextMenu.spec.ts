@@ -91,6 +91,26 @@ describe('SelectionContextMenu', () => {
     wrapper.unmount();
   });
 
+  it('先前触摸不会让随后键盘打开的菜单吞掉外部 click', async () => {
+    const wrapper = mount(SelectionContextMenu, {
+      props: {
+        visible: false,
+        x: 20,
+        y: 20,
+        count: 1,
+        actions: [{ id: 'download', label: '下载' }],
+      },
+      attachTo: document.body,
+    });
+    document.dispatchEvent(pointer('pointerdown', 5, 'touch'));
+    document.dispatchEvent(pointer('pointerup', 5, 'touch'));
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await wrapper.setProps({ visible: true });
+    document.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(wrapper.emitted('update:visible')?.[0]).toEqual([false]);
+    wrapper.unmount();
+  });
+
   it('键盘或辅助技术触发的外部 click 会关闭菜单', async () => {
     const wrapper = mount(SelectionContextMenu, {
       props: {

@@ -475,9 +475,10 @@ check_http_contract() {
   fi
 
   # 1) 单区间 Range：必须 206 + Content-Range + Accept-Ranges + 强 ETag
-  local headers body_size
+  local headers body_size range_headers
   headers=$("$CURL_BIN" -sS --max-time "$PROBE_MAX_TIME" --max-filesize "$PROBE_MAX_FILESIZE" \
     -o /dev/null -D - -H 'Range: bytes=0-0' "$TGTC_TEST_DOWNLOAD_URL" || true)
+  range_headers=$headers
   if [[ -z "$headers" ]]; then
     mark_failed "Range 探针无响应：$TGTC_TEST_DOWNLOAD_URL"
     return 0
@@ -510,10 +511,9 @@ check_http_contract() {
     mark_failed "If-Range 语义不符合 RFC 7233：${mismatch}"
   fi
 
-  # 4) 越界 Range 必须 416，且 Content-Range 带完整长度
+  # 4) 越界 Range 必须 416，且 Content-Range 带完整长度。总长度复用第 1 步的 206 响应头。
   local total_size
-  total_size=$(parse_probe_total_size "$("$CURL_BIN" -sS --max-time "$PROBE_MAX_TIME" --max-filesize "$PROBE_MAX_FILESIZE" \
-    -o /dev/null -D - -H 'Range: bytes=0-0' "$TGTC_TEST_DOWNLOAD_URL" || true)")
+  total_size=$(parse_probe_total_size "$range_headers")
   if [[ -z "$total_size" ]]; then
     mark_failed '无法从 206 Content-Range 解析文件大小，跳过 416 探针前的长度读取失败'
   else

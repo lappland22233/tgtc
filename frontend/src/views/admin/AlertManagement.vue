@@ -34,7 +34,6 @@
     <!-- Desktop table -->
     <div v-if="!isMobile" class="card">
     <t-table
-      v-if="!isMobile"
       :data="list"
       :columns="columns"
       row-key="id"
