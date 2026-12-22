@@ -499,6 +499,45 @@ describe('downloads store', () => {
     }
   });
 
+  it('批量排队轮询遵守服务端 retryAfterMs，而不是硬编码间隔', async () => {
+    vi.useFakeTimers();
+    try {
+      createDownloadBatch.mockResolvedValueOnce({
+        batchId: 'batch-retry',
+        items: [{ fileId: 'f1', taskId: 'task-1', status: 'pending' }],
+      });
+      activateDownloadTask.mockResolvedValueOnce({
+        taskId: 'task-1',
+        status: 'queued',
+        expectedSize: 10,
+        queueReason: 'disk',
+        retryAfterMs: 2_500,
+        message: '排队中',
+        expiresAt: new Date(Date.now() + 900_000).toISOString(),
+      });
+      fetchDownloadTask.mockResolvedValueOnce({
+        taskId: 'task-1',
+        status: 'streamable',
+        expectedSize: 10,
+        downloadUrl: '/api/files/f1/download?taskTicket=ok',
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      });
+      const store = useDownloadsStore();
+      await store.requestBatch([{ fileId: 'f1', fileName: 'a.bin' }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.batches[0].items[0].status).toBe('queued');
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(fetchDownloadTask).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(600);
+      expect(fetchDownloadTask).toHaveBeenCalledTimes(1);
+      expect(triggerBrowserDownload).toHaveBeenCalledWith('/api/files/f1/download?taskTicket=ok', 'a.bin');
+      store.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('取消完成后忽略先前在途轮询的旧结果', async () => {
     vi.useFakeTimers();
     createDownloadTask.mockResolvedValueOnce(queuedView());

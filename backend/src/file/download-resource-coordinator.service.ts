@@ -245,6 +245,8 @@ export interface DownloadStreamLease {
   readonly id: string;
   readonly kind: DownloadStreamKind;
   readonly active: boolean;
+  /** 取流方式确定后更新监控分类（幂等；只调整当前活跃租约的 kind 桶）。 */
+  reclassify(nextKind: DownloadStreamKind): void;
   release(): void;
 }
 
@@ -593,8 +595,9 @@ export class DownloadResourceCoordinatorService {
       throw this.streamCapacityError('ip', this.config.maxActiveStreamsPerIp);
     }
 
+    let currentKind: DownloadStreamKind = kind;
     this.activeStreams += 1;
-    this.activeStreamsByKind[kind] += 1;
+    this.activeStreamsByKind[currentKind] += 1;
     if (ownerKey) {
       this.activeStreamOwners.set(ownerKey, (this.activeStreamOwners.get(ownerKey) ?? 0) + 1);
     } else if (ip && input.enforcePerIp !== false) {
@@ -604,13 +607,19 @@ export class DownloadResourceCoordinatorService {
     let released = false;
     return {
       id: randomUUID(),
-      kind,
+      get kind() { return currentKind; },
       get active() { return !released; },
+      reclassify: (nextKind: DownloadStreamKind) => {
+        if (released || nextKind === currentKind) return;
+        this.activeStreamsByKind[currentKind] = Math.max(0, this.activeStreamsByKind[currentKind] - 1);
+        this.activeStreamsByKind[nextKind] += 1;
+        currentKind = nextKind;
+      },
       release: () => {
         if (released) return;
         released = true;
         this.activeStreams = Math.max(0, this.activeStreams - 1);
-        this.activeStreamsByKind[kind] = Math.max(0, this.activeStreamsByKind[kind] - 1);
+        this.activeStreamsByKind[currentKind] = Math.max(0, this.activeStreamsByKind[currentKind] - 1);
         if (ownerKey) {
           const next = Math.max(0, (this.activeStreamOwners.get(ownerKey) ?? 0) - 1);
           if (next > 0) this.activeStreamOwners.set(ownerKey, next);

@@ -127,15 +127,36 @@ export class ShareController {
    * - 同 Cookie（同访客 + 同分享路径）派生同一 hash → 同会话幂等免扣；
    *   换浏览器/清 Cookie → 新 hash → 新会话重新计数。
    */
-  private getOrCreateVisitorHash(req: Request, res: Response): string {
-    let visitor = typeof req.cookies?.[SHARE_VISITOR_COOKIE] === 'string'
+  private readShareVisitor(req: Request): string | null {
+    const visitor = typeof req.cookies?.[SHARE_VISITOR_COOKIE] === 'string'
       ? (req.cookies[SHARE_VISITOR_COOKIE] as string)
       : '';
-    if (!visitor || visitor.length < 32) {
+    if (!visitor || visitor.length < 32) return null;
+    return visitor;
+  }
+
+  private hashVisitor(visitor: string): string {
+    return createHash('sha256').update(`share-visitor:${visitor}`).digest('hex');
+  }
+
+  private getOrCreateVisitorHash(req: Request, res: Response): string {
+    let visitor = this.readShareVisitor(req);
+    if (!visitor) {
       visitor = randomBytes(32).toString('base64url');
       res.cookie(SHARE_VISITOR_COOKIE, visitor, shareVisitorCookieOptions(req));
     }
-    return createHash('sha256').update(`share-visitor:${visitor}`).digest('hex');
+    return this.hashVisitor(visitor);
+  }
+
+  /**
+   * 批量任务激活/轮询时滑动续期访客 Cookie（值不变，仅刷新 TTL）：
+   * 否则 5 分钟 Cookie 过期会让仍在排队的分享批次后续请求全部 404，即使任务本身最长存活 2 小时。
+   */
+  private refreshVisitorCookie(req: Request, res: Response): string | null {
+    const visitor = this.readShareVisitor(req);
+    if (!visitor) return null;
+    res.cookie(SHARE_VISITOR_COOKIE, visitor, shareVisitorCookieOptions(req));
+    return this.hashVisitor(visitor);
   }
 
   /**
@@ -162,7 +183,7 @@ export class ShareController {
         errorCode: DOWNLOAD_ERROR_CODES.RATE_LIMITED,
         message: '访问过于频繁，请稍后再试',
         scope: 'system',
-        retryAfterMs: Math.max(1, result.waitMinutes || 1) * 1000,
+        retryAfterMs: Math.max(1, result.waitMinutes || 1) * 60 * 1000,
       });
     }
   }
@@ -170,14 +191,6 @@ export class ShareController {
   /** 分享任务归属：linkId + visitor 摘要，绝不把 token 明文写入 ownerKey/限流表。 */
   private shareTaskOwnerKey(linkId: string, visitorHash: string): string {
     return `share:${createHash('sha256').update(`${linkId}:${visitorHash}`).digest('hex')}`;
-  }
-
-  private getExistingVisitorHash(req: Request): string | null {
-    const visitor = typeof req.cookies?.[SHARE_VISITOR_COOKIE] === 'string'
-      ? req.cookies[SHARE_VISITOR_COOKIE] as string
-      : '';
-    if (!visitor || visitor.length < 32) return null;
-    return createHash('sha256').update(`share-visitor:${visitor}`).digest('hex');
   }
 
   /**
@@ -416,18 +429,24 @@ export class ShareController {
     @Param('token') token: string,
     @Param('taskId') taskId: string,
     @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
   ) {
     const accessJwt = this.getAccessJwt(req);
     const link = await this.shareService.getUsableShareLink(token, accessJwt, false);
-    const visitorHash = this.getExistingVisitorHash(req);
+    const visitorHash = this.refreshVisitorCookie(req, res);
     if (!visitorHash) throw new NotFoundException('下载任务不存在或已过期');
     const ownerKey = this.shareTaskOwnerKey(link.id, visitorHash);
-    if (this.downloadTasks.isPendingTask(taskId, ownerKey)) {
+    const claim = this.downloadTasks.claimPendingActivation(taskId, ownerKey);
+    if (claim === 'busy') return this.downloadTasks.refresh(taskId, ownerKey);
+    if (claim === 'not-pending') return this.downloadTasks.activate(taskId, ownerKey);
+    try {
       const info = this.downloadTasks.getTaskFileInfo(taskId, ownerKey);
       await this.shareService.assertShareFileDownloadable(link, info.fileId);
       await this.assertShareRateLimit(token, req);
+      return this.downloadTasks.activate(taskId, ownerKey);
+    } finally {
+      this.downloadTasks.releaseActivationClaim(taskId);
     }
-    return this.downloadTasks.activate(taskId, ownerKey);
   }
 
   @Get('s/:token/download-tasks/:taskId')
@@ -435,9 +454,10 @@ export class ShareController {
     @Param('token') token: string,
     @Param('taskId') taskId: string,
     @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
   ) {
     const link = await this.shareService.getUsableShareLink(token, this.getAccessJwt(req), false);
-    const visitorHash = this.getExistingVisitorHash(req);
+    const visitorHash = this.refreshVisitorCookie(req, res);
     if (!visitorHash) throw new NotFoundException('下载任务不存在或已过期');
     const ownerKey = this.shareTaskOwnerKey(link.id, visitorHash);
     const info = this.downloadTasks.getTaskFileInfo(taskId, ownerKey);
@@ -450,10 +470,11 @@ export class ShareController {
     @Param('token') token: string,
     @Param('taskId') taskId: string,
     @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
   ) {
     const accessJwt = this.getAccessJwt(req);
     const link = await this.shareService.getUsableShareLink(token, accessJwt, false);
-    const visitorHash = this.getExistingVisitorHash(req);
+    const visitorHash = this.refreshVisitorCookie(req, res);
     if (!visitorHash) throw new NotFoundException('下载任务不存在或已过期');
     const ownerKey = this.shareTaskOwnerKey(link.id, visitorHash);
     const info = this.downloadTasks.getTaskFileInfo(taskId, ownerKey);

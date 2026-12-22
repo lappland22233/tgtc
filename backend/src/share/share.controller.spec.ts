@@ -150,3 +150,67 @@ describe('ShareController.previewShareWithMediaTicket 限流键安全', () => {
     expect(streamResponder.handleError).toHaveBeenCalled();
   });
 });
+
+describe('ShareController.assertShareRateLimit 结构化退避', () => {
+  it('超限时 retryAfterMs 将 waitMinutes 按分钟换算为毫秒', async () => {
+    const rateLimitService = {
+      checkAndIncrement: jest.fn().mockResolvedValue({ allowed: false, waitMinutes: 2 }),
+    };
+    const configCacheService = { get: jest.fn(async () => '60') };
+    const controller = new ShareController(
+      { getSharePublicInfo: jest.fn() } as any,
+      {} as any,
+      rateLimitService as any,
+      configCacheService as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
+    const req = { cookies: {}, headers: {}, ip: '203.0.113.7', socket: { remoteAddress: '203.0.113.7' } } as any;
+
+    await expect(controller.getSharePublicInfo('share-token-123', req)).rejects.toMatchObject({
+      errorCode: 'DOWNLOAD_RATE_LIMITED',
+      retryAfterMs: 120_000,
+      status: 429,
+    });
+    const key = rateLimitService.checkAndIncrement.mock.calls[0][0] as string;
+    expect(key).not.toContain('share-token-123');
+    expect(key).toMatch(/^share:203\.0\.113\.7:[0-9a-f]{64}$/);
+  });
+});
+
+describe('ShareController 批量任务访客 Cookie 滑动续期', () => {
+  it('查询分享任务时用同一 visitor 值刷新 Cookie TTL', async () => {
+    const shareService = {
+      getUsableShareLink: jest.fn().mockResolvedValue({ id: 'link-1', password: null }),
+      assertShareFileDownloadable: jest.fn(),
+    };
+    const downloadTasks = {
+      claimPendingActivation: jest.fn().mockReturnValue('not-pending'),
+      activate: jest.fn(),
+      refresh: jest.fn().mockReturnValue({ taskId: 'task-1', status: 'pending' }),
+      getTaskFileInfo: jest.fn().mockReturnValue({ fileId: 'f1' }),
+    };
+    const controller = new ShareController(
+      shareService as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      downloadTasks as any,
+    );
+    const visitor = 'v'.repeat(32);
+    const req = { cookies: { share_visitor: visitor }, headers: {}, ip: '203.0.113.7' } as any;
+    const res = { cookie: jest.fn() } as any;
+
+    const result = await controller.getShareDownloadTask('share-token', 'task-1', req, res);
+
+    expect(result).toMatchObject({ taskId: 'task-1', status: 'pending' });
+    expect(res.cookie).toHaveBeenCalledWith(
+      'share_visitor',
+      visitor,
+      expect.objectContaining({ httpOnly: true, maxAge: 5 * 60 * 1000 }),
+    );
+  });
+});

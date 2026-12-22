@@ -271,7 +271,7 @@ export function validateEnv(env: NodeJS.ProcessEnv = process.env): void {
   const cacheIdleMs = readNonNegativeTimeoutEnv(env, 'FILE_CACHE_BUILD_IDLE_TIMEOUT_MS', 150_000, errors);
   const cacheTotalMs = readNonNegativeTimeoutEnv(env, 'FILE_CACHE_BUILD_TOTAL_TIMEOUT_MS', 0, errors);
   const telegramStreamSeconds = readPositiveIntEnv(env, 'TELEGRAM_FILE_STREAM_TIMEOUT_SECONDS', 180, errors);
-  // 只接受正整数：main.ts 对 0/非法值一律回退默认 180s，接受 0 会与实现语义不一致
+  // 只接受正整数：main.ts 对 0/非法值一律回退默认 240s，接受 0 会与实现语义不一致
   const httpIdleSeconds = readPositiveIntEnv(env, 'HTTP_IDLE_TIMEOUT_SECONDS', 240, errors);
 
   // 层级关系只告警不阻断：既有部署可能已自定义其中某一项，直接拒绝启动会让升级失败；

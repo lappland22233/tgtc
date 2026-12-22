@@ -44,6 +44,7 @@ export interface BatchDownloadItem {
   message?: string;
   errorCode?: string;
   queueReason?: DownloadQueueReason;
+  retryAfterMs?: number;
 }
 
 export interface DownloadBatch {
@@ -358,6 +359,7 @@ export const useDownloadsStore = defineStore('downloads', () => {
     item.message = view.message;
     item.errorCode = view.errorCode;
     item.queueReason = view.queueReason;
+    item.retryAfterMs = view.retryAfterMs;
     if (view.status === 'queued') item.status = 'queued';
     else if (view.status === 'pending') item.status = 'pending';
     else if (view.status === 'streamable') item.status = view.downloadUrl ? 'activating' : 'error';
@@ -407,10 +409,7 @@ export const useDownloadsStore = defineStore('downloads', () => {
     context: DownloadTaskContext = { kind: 'user' },
   ): Promise<DownloadBatch | null> {
     if (inputs.length === 0) return null;
-    if (inputs.length > 50) {
-      MessagePlugin.warning('单次批量下载最多 50 个文件，请分批选择');
-      return null;
-    }
+    // 批次大小上限由后端动态配置 FILE_DOWNLOAD_MAX_BATCH_FILES 与 DTO 校验裁决，前端不重复硬编码。
     const generation = batchGeneration;
     const view = await createDownloadBatch(inputs.map(item => item.fileId), {}, context);
     if (generation !== batchGeneration) return null;
@@ -454,8 +453,10 @@ export const useDownloadsStore = defineStore('downloads', () => {
 
   async function waitForBatchTask(batch: DownloadBatch, item: BatchDownloadItem): Promise<DownloadTaskView | null> {
     while (!batch.cancelled && item.status === 'queued' && item.taskId) {
-      const retryMs = Math.min(MAX_POLL_MS, Math.max(MIN_POLL_MS, item.queueReason ? 1_500 : MIN_POLL_MS));
-      await delay(retryMs);
+      // 遵守服务端 retryAfterMs，并沿用现有页面隐藏时降频策略。
+      const baseDelay = Math.min(MAX_POLL_MS, Math.max(MIN_POLL_MS, item.retryAfterMs ?? MIN_POLL_MS));
+      const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      await delay(hidden ? baseDelay * HIDDEN_BACKOFF : baseDelay);
       if (batch.cancelled) return null;
       try {
         const view = await fetchDownloadTask(item.taskId, batch.context);
@@ -469,6 +470,7 @@ export const useDownloadsStore = defineStore('downloads', () => {
           return null;
         }
         item.message = getDownloadErrorMessage(error) ?? '下载状态查询失败，正在重试';
+        item.retryAfterMs = MAX_POLL_MS;
       }
     }
     return null;

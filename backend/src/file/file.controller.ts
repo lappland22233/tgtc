@@ -337,6 +337,8 @@ export class FileController {
     let releaseGlobalMediaSlot = () => {};
     let releaseUnifiedStreamLease = () => {};
     try {
+      // 客户端在申请任何槽位前已断开：直接退出，避免申请后 close 永不触发。
+      if (res.destroyed) return;
       // 所有流式出口共享三层硬上限；公开媒体小文件按原设计豁免匿名每 IP 桶。
       const streamLease = this.fileService.acquireDownloadStreamLease({
         ip: getClientIp(req),
@@ -354,13 +356,7 @@ export class FileController {
         globalAdmission.release();
       };
       res.once('close', releaseGlobalMediaSlot);
-
       const clientIp = getClientIp(req);
-      // 客户端已断开：无需保留全局/每 IP 槽，也无需继续取流
-      if (res.destroyed) {
-        releaseGlobalMediaSlot();
-        return;
-      }
       // G2-17/G5-14：匿名媒体端点限流 —— 同 IP 速率限制 + 并发连接数上限（防刷带宽/击穿）
       const rateResult = await this.rateLimitService.checkAndIncrement(
         `media:${clientIp}`,
@@ -376,7 +372,6 @@ export class FileController {
       // 且 metadata 预检不启动上游流、不写媒体访问日志。
       const mediaMetadata = await this.fileService.getPublicMediaMetadata(id);
       if (res.destroyed) {
-        releaseGlobalMediaSlot();
         return;
       }
       // 小于 20MB 的媒体免 per-IP 连接槽；大文件占槽，release 幂等。
@@ -433,14 +428,12 @@ export class FileController {
         updateAccessLog: (id, bytes) => this.fileService.updateAccessLogResponseSize(id, bytes),
       });
     } catch (error) {
-      try {
-        this.streamResponder.handleError(res, error, '媒体文件访问失败', req);
-      } finally {
-        // R8：异常处理本身失败时也必须归还槽位，且 close/错误路径可重复安全释放。
-        releaseMediaSlot();
-        releaseGlobalMediaSlot();
-        releaseUnifiedStreamLease();
-      }
+      this.streamResponder.handleError(res, error, '媒体文件访问失败', req);
+    } finally {
+      // R8：正常完成、提前 return、异常与 close 路径都必须幂等归还全部槽位/活跃流租约。
+      releaseMediaSlot();
+      releaseGlobalMediaSlot();
+      releaseUnifiedStreamLease();
     }
   }
 
@@ -735,7 +728,6 @@ export class FileController {
       Math.max(this.fileCacheService.downloadTaskRetentionMs, estimatedWaitMs + 5 * 60 * 1000),
     );
     const batch = this.downloadTasks.createDeferredBatch(inputs, batchExpiresAt);
-    const created = new Map(batch.views.map(view => [view.taskId, view]));
     let cursor = 0;
     for (const item of items) {
       if (item.status !== 'pending') continue;
@@ -744,7 +736,6 @@ export class FileController {
       item.taskId = view.taskId;
       item.status = view.status;
       item.message = view.message;
-      void created;
     }
     return { batchId: batch.batchId, items };
   }
@@ -848,6 +839,7 @@ export class FileController {
           { noCache: noCacheRequested ? true : undefined, ip: clientIp, ifRange: typeof req.headers['if-range'] === 'string' ? req.headers['if-range'] : undefined as string | undefined },
         );
         if (rangeResult) {
+          if (rangeResult.streamKind) streamLease.reclassify(rangeResult.streamKind);
           await this.streamResponder.send({
             res,
             status: 206,
@@ -875,6 +867,8 @@ export class FileController {
         id, user, clientIp,
         noCacheRequested ? { noCache: true } : undefined,
       );
+      // 取流方式确定后更新活跃流监控分类（缓存命中 / follower / spool / direct）。
+      if (result.streamKind) streamLease.reclassify(result.streamKind);
 
       await this.streamResponder.send({
         res,

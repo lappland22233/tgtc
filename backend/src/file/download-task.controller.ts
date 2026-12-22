@@ -66,10 +66,15 @@ export class DownloadTaskController {
     @Req() req: Request,
   ): Promise<DownloadTaskView> {
     const ownerKey = ownerKeyOf(user);
-    if (this.downloadTasks.isPendingTask(taskId, ownerKey)) {
+    const claim = this.downloadTasks.claimPendingActivation(taskId, ownerKey);
+    if (claim === 'busy') return this.downloadTasks.refresh(taskId, ownerKey);
+    if (claim === 'not-pending') return this.downloadTasks.activate(taskId, ownerKey);
+    try {
       await this.assertDownloadRateLimit(user, getClientIp(req));
+      return this.downloadTasks.activate(taskId, ownerKey);
+    } finally {
+      this.downloadTasks.releaseActivationClaim(taskId);
     }
-    return this.downloadTasks.activate(taskId, ownerKey);
   }
 
   private async assertDownloadRateLimit(user: User, clientIp: string): Promise<void> {

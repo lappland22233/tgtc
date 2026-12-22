@@ -96,6 +96,7 @@ function buildMediaController(
   sharedAdmission?: PublicMediaAdmissionService,
 ) {
   let finishSend!: () => void;
+  let releaseActiveStreamLease = jest.fn();
   const sendFinished = new Promise<void>((resolve) => { finishSend = resolve; });
   const service = Object.create(FileController.prototype) as any;
   service.fileService = {
@@ -108,7 +109,7 @@ function buildMediaController(
       etag: '"test"',
     }),
     getPublicMediaStreamWithRange: jest.fn().mockResolvedValue(null),
-    acquireDownloadStreamLease: jest.fn(() => ({ release: jest.fn() })),
+    acquireDownloadStreamLease: jest.fn(() => ({ release: releaseActiveStreamLease })),
   };
   service.rateLimitService = { checkAndIncrement: jest.fn().mockResolvedValue({ allowed: true }) };
   const admission = new PublicMediaAdmissionService();
@@ -142,6 +143,7 @@ function buildMediaController(
     fileService: service.fileService,
     rateLimitService: service.rateLimitService,
     streamResponder: service.streamResponder,
+    getLeaseRelease: () => releaseActiveStreamLease,
     admission,
     req,
     res,
@@ -287,7 +289,7 @@ describe('FileController public media size-aware IP concurrency', () => {
     await releasedRequest;
   });
 
-  it('metadata 后发现客户端已断开时不继续取流', async () => {
+  it('metadata 后发现客户端已断开时不继续取流，并释放活跃流租约与全局槽', async () => {
     const context = buildMediaController(PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES, sameIp);
     context.service.fileService.getPublicMediaMetadata.mockImplementation(async () => {
       (context.res as Response).destroyed = true;
@@ -298,5 +300,31 @@ describe('FileController public media size-aware IP concurrency', () => {
 
     expect(context.service.fileService.getPublicMediaStream).not.toHaveBeenCalled();
     expect(context.service.fileService.getPublicMediaStreamWithRange).not.toHaveBeenCalled();
+    expect(context.getLeaseRelease()).toHaveBeenCalledTimes(1);
+    expect(context.admission.getActiveResponses()).toBe(0);
+  });
+
+  it('请求进入时 res 已 destroyed：不申请活跃流租约也不打开媒体流', async () => {
+    const context = buildMediaController(PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES, sameIp);
+    (context.res as Response).destroyed = true;
+
+    await context.request('already-destroyed');
+
+    expect(context.service.fileService.acquireDownloadStreamLease).not.toHaveBeenCalled();
+    expect(context.service.fileService.getPublicMediaMetadata).not.toHaveBeenCalled();
+    expect(context.service.fileService.getPublicMediaStream).not.toHaveBeenCalled();
+    expect(context.streamResponder.handleError).not.toHaveBeenCalled();
+    expect(context.admission.getActiveResponses()).toBe(0);
+  });
+
+  it('流正常完成时活跃流租约在 send 结束后释放，重复 close 不重复计数', async () => {
+    const context = buildMediaController(PUBLIC_MEDIA_SMALL_FILE_THRESHOLD_BYTES, sameIp);
+    const request = context.request('ok-id');
+    await flushMediaRequestStart();
+    expect(context.getLeaseRelease()).not.toHaveBeenCalled();
+    await context.complete();
+    await request;
+    expect(context.getLeaseRelease()).toHaveBeenCalled();
+    expect(context.admission.getActiveResponses()).toBe(0);
   });
 });

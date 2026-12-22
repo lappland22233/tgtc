@@ -138,6 +138,8 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
   private readonly ticketIndex = new Map<string, string>();
   /** pending 批次：同一 owner 仅允许一个仍有未激活任务的批次 */
   private readonly pendingBatches = new Map<string, DeferredBatchRecord>();
+  /** 正在执行“限流校验 + 激活”的 taskId：阻止同一任务并发激活重复计费 */
+  private readonly activationClaims = new Set<string>();
   private stopPeriodic: (() => void) | null = null;
 
   constructor(
@@ -255,9 +257,27 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
     return { batchId, views };
   }
 
-  /** 显式激活前查询是否真的有待激活任务（供控制器只在 pending→active 时计限流）。 */
+  /** 显式激活前查询是否真的有待激活任务（兼容保留；并发控制使用 claimPendingActivation）。 */
   isPendingTask(taskId: string, ownerKey: string): boolean {
     return this.requireOwned(taskId, ownerKey).status === 'pending';
+  }
+
+  /**
+   * 原子预占 pending 激活流程，必须在计入口限流之前调用，并在 activate 完成后 release。
+   * - claimed：当前请求获得激活权，可计数并激活；
+   * - busy：另一请求正在处理同一任务，调用方应返回当前状态而非再计一次费；
+   * - not-pending：任务已激活或已过期，直接走幂等 activate/refresh，不计费。
+   */
+  claimPendingActivation(taskId: string, ownerKey: string): 'claimed' | 'busy' | 'not-pending' {
+    const record = this.requireOwned(taskId, ownerKey);
+    if (record.status !== 'pending' || Date.now() > record.expiresAt) return 'not-pending';
+    if (this.activationClaims.has(taskId)) return 'busy';
+    this.activationClaims.add(taskId);
+    return 'claimed';
+  }
+
+  releaseActivationClaim(taskId: string): void {
+    this.activationClaims.delete(taskId);
   }
 
   /** 分享域激活/查询前需重新校验文件仍属于该分享；只暴露必要的文件绑定信息。 */
@@ -352,7 +372,13 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
   }
 
   private hasPendingBatch(ownerKey: string): boolean {
-    for (const batch of this.pendingBatches.values()) {
+    const now = Date.now();
+    for (const [batchId, batch] of this.pendingBatches) {
+      // 清理尚未被周期任务回收的过期批次，避免误拒新批次。
+      if (batch.expiresAt <= now) {
+        this.pendingBatches.delete(batchId);
+        continue;
+      }
       if (batch.ownerKey === ownerKey && batch.taskIds.size > 0) return true;
     }
     return false;
@@ -463,6 +489,7 @@ export class DownloadTaskService implements OnApplicationShutdown, OnModuleInit 
     }
     this.tasks.clear();
     this.pendingBatches.clear();
+    this.activationClaims.clear();
     this.ticketIndex.clear();
     // 回收交接池中尚未被采用的预约
     this.fileCacheService.purgeExpiredDownloadReservations();

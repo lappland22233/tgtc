@@ -490,6 +490,29 @@ describe('DownloadTaskService', () => {
     expect(() => service.createDeferredBatch([{ ...baseInput, fileId: '66666666-6666-4666-8666-666666666666' }])).not.toThrow();
   });
 
+  it('过期 pending 批次会被清理，不再误拒新批次', () => {
+    const { service } = makeService({ cached: true });
+    const first = service.createDeferredBatch([baseInput], Date.now() + 60_000);
+    const internal = (service as any).pendingBatches.get(first.batchId);
+    internal.expiresAt = Date.now() - 1;
+    expect(() => service.createDeferredBatch([
+      { ...baseInput, fileId: '77777777-7777-4777-8777-777777777777' },
+    ])).not.toThrow();
+    expect((service as any).pendingBatches.has(first.batchId)).toBe(false);
+  });
+
+  it('并发激活先原子 claim：第二个请求 busy，不重复进入计费流程', () => {
+    const { service } = makeService({ cached: true });
+    const batch = service.createDeferredBatch([baseInput]);
+    const taskId = batch.views[0].taskId;
+
+    expect(service.claimPendingActivation(taskId, baseInput.ownerKey)).toBe('claimed');
+    expect(service.claimPendingActivation(taskId, baseInput.ownerKey)).toBe('busy');
+    expect(service.activate(taskId, baseInput.ownerKey).status).toBe('streamable');
+    service.releaseActivationClaim(taskId);
+    expect(service.claimPendingActivation(taskId, baseInput.ownerKey)).toBe('not-pending');
+  });
+
   it('关闭时取消排队任务并清空记录', async () => {
     const { service } = makeService({
       probe: { admitted: false, structural: false, reason: 'disk', queuePosition: 1 },

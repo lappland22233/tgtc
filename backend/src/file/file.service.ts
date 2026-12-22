@@ -1546,6 +1546,7 @@ export class FileService implements OnModuleInit {
   private async getDownloadStream(file: File, opts?: { noCache?: boolean }): Promise<{
     stream: Readable;
     actualSize: number;
+    streamKind?: 'cached' | 'follower' | 'spool' | 'direct';
   }> {
     const expectedSize = Number(file.size);
     if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0) {
@@ -1572,7 +1573,7 @@ export class FileService implements OnModuleInit {
         });
         // 成功取得免本地缓存的远端流：立即释放可能由两阶段下载任务票据交接给本会话的磁盘预约
         this.fileCacheService.releaseHandedOffDownloadReservation?.(file.id, file.uploadVersion);
-        return { stream: opened.stream, actualSize: opened.size || expectedSize };
+        return { stream: opened.stream, actualSize: opened.size || expectedSize, streamKind: 'direct' };
       } catch (err) {
         this.logger.warn(
           `文件 ${file.id} 命中 Google 缓存但取流失败，平滑降级至 Telegram 回源: ${err instanceof Error ? err.message : String(err)}`,
@@ -1610,7 +1611,7 @@ export class FileService implements OnModuleInit {
         this.attachDownloadInvalidHandler(file, result.stream);
         await this.maybeWriteBackRecoveredPath(file, recoveredInfo);
         this.fileCacheService.releaseHandedOffDownloadReservation?.(file.id, file.uploadVersion);
-        return { stream: result.stream, actualSize: expectedSize };
+        return { stream: result.stream, actualSize: expectedSize, streamKind: 'spool' };
       }
       const result = await this.fileCacheService.getOrCacheStream(
         file.id,
@@ -1625,7 +1626,7 @@ export class FileService implements OnModuleInit {
       await this.maybeWriteBackRecoveredPath(file, recoveredInfo);
       // 缓存命中/ follower 未采用交接预约时立即归还；若被 reserve() 采用则此处为无操作。
       this.fileCacheService.releaseHandedOffDownloadReservation?.(file.id, file.uploadVersion);
-      return { stream: result.stream, actualSize: expectedSize };
+      return { stream: result.stream, actualSize: expectedSize, streamKind: result.streamKind };
     } catch (error) {
       // 仅将明确的 Telegram 永久资源不存在错误降级为 error；
       // 网络超时/429/5xx 等暂时性错误保持原状态（不误标数据损坏）。
@@ -1707,6 +1708,7 @@ export class FileService implements OnModuleInit {
     size: number;
     accessLogId?: string;
     etag?: string;
+    streamKind?: 'cached' | 'follower' | 'spool' | 'direct';
   }> {
     const file = await this.fileRepository.findOne({
       where: { id, isDeleted: false },
@@ -1726,7 +1728,7 @@ export class FileService implements OnModuleInit {
     }
     await this.accessControl.bumpAccessStats(id);
 
-    const { stream } = await this.getDownloadStream(file, opts);
+    const { stream, streamKind } = await this.getDownloadStream(file, opts);
 
     // 写访问日志（responseSize 先占位为 0，流式传输完成后由 controller 更新为实际字节数）
     let accessLogId: string | undefined;
@@ -1746,7 +1748,7 @@ export class FileService implements OnModuleInit {
     const mimeType = file.mimeType || 'application/octet-stream';
     const filename = ensureFileExtension(file.originalName, mimeType);
 
-    return { stream, contentType: mimeType, filename, size: Number(file.size), accessLogId };
+    return { stream, contentType: mimeType, filename, size: Number(file.size), accessLogId, streamKind };
   }
 
   /**
@@ -1832,6 +1834,7 @@ export class FileService implements OnModuleInit {
     total: number;
     accessLogId?: string;
     etag?: string;
+    streamKind?: 'cached' | 'follower' | 'spool' | 'direct';
   } | null> {
     const target = await this.loadRangeTarget(id, opts?.ifRange);
     if (!target) return null;
@@ -1894,6 +1897,12 @@ export class FileService implements OnModuleInit {
 
     const mimeType = file.mimeType || 'application/octet-stream';
     const filename = ensureFileExtension(file.originalName, mimeType);
+    const streamKind = (
+      typeof this.fileCacheService.getCachedPathSync === 'function'
+      && this.fileCacheService.getCachedPathSync(id)
+    )
+      ? 'cached'
+      : ((opts?.noCache ?? this.fileCacheService.isNoCacheMode()) ? 'spool' : 'follower');
 
     return {
       stream: readStream,
@@ -1905,6 +1914,7 @@ export class FileService implements OnModuleInit {
       total,
       accessLogId,
       etag: buildFileVersionETag(file),
+      streamKind,
     };
   }
 

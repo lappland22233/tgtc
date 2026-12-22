@@ -44,6 +44,36 @@ cp "$TEMPLATE" "$TEMPLATE_CONF"
 # 模板中的占位符不影响指令校验
 check '仓库模板通过配置校验' '0' "$(verify_nginx_text "$(cat "$TEMPLATE_CONF")" >/dev/null 2>&1; echo $?)"
 
+check '仓库模板所有流式 location 通过校验' '0' \
+  "$(verify_all_streaming_blocks "$(cat "$TEMPLATE_CONF")" >/dev/null 2>&1; echo $?)"
+
+SHARE_NO_BUFFER="$TMP/share-no-buffer.conf"
+awk '
+  /^location \^~ \/api\/s\/ \{/ { in_share=1 }
+  in_share && /proxy_buffering off;/ { sub(/proxy_buffering off;/, ""); in_share=0 }
+  { print }
+' "$TEMPLATE_CONF" > "$SHARE_NO_BUFFER"
+check '分享 location 缺少 proxy_buffering off → 全量校验失败' '1' \
+  "$(verify_all_streaming_blocks "$(cat "$SHARE_NO_BUFFER")" >/dev/null 2>&1; echo $?)"
+
+NO_MEDIA_BLOCK="$TMP/no-media-block.conf"
+awk '
+  /^location \^~ \/media\/ \{/ { skip=1; next }
+  skip && /^}/ { skip=0; next }
+  !skip { print }
+' "$TEMPLATE_CONF" > "$NO_MEDIA_BLOCK"
+check '/media/ location 块缺失 → 全量校验失败' '1' \
+  "$(verify_all_streaming_blocks "$(cat "$NO_MEDIA_BLOCK")" >/dev/null 2>&1; echo $?)"
+
+NO_SHARE_TIMEOUT="$TMP/no-share-timeout.conf"
+awk '
+  /^location \^~ \/api\/s\/ \{/ { in_share=1 }
+  in_share && /proxy_read_timeout 270s;/ { sub(/proxy_read_timeout 270s;/, "proxy_read_timeout 60s;"); in_share=0 }
+  { print }
+' "$TEMPLATE_CONF" > "$NO_SHARE_TIMEOUT"
+check '分享 location 读超时过小 → 全量校验失败' '1' \
+  "$(verify_all_streaming_blocks "$(cat "$NO_SHARE_TIMEOUT")" >/dev/null 2>&1; echo $?)"
+
 NO_BUFFER="$TMP/no-buffer.conf"
 grep -v 'proxy_buffering off' "$TEMPLATE_CONF" > "$NO_BUFFER"
 check '缺少 proxy_buffering off → 判定失败' '1' "$(verify_nginx_text "$(cat "$NO_BUFFER")" >/dev/null 2>&1; echo $?)"

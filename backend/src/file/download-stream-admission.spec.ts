@@ -47,4 +47,17 @@ describe('DownloadResourceCoordinatorService 活跃流租约', () => {
     expect(() => service.acquireStreamLease({ ownerKey: 'user:a', ip: '203.0.113.6' })).toThrow(/服务器同时下载连接过多/);
     media.release();
   });
+
+  it('取流方式确定后可重分类 kind，释放时只扣当前分类', () => {
+    const service = new DownloadResourceCoordinatorService();
+    const lease = service.acquireStreamLease({ ownerKey: 'user:a', ip: '198.51.100.1', kind: 'cached' });
+    expect(service.getSnapshot().activeStreamsByKind).toMatchObject({ cached: 1, follower: 0 });
+    lease.reclassify('follower');
+    lease.reclassify('follower');
+    expect(lease.kind).toBe('follower');
+    expect(service.getSnapshot().activeStreamsByKind).toMatchObject({ cached: 0, follower: 1 });
+    lease.release();
+    expect(service.activeStreamCount).toBe(0);
+    expect(service.getSnapshot().activeStreamsByKind.follower).toBe(0);
+  });
 });

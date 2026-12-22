@@ -592,7 +592,7 @@ export class FileCacheService implements OnApplicationShutdown {
     fetchFn: () => Promise<{ stream: Readable; info: { file_size: number } }>,
     contentVersion?: string | number,
     options?: { waitTimeoutMs?: number },
-  ): Promise<{ stream: Readable; fromCache: boolean }> {
+  ): Promise<{ stream: Readable; fromCache: boolean; streamKind?: 'cached' | 'follower' | 'spool' | 'direct' }> {
     this.validateFileId(fileId);
     if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0) {
       throw new Error(`非法的文件大小: ${expectedSize}`);
@@ -610,17 +610,18 @@ export class FileCacheService implements OnApplicationShutdown {
     // 同一份文件「开无缓存就不能下载」是不可接受的。
     // 现在统一走可降级路径：结构性不足 → 有界滚动缓冲直通；暂时性拥堵仍排队等待。
     if (this.noCacheMode) {
-      return this.getDegradableNoCacheStream(
+      const result = await this.getDegradableNoCacheStream(
         fileId,
         expectedSize,
         fetchFn,
         contentVersion,
         this.resolveWaitTimeout(options?.waitTimeoutMs),
       );
+      return { ...result, streamKind: 'spool' };
     }
 
     const cached = await this.getCachedReadStream(fileId, expectedSize);
-    if (cached) return { stream: cached, fromCache: true };
+    if (cached) return { stream: cached, fromCache: true, streamKind: 'cached' };
 
     return this.sessionCoordinator.withSessionLock(
       this.sessionCoordinator.sessionKeyFor(fileId, contentVersion),
@@ -637,7 +638,12 @@ export class FileCacheService implements OnApplicationShutdown {
       if (joined.pendingSession) {
         await this.sessionCoordinator.waitForSessionReadable(joined.pendingSession);
       }
-      return { stream: joined.stream, fromCache: joined.fromCache };
+      return {
+        stream: joined.stream,
+        fromCache: joined.fromCache,
+        // 对 HTTP 客户端而言，冷回源 leader 与其他等待者都读取同一 follower 文件流。
+        streamKind: joined.fromCache ? 'cached' : 'follower',
+      };
     });
   }
 
