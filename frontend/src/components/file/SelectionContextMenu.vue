@@ -115,12 +115,6 @@ function onDocClick(event: MouseEvent) {
   close();
 }
 
-function onFocusIn(event: FocusEvent) {
-  if (!props.visible || !dismissArmed) return;
-  if (isInsideMenu(event.target)) return;
-  close();
-}
-
 watch(() => props.visible, (visible) => {
   if (!visible) {
     dismissArmed = false;
@@ -137,7 +131,6 @@ watch(() => props.visible, (visible) => {
 onMounted(() => {
   document.addEventListener('keydown', onKeydown);
   document.addEventListener('click', onDocClick);
-  document.addEventListener('focusin', onFocusIn);
   document.addEventListener('pointerdown', onPointerDown, true);
   document.addEventListener('pointerup', onPointerUp, true);
   document.addEventListener('pointercancel', onPointerUp, true);
@@ -145,7 +138,6 @@ onMounted(() => {
 onUnmounted(() => {
   document.removeEventListener('keydown', onKeydown);
   document.removeEventListener('click', onDocClick);
-  document.removeEventListener('focusin', onFocusIn);
   document.removeEventListener('pointerdown', onPointerDown, true);
   document.removeEventListener('pointerup', onPointerUp, true);
   document.removeEventListener('pointercancel', onPointerUp, true);

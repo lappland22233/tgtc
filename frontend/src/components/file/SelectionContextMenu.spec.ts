@@ -107,6 +107,28 @@ describe('SelectionContextMenu', () => {
     wrapper.unmount();
   });
 
+  it('长按松手后焦点回到行控件不会关闭菜单', async () => {
+    const row = document.createElement('button');
+    document.body.appendChild(row);
+    const wrapper = mount(SelectionContextMenu, {
+      props: {
+        visible: false,
+        x: 20,
+        y: 20,
+        count: 1,
+        actions: [{ id: 'download', label: '下载' }],
+      },
+      attachTo: document.body,
+    });
+    document.dispatchEvent(pointer('pointerdown', 4, 'touch'));
+    await wrapper.setProps({ visible: true });
+    document.dispatchEvent(pointer('pointerup', 4, 'touch'));
+    row.focus();
+    row.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(wrapper.emitted('update:visible')).toBeUndefined();
+    wrapper.unmount();
+  });
+
   it('卸载后不再响应 Escape', async () => {
     const wrapper = mount(SelectionContextMenu, {
       props: {
