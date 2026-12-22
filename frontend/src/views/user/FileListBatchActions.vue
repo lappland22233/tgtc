@@ -203,6 +203,11 @@ const emit = defineEmits<{
 
 .fl-batchbar :deep(.t-button--theme-primary) {
   border-color: var(--workspace-accent);
+}
+
+/* 仅描边/文本按钮使用强调色文字；实心主按钮必须保持 on-accent 对比度。 */
+.fl-batchbar :deep(.t-button--theme-primary.t-button--variant-outline),
+.fl-batchbar :deep(.t-button--theme-primary.t-button--variant-text) {
   color: var(--workspace-accent);
 }
 
