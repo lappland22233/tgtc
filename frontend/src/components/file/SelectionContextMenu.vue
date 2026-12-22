@@ -51,9 +51,9 @@ const emit = defineEmits<{
 
 const menuRef = ref<HTMLElement | null>(null);
 const pos = reactive({ x: 0, y: 0 });
-/** 长按打开菜单时手指往往还按着；松手后的合成 click 不能立刻关掉菜单。 */
-let touchGestureActive = false;
-let consumeReleaseClick = false;
+/** 当前仍按下的指针。菜单打开时若手势未结束，要等这些指针抬起后才允许外部关闭。 */
+const activePointers = new Set<number>();
+let dismissArmed = false;
 
 function emitAction(id: string) {
   emit('action', id);
@@ -72,66 +72,46 @@ function close() {
   if (props.visible) emit('update:visible', false);
 }
 
-function onDocClick() {
-  if (!props.visible) return;
-  if (consumeReleaseClick) {
-    consumeReleaseClick = false;
-    return;
-  }
-  close();
-}
-
 function onKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') close();
 }
 
-function onTouchStart() {
-  touchGestureActive = true;
-}
-
-function onTouchEnd() {
-  touchGestureActive = false;
-}
-
 function onPointerDown(event: PointerEvent) {
-  if (event.pointerType === 'touch' || event.pointerType === 'pen') {
-    touchGestureActive = true;
+  activePointers.add(event.pointerId);
+  if (!props.visible) return;
+  if (!dismissArmed) {
+    if (activePointers.size === 1) return;
+    dismissArmed = true;
   }
+  const target = event.target as Node | null;
+  if (target && menuRef.value?.contains(target)) return;
+  close();
 }
 
 function onPointerUp(event: PointerEvent) {
-  if (event.pointerType === 'touch' || event.pointerType === 'pen') {
-    touchGestureActive = false;
-  }
+  activePointers.delete(event.pointerId);
+  if (props.visible && activePointers.size === 0) dismissArmed = true;
 }
 
 watch(() => props.visible, (visible) => {
   if (!visible) {
-    consumeReleaseClick = false;
+    dismissArmed = false;
     return;
   }
-  consumeReleaseClick = touchGestureActive;
+  dismissArmed = activePointers.size === 0;
   pos.x = props.x;
   pos.y = props.y;
   void nextTick(() => adjustPosition());
 }, { immediate: true });
 
 onMounted(() => {
-  document.addEventListener('click', onDocClick);
   document.addEventListener('keydown', onKeydown);
-  document.addEventListener('touchstart', onTouchStart, true);
-  document.addEventListener('touchend', onTouchEnd, true);
-  document.addEventListener('touchcancel', onTouchEnd, true);
   document.addEventListener('pointerdown', onPointerDown, true);
   document.addEventListener('pointerup', onPointerUp, true);
   document.addEventListener('pointercancel', onPointerUp, true);
 });
 onUnmounted(() => {
-  document.removeEventListener('click', onDocClick);
   document.removeEventListener('keydown', onKeydown);
-  document.removeEventListener('touchstart', onTouchStart, true);
-  document.removeEventListener('touchend', onTouchEnd, true);
-  document.removeEventListener('touchcancel', onTouchEnd, true);
   document.removeEventListener('pointerdown', onPointerDown, true);
   document.removeEventListener('pointerup', onPointerUp, true);
   document.removeEventListener('pointercancel', onPointerUp, true);
