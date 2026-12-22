@@ -43,8 +43,9 @@ function navigate(event: Event) {
 <style scoped>
 .workspace-admin-rail {
   min-width: 0;
-  padding: 10px 16px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--workspace-border);
+  background: var(--workspace-canvas);
   color: var(--workspace-text);
 }
 
@@ -70,25 +71,26 @@ function navigate(event: Event) {
     top: var(--workspace-header-height);
     align-self: start;
     max-height: calc(100dvh - var(--workspace-header-height));
-    padding: 20px 12px;
+    padding: 22px 12px;
     border: 0;
     overflow: auto;
   }
 
   .admin-rail-select { display: none; }
-  .admin-rail-links { display: grid; gap: 13px; }
-  .admin-rail-title { padding-inline: 9px; font-size: 14px; font-weight: 650; }
+  .admin-rail-links { display: grid; gap: 14px; }
+  .admin-rail-title { padding-inline: 10px; font-size: 12px; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; color: var(--workspace-muted); }
   .admin-rail-group { display: grid; gap: 2px; }
-  .admin-rail-label { padding: 0 9px 3px; font-size: 12px; color: var(--workspace-muted); }
+  .admin-rail-label { padding: 0 10px 4px; font-size: 11px; color: var(--workspace-muted); }
   .admin-rail-link {
     display: flex;
     align-items: center;
-    min-height: 37px;
-    padding: 5px 9px;
+    min-height: 38px;
+    padding: 6px 10px;
     border-radius: var(--radius-md);
     color: var(--workspace-text);
     font-size: 13px;
     text-decoration: none;
+    transition: background var(--duration-fast), color var(--duration-fast);
   }
 
   .admin-rail-link:is(:hover, [aria-current='page']) {

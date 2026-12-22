@@ -1,9 +1,6 @@
 <template>
   <div class="audit-logs-page">
-    <div class="page-header">
-      <h1>操作审计</h1>
-      <p>系统安全事件记录：登录、配置变更、文件操作、权限修改</p>
-    </div>
+    <WorkspacePageHeader title="操作审计" subtitle="系统安全事件记录：登录、配置变更、文件操作、权限修改" />
 
     <!-- 工具栏 -->
     <div class="toolbar">

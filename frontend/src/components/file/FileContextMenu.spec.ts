@@ -144,6 +144,32 @@ describe('FileContextMenu 回收站与冷静期', () => {
   });
 });
 
+describe('FileContextMenu 多选目标', () => {
+  it('多选菜单只显示批量动作，并携带选择集合', async () => {
+    const target = { kind: 'selection', fileIds: ['f-1', 'f-2'], count: 2, imageCount: 1 };
+    const { wrapper, page } = mountMenu(target);
+    expect(itemByText(page, '下载所选')).toBeDefined();
+    expect(itemByText(page, '复制下载链接')).toBeDefined();
+    expect(itemByText(page, '批量标签')).toBeDefined();
+    expect(itemByText(page, '移动到...')).toBeDefined();
+    expect(itemByText(page, '批量 MK（1）')).toBeDefined();
+    expect(itemByText(page, '批量删除')).toBeDefined();
+    expect(itemByText(page, '清除选择')).toBeDefined();
+    expect(itemByText(page, '重命名')).toBeUndefined();
+    expect(itemByText(page, '复制分享链接')).toBeUndefined();
+    expect(itemByText(page, '获取下载链接')).toBeUndefined();
+    expect(itemByText(page, '访问次数限制')).toBeUndefined();
+
+    await itemByText(page, '下载所选')!.trigger('click');
+    expect(wrapper.emitted('action')?.[0]).toEqual(['batch-download', target]);
+  });
+
+  it('没有图片时不展示批量 MK', () => {
+    const { page } = mountMenu({ kind: 'selection', fileIds: ['f-1', 'f-2'], count: 2, imageCount: 0 });
+    expect(itemByText(page, '批量 MK')).toBeUndefined();
+  });
+});
+
 describe('FileContextMenu 处理中与键盘可达性', () => {
   it('处理中文件只给提示，不给任何可操作项', () => {
     const { page } = mountMenu({ kind: 'file', file: file({ status: 'processing' }) });

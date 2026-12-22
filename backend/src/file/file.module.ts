@@ -125,6 +125,8 @@ import { StorageModule } from '../storage/storage.module';
     UploadDiskBudgetService,
     FileCacheService,
     DownloadResourceCoordinatorService,
+    // 分享域复用同一任务状态机（下载任务仍以进程内表为权威）
+    DownloadTaskService,
     // Bot 直链下载入口在 TelegramBotModule，需要此处装配好的实例
     UserPreferredDownloadService,
   ],

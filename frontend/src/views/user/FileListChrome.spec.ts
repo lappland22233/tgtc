@@ -206,15 +206,17 @@ describe('FileListBatchActions（M6 拆分契约）', () => {
 
     expect(wrapper.get('.fl-batchbar-count').text()).toBe('已选 3 项');
     expect(wrapper.text()).not.toContain('批量 MK');
-    // 复制下载链接 / 批量标签 / 移动到 / 批量删除 / 清除选择
-    expect(buttons).toHaveLength(5);
+    // 下载所选 / 复制下载链接 / 批量标签 / 移动到 / 批量删除 / 清除选择
+    expect(buttons).toHaveLength(6);
 
     await buttons[0]!.trigger('click');
     await buttons[1]!.trigger('click');
     await buttons[2]!.trigger('click');
     await buttons[3]!.trigger('click');
     await buttons[4]!.trigger('click');
+    await buttons[5]!.trigger('click');
 
+    expect(wrapper.emitted('batch-download')).toEqual([[]]);
     expect(wrapper.emitted('copy-links')).toEqual([[]]);
     expect(wrapper.emitted('batch-tag')).toEqual([[]]);
     expect(wrapper.emitted('move')).toEqual([[]]);
@@ -224,7 +226,7 @@ describe('FileListBatchActions（M6 拆分契约）', () => {
 
   it('存在可直链图片时额外展示带数量的 MK 按钮', async () => {
     const wrapper = mountBatch({ selectedCount: 4, imageCount: 2 });
-    const mkButton = wrapper.findAll('.btn-stub')[0]!;
+    const mkButton = wrapper.findAll('.btn-stub')[1]!;
 
     expect(mkButton.text()).toContain('批量 MK（2）');
 

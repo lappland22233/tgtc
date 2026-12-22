@@ -44,6 +44,8 @@ export const DOWNLOAD_ERROR_CODES = {
   SHUTTING_DOWN: 'DOWNLOAD_SHUTTING_DOWN',
   /** 下载入口限流（按 `sec_download_rate_*` 配置）：可退避重试，与回源拥堵区分 */
   RATE_LIMITED: 'DOWNLOAD_RATE_LIMITED',
+  /** 活跃流并发达到全局或租户上限：可退避重试，不能影响其他已开始的响应 */
+  STREAM_CAPACITY_EXCEEDED: 'DOWNLOAD_STREAM_CAPACITY_EXCEEDED',
 } as const;
 
 export type DownloadErrorCode = (typeof DOWNLOAD_ERROR_CODES)[keyof typeof DOWNLOAD_ERROR_CODES];
@@ -121,7 +123,17 @@ export interface DownloadResourceConfig {
   directWaitMs: number;
   /** 下载任务状态保留时间（毫秒） */
   taskRetentionMs: number;
-  /** 上游等待项选择策略（默认 strict_fifo，保持既有行为） */
+  /** 全进程活跃流式响应上限 */
+  maxActiveStreams: number;
+  /** 单登录用户/API Key 活跃流式响应上限 */
+  maxActiveStreamsPerUser: number;
+  /** 匿名客户端单 IP 活跃流式响应上限 */
+  maxActiveStreamsPerIp: number;
+  /** 单用户未交接任务上限（pending 不计） */
+  maxActiveTasksPerUser: number;
+  /** 单批次文件数上限 */
+  maxBatchFiles: number;
+  /** 上游等待项选择策略 */
   upstreamQueuePolicy: UpstreamQueuePolicy;
   /**
    * 与缓存卷同一物理卷的邻近目录（TDLib workdir）预留量（字节，0 表示不扣除）。
@@ -224,6 +236,28 @@ export interface DownloadUpstreamLease {
   readonly weight: number;
   /** 释放槽位并唤醒等待队列（幂等） */
   release(): void;
+}
+
+export type DownloadStreamKind = 'cached' | 'follower' | 'build' | 'spool' | 'direct' | 'media';
+
+/** 一次流式响应的容量租约；必须绑定响应 close 并在 finally 幂等释放。 */
+export interface DownloadStreamLease {
+  readonly id: string;
+  readonly kind: DownloadStreamKind;
+  readonly active: boolean;
+  /** 取流方式确定后更新监控分类（幂等；只调整当前活跃租约的 kind 桶）。 */
+  reclassify(nextKind: DownloadStreamKind): void;
+  release(): void;
+}
+
+export interface AcquireDownloadStreamInput {
+  /** 登录用户/API Key 归属；匿名分享/Bot 直链不传，按 IP 限流 */
+  ownerKey?: string;
+  /** 客户端 IP（匿名端点必填；登录用户同时作为诊断维度） */
+  ip?: string;
+  /** 是否套用匿名每 IP 上限；公开媒体小文件可豁免，但始终计入全局上限 */
+  enforcePerIp?: boolean;
+  kind?: DownloadStreamKind;
 }
 
 export interface ReserveOptions {
@@ -342,6 +376,15 @@ export interface DownloadResourceSnapshot {
   upstreamHeadBypassCount: number;
   /** 累计绕过队首次数（进程内自启动累计，用于观测公平策略是否被频繁触发） */
   upstreamBypassTotal: number;
+  /** 活跃流式响应与三层上限 */
+  activeStreams: number;
+  maxActiveStreams: number;
+  maxActiveStreamsPerUser: number;
+  maxActiveStreamsPerIp: number;
+  activeStreamsByKind: Record<DownloadStreamKind, number>;
+  activeStreamOwners: Record<string, number>;
+  activeStreamIps: Record<string, number>;
+  streamCapacityRejections: number;
   shuttingDown: boolean;
 }
 
@@ -432,6 +475,20 @@ export class DownloadResourceCoordinatorService {
    */
   private readonly handedOffReservations = new Map<string, { reservation: DownloadReservation; expiresAt: number }>();
 
+  /** 流式响应租约计数（每个实际传输一条，释放幂等） */
+  private activeStreams = 0;
+  private readonly activeStreamsByKind: Record<DownloadStreamKind, number> = {
+    cached: 0,
+    follower: 0,
+    build: 0,
+    spool: 0,
+    direct: 0,
+    media: 0,
+  };
+  private readonly activeStreamOwners = new Map<string, number>();
+  private readonly activeStreamIps = new Map<string, number>();
+  private streamCapacityRejections = 0;
+
   private pollTimer: NodeJS.Timeout | null = null;
   private shuttingDown = false;
 
@@ -461,7 +518,12 @@ export class DownloadResourceCoordinatorService {
     directWindowBytes: 1 * 1024 * 1024,
     directWaitMs: 60_000,
     taskRetentionMs: 900_000,
-    upstreamQueuePolicy: 'strict_fifo',
+    maxActiveStreams: 128,
+    maxActiveStreamsPerUser: 4,
+    maxActiveStreamsPerIp: 8,
+    maxActiveTasksPerUser: 4,
+    maxBatchFiles: 50,
+    upstreamQueuePolicy: 'bounded_fit',
     volumePeerReserveBytes: 0,
     userStreamMaxConcurrency: 4,
     userFailureCooldownMs: 10_000,
@@ -497,6 +559,82 @@ export class DownloadResourceCoordinatorService {
 
   getConfig(): DownloadResourceConfig {
     return { ...this.config };
+  }
+
+  /**
+   * 非阻塞申请流式响应容量租约。
+   *
+   * 与磁盘/上游队列不同，流响应有严格三层硬上限：超限时立即拒绝，让调用方在
+   * 响应头前返回可退避的 429/503；绝不排队等待，否则等待者本身也会占用 socket/FD。
+   * 登录身份按 ownerKey 计数，匿名端点按 IP 计数，同时都计入全局上限。
+   */
+  acquireStreamLease(input: AcquireDownloadStreamInput = {}): DownloadStreamLease {
+    const ownerKey = input.ownerKey?.trim() || undefined;
+    const ip = input.ip?.trim() || undefined;
+    if (!ownerKey && !ip) {
+      throw new Error('acquireStreamLease 需要 ownerKey 或 ip');
+    }
+    const kind = input.kind ?? 'cached';
+
+    if (this.activeStreams >= this.config.maxActiveStreams) {
+      this.streamCapacityRejections += 1;
+      throw this.streamCapacityError('global', this.config.maxActiveStreams);
+    }
+
+    if (ownerKey) {
+      if ((this.activeStreamOwners.get(ownerKey) ?? 0) >= this.config.maxActiveStreamsPerUser) {
+        this.streamCapacityRejections += 1;
+        throw this.streamCapacityError('user', this.config.maxActiveStreamsPerUser);
+      }
+    } else if (
+      ip
+      && input.enforcePerIp !== false
+      && (this.activeStreamIps.get(ip) ?? 0) >= this.config.maxActiveStreamsPerIp
+    ) {
+      this.streamCapacityRejections += 1;
+      throw this.streamCapacityError('ip', this.config.maxActiveStreamsPerIp);
+    }
+
+    let currentKind: DownloadStreamKind = kind;
+    this.activeStreams += 1;
+    this.activeStreamsByKind[currentKind] += 1;
+    if (ownerKey) {
+      this.activeStreamOwners.set(ownerKey, (this.activeStreamOwners.get(ownerKey) ?? 0) + 1);
+    } else if (ip && input.enforcePerIp !== false) {
+      this.activeStreamIps.set(ip, (this.activeStreamIps.get(ip) ?? 0) + 1);
+    }
+
+    let released = false;
+    return {
+      id: randomUUID(),
+      get kind() { return currentKind; },
+      get active() { return !released; },
+      reclassify: (nextKind: DownloadStreamKind) => {
+        if (released || nextKind === currentKind) return;
+        this.activeStreamsByKind[currentKind] = Math.max(0, this.activeStreamsByKind[currentKind] - 1);
+        this.activeStreamsByKind[nextKind] += 1;
+        currentKind = nextKind;
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        this.activeStreams = Math.max(0, this.activeStreams - 1);
+        this.activeStreamsByKind[currentKind] = Math.max(0, this.activeStreamsByKind[currentKind] - 1);
+        if (ownerKey) {
+          const next = Math.max(0, (this.activeStreamOwners.get(ownerKey) ?? 0) - 1);
+          if (next > 0) this.activeStreamOwners.set(ownerKey, next);
+          else this.activeStreamOwners.delete(ownerKey);
+        } else if (ip && input.enforcePerIp !== false) {
+          const next = Math.max(0, (this.activeStreamIps.get(ip) ?? 0) - 1);
+          if (next > 0) this.activeStreamIps.set(ip, next);
+          else this.activeStreamIps.delete(ip);
+        }
+      },
+    };
+  }
+
+  get activeStreamCount(): number {
+    return this.activeStreams;
   }
 
   /** spool 复用宽限期（供会话协调器读取，配置热更新即时生效于新会话） */
@@ -592,6 +730,14 @@ export class DownloadResourceCoordinatorService {
       upstreamHeadReserved: this.upstreamHeadReserved,
       upstreamHeadBypassCount: this.upstreamHeadBypassCount,
       upstreamBypassTotal: this.upstreamBypassTotal,
+      activeStreams: this.activeStreams,
+      maxActiveStreams: this.config.maxActiveStreams,
+      maxActiveStreamsPerUser: this.config.maxActiveStreamsPerUser,
+      maxActiveStreamsPerIp: this.config.maxActiveStreamsPerIp,
+      activeStreamsByKind: { ...this.activeStreamsByKind },
+      activeStreamOwners: Object.fromEntries(this.activeStreamOwners),
+      activeStreamIps: Object.fromEntries(this.activeStreamIps),
+      streamCapacityRejections: this.streamCapacityRejections,
       shuttingDown: this.shuttingDown,
     };
   }
@@ -1443,6 +1589,21 @@ export class DownloadResourceCoordinatorService {
   }
 
   // ---------- 错误构造 ----------
+
+  private streamCapacityError(scope: 'global' | 'user' | 'ip', limit: number): DownloadResourceException {
+    const message = scope === 'global'
+      ? '服务器同时下载连接过多，请稍后重试'
+      : scope === 'user'
+        ? '当前账号同时下载的文件过多，请等待部分下载完成或稍后重试'
+        : '当前网络同时下载连接过多，请稍后重试';
+    return new DownloadResourceException({
+      status: scope === 'global' ? HttpStatus.SERVICE_UNAVAILABLE : HttpStatus.TOO_MANY_REQUESTS,
+      errorCode: DOWNLOAD_ERROR_CODES.STREAM_CAPACITY_EXCEEDED,
+      message: `${message}（上限 ${limit}）`,
+      scope: 'global',
+      retryAfterMs: DOWNLOAD_RESOURCE_DEFAULTS.RETRY_AFTER_MS,
+    });
+  }
 
   private shuttingDownError(): DownloadResourceException {
     return new DownloadResourceException({

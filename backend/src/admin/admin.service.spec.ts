@@ -356,7 +356,7 @@ describe('AdminService 下载调度配置（与运行时共用同一套规范化
     expect(cfg.directWindowMB).toBe(1);
     expect(cfg.directWaitSeconds).toBe(60);
     expect(cfg.taskRetentionSeconds).toBe(900);
-    expect(cfg.upstreamQueuePolicy).toBe('strict_fifo');
+    expect(cfg.upstreamQueuePolicy).toBe('bounded_fit');
     expect(cfg.autoCapacityEnabled).toBe(true);
   });
 

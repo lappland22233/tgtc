@@ -33,9 +33,10 @@ const currentBreakpoint = ref<Breakpoint>(getBreakpoint(getInitialWidth()));
 
 // Backward compat: isMobile = ≤768px (same behavior as before)
 const isMobile = computed(() => currentBreakpoint.value === 'xs' || currentBreakpoint.value === 'sm');
-const isTablet = computed(() => currentBreakpoint.value === 'md');
 const isPhone = computed(() => currentBreakpoint.value === 'xs');
-const isDesktop = computed(() => currentBreakpoint.value === 'lg' || currentBreakpoint.value === 'xl');
+/** 对齐 STYLE_GUIDE：sm 481–768 为 tablet；>768 起使用桌面布局。 */
+const isTablet = computed(() => currentBreakpoint.value === 'sm');
+const isDesktop = computed(() => !isMobile.value);
 const isRailInline = computed(() => windowWidth.value >= BREAKPOINTS.md);
 
 let listenerCount = 0;

@@ -172,13 +172,152 @@ verify_nginx_text() {
   fi
   if (( read_timeout_invalid == 0 )) && [[ -z "$read_timeout" ]]; then
     problems+='/api/bot-dl/ 未显式配置 proxy_read_timeout（无法保证大于后端空闲超时）'$'\n'
-  elif (( read_timeout_invalid == 0 && read_timeout < 200 )); then
-    problems+="/api/bot-dl/ proxy_read_timeout=${read_timeout}s 过小（应 >= 200s，且不得设置固定总时长）"$'\n'
+  elif (( read_timeout_invalid == 0 && read_timeout <= 240 )); then
+    problems+="/api/bot-dl/ proxy_read_timeout=${read_timeout}s 过小（Node 默认空闲 240s，代理必须严格大于 240s，且不得设置固定总时长）"$'\n'
+  fi
+  if ! printf '%s\n' "$directives" | grep -Eqi '^[[:space:]]*proxy_set_header[[:space:]]+Host[[:space:]]+\$host'; then
+    problems+='/api/bot-dl/ 缺少 proxy_set_header Host $host（同源/CSRF 与虚拟主机识别需要）'$'\n'
+  fi
+  if ! printf '%s\n' "$directives" | grep -Eqi '^[[:space:]]*proxy_set_header[[:space:]]+X-Forwarded-For[[:space:]]+'; then
+    problems+='/api/bot-dl/ 缺少 X-Forwarded-For 透传（客户端 IP 限流会失真）'$'\n'
+  fi
+  if ! printf '%s\n' "$directives" | grep -Eqi '^[[:space:]]*proxy_set_header[[:space:]]+X-Forwarded-Proto[[:space:]]+'; then
+    problems+='/api/bot-dl/ 缺少 X-Forwarded-Proto 透传（HTTPS 判定会失真）'$'\n'
   fi
   if printf '%s\n' "$directives" | grep -Eq 'proxy_set_header[[:space:]]+Range[[:space:]]+""'; then
     problems+='/api/bot-dl/ 显式清空了 Range 请求头（会破坏断点续传）'$'\n'
   fi
 
+  printf '%s' "$problems"
+  [[ -z "$problems" ]]
+}
+
+# 从配置文本中提取指定 location 块（跳过注释、按大括号深度确定块尾）。
+extract_streaming_location_block() {
+  local text=$1 marker=$2
+  printf '%s\n' "$text" | awk -v needle="$marker" '
+    function strip_comment(s,    i, c, quote, out) {
+      quote = ""; out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (quote == "") {
+          if (c == "#") break
+          if (c == "\"" || c == "\047") quote = c
+        } else if (c == quote) quote = ""
+        out = out c
+      }
+      return out
+    }
+    function brace_delta(s,    i, c, quote, d) {
+      quote = ""; d = 0
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (quote == "") {
+          if (c == "\"" || c == "\047") quote = c
+          else if (c == "{") d++
+          else if (c == "}") d--
+        } else if (c == quote) quote = ""
+      }
+      return d
+    }
+    {
+      line = strip_comment($0)
+      trimmed = line
+      sub(/^[[:space:]]+/, "", trimmed)
+      if (!inside) {
+        if (index(trimmed, "location") == 1 && index(trimmed, needle) > 0) {
+          depth = brace_delta(trimmed)
+          inside = 1
+          if (depth > 0) print trimmed
+          if (depth <= 0) exit
+        }
+        next
+      }
+      depth += brace_delta(line)
+      if (depth > 0) print line
+      if (depth <= 0) exit
+    }
+  '
+}
+
+# 校验单个流式 location 的统一直通规则。
+verify_streaming_block_directives() {
+  local block=$1 label=$2
+  local directives problems=''
+  directives=$(printf '%s\n' "$block" | sed 's/#.*//')
+
+  printf '%s\n' "$directives" | grep -Eq 'proxy_buffering[[:space:]]+off' \
+    || problems+="${label} 缺少 proxy_buffering off"$'\n'
+  printf '%s\n' "$directives" | grep -Eq 'proxy_request_buffering[[:space:]]+off' \
+    || problems+="${label} 缺少 proxy_request_buffering off"$'\n'
+  printf '%s\n' "$directives" | grep -Eq 'proxy_max_temp_file_size[[:space:]]+0' \
+    || problems+="${label} 缺少 proxy_max_temp_file_size 0"$'\n'
+  printf '%s\n' "$directives" | grep -Eq 'gzip[[:space:]]+off' \
+    || problems+="${label} 缺少 gzip off"$'\n'
+  local enabled_cache
+  enabled_cache=$(printf '%s\n' "$directives" \
+    | grep -Eo 'proxy_cache[[:space:]]+[^;]+' \
+    | grep -Ev '^proxy_cache[[:space:]]*off' || true)
+  if [[ -n "$enabled_cache" ]]; then
+    problems+="${label} 启用了 proxy_cache：${enabled_cache}"$'\n'
+  fi
+  local read_timeout='' read_timeout_invalid=0 read_timeout_tokens token num unit mult
+  read_timeout_tokens=$(printf '%s\n' "$directives" \
+    | grep -Eo 'proxy_read_timeout[[:space:]]+[^;[:space:]]+' \
+    | awk '{print $2}' || true)
+  while IFS= read -r token; do
+    [[ -z "$token" ]] && continue
+    if [[ ! "$token" =~ ^[0-9]+([smhd])?$ ]]; then
+      read_timeout_invalid=1
+      problems+="${label} proxy_read_timeout 配置值非法（${token}）"$'\n'
+      continue
+    fi
+    num=$token; unit=s
+    if [[ "$num" =~ [smhd]$ ]]; then unit=${num: -1}; num=${num%?}; fi
+    num=$((10#$num))
+    case "$unit" in s) mult=1 ;; m) mult=60 ;; h) mult=3600 ;; d) mult=86400 ;; *) mult=1 ;; esac
+    read_timeout=$((num * mult))
+  done <<< "$read_timeout_tokens"
+  if (( read_timeout_invalid == 0 )) && [[ -z "$read_timeout" ]]; then
+    problems+="${label} 未显式配置 proxy_read_timeout"$'\n'
+  elif (( read_timeout_invalid == 0 && read_timeout <= 240 )); then
+    problems+="${label} proxy_read_timeout=${read_timeout}s 过小（必须 > 240s）"$'\n'
+  fi
+  printf '%s\n' "$directives" | grep -Eqi '^[[:space:]]*proxy_set_header[[:space:]]+Host[[:space:]]+\$host' \
+    || problems+="${label} 缺少 Host 透传"$'\n'
+  printf '%s\n' "$directives" | grep -Eqi '^[[:space:]]*proxy_set_header[[:space:]]+X-Forwarded-For[[:space:]]+' \
+    || problems+="${label} 缺少 X-Forwarded-For 透传"$'\n'
+  printf '%s\n' "$directives" | grep -Eqi '^[[:space:]]*proxy_set_header[[:space:]]+X-Forwarded-Proto[[:space:]]+' \
+    || problems+="${label} 缺少 X-Forwarded-Proto 透传"$'\n'
+  printf '%s\n' "$directives" | grep -Eq 'proxy_set_header[[:space:]]+Range[[:space:]]+""' \
+    && problems+="${label} 显式清空了 Range 请求头"$'\n'
+  printf '%s' "$problems"
+  [[ -z "$problems" ]]
+}
+
+# 校验除 /api/bot-dl/（由 verify_nginx_text 单独校验）外的全部流式 location。
+verify_all_streaming_blocks() {
+  local text=$1
+  local problems=''
+  local specs=(
+    '/api/s/::^~ /api/s/'
+    '/api/files/media::^~ /api/files/media'
+    '/media/::^~ /media/'
+    '/api/files/:id/(download|preview)::(download|preview)'
+  )
+  local spec label marker block block_problems
+  for spec in "${specs[@]}"; do
+    label=${spec%%::*}
+    marker=${spec#*::}
+    block=$(extract_streaming_location_block "$text" "$marker")
+    if [[ -z "$block" ]]; then
+      problems+="${label} location 块未找到"$'\n'
+      continue
+    fi
+    if ! block_problems=$(verify_streaming_block_directives "$block" "$label"); then
+      problems+="${block_problems}"$'\n'
+    fi
+  done
   printf '%s' "$problems"
   [[ -z "$problems" ]]
 }
@@ -248,9 +387,15 @@ check_nginx_config() {
     return 0
   fi
 
-  local problems
-  if problems=$(verify_nginx_text "$text"); then
-    ok "Nginx 下载端点配置校验通过（来源：$source）"
+  local problems='' extra_problems=''
+  if ! problems=$(verify_nginx_text "$text"); then
+    :
+  fi
+  if ! extra_problems=$(verify_all_streaming_blocks "$text"); then
+    problems+="${extra_problems}"$'\n'
+  fi
+  if [[ -z "$problems" ]]; then
+    ok "Nginx 流式下载端点配置校验通过（来源：$source）"
   else
     mark_failed "Nginx 下载端点配置不满足直通要求（来源：$source）："
     printf '%s' "$problems" | sed '/^$/d' | sed 's/^/       - /' >&2

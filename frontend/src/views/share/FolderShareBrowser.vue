@@ -35,6 +35,35 @@
 
     <!-- 表格列表 -->
     <div v-else class="share-table">
+      <div v-if="selectableFiles.length > 0" class="share-batchbar">
+        <t-checkbox
+          :checked="allSelected"
+          :indeterminate="selectedFileIds.length > 0 && !allSelected"
+          @change="toggleSelectAll"
+        >
+          全选当前已加载的 {{ selectableFiles.length }} 个文件
+        </t-checkbox>
+        <span class="share-batch-count">已选 {{ selectedFileIds.length }} 项</span>
+        <t-button
+          size="small"
+          theme="primary"
+          :loading="batchSubmitting"
+          :disabled="selectedFileIds.length === 0 || batchSubmitting"
+          @click="downloadSelected"
+        >
+          下载所选
+        </t-button>
+        <t-button
+          v-if="shareBatch && !shareBatch.finished && !shareBatch.cancelled"
+          size="small"
+          theme="default"
+          variant="outline"
+          @click="downloads.cancelBatch(shareBatch.id)"
+        >
+          取消批次
+        </t-button>
+        <span v-if="shareBatch?.message" class="share-batch-count">{{ shareBatch.message }}</span>
+      </div>
       <div class="share-table-head">
         <span class="col col-name">名称</span>
         <span class="col col-size">大小</span>
@@ -78,6 +107,15 @@
       <!-- 文件行 -->
       <div v-for="file in currentContents.files" :key="file.id" class="share-row file-row">
         <span class="col col-name">
+          <input
+            v-if="!file.status || file.status === 'ready'"
+            type="checkbox"
+            class="share-row-check"
+            :checked="selectedFileIds.includes(file.id)"
+            :aria-label="`选择 ${file.name}`"
+            @click.stop
+            @change="toggleFileSelect(file.id)"
+          />
           <ThumbnailImg
             :file-id="file.id"
             :mime-type="file.mimeType"
@@ -136,8 +174,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onUnmounted, watch } from 'vue';
+import { ref, reactive, computed, onUnmounted, onMounted, watch } from 'vue';
 import MessagePlugin from '@/utils/message';
+import { useDownloadsStore } from '@/stores/downloads';
+import { downloadContextKey } from '@/api/download-task';
+import { getDownloadErrorMessage } from '@/utils/error';
 import { triggerBrowserDownload, LARGE_FILE_DOWNLOAD_TIP, isLargeFile } from '@/utils/download';
 import { isPreviewable, getPreviewKind, buildSharePreviewUrl, buildShareThumbnailUrl } from '@/utils/preview';
 import { formatSizeCompact as formatSize } from '@/utils/format';
@@ -189,6 +230,59 @@ const loading = ref(false);
 /** 「加载更多」进行中（用于禁用重复点击） */
 const loadingMore = ref(false);
 const downloadingId = ref<string | null>(null);
+const downloads = useDownloadsStore();
+const selectedFileIds = ref<string[]>([]);
+const batchSubmitting = ref(false);
+const selectableFiles = computed(() => currentContents.files.filter(file => !file.status || file.status === 'ready'));
+const allSelected = computed(() =>
+  selectableFiles.value.length > 0 && selectableFiles.value.every(file => selectedFileIds.value.includes(file.id)),
+);
+const shareContextKey = computed(() => downloadContextKey({ kind: 'share', token: props.token }));
+const shareBatch = computed(() => downloads.latestBatchForContext(shareContextKey.value));
+
+function toggleFileSelect(fileId: string): void {
+  const index = selectedFileIds.value.indexOf(fileId);
+  if (index >= 0) selectedFileIds.value.splice(index, 1);
+  else selectedFileIds.value.push(fileId);
+}
+
+function toggleSelectAll(): void {
+  if (allSelected.value) {
+    selectedFileIds.value = [];
+  } else {
+    selectedFileIds.value = selectableFiles.value.map(file => file.id);
+  }
+}
+
+async function downloadSelected(): Promise<void> {
+  if (batchSubmitting.value) return;
+  const files = selectableFiles.value.filter(file => selectedFileIds.value.includes(file.id));
+  if (files.length === 0) {
+    MessagePlugin.warning('请先选择当前目录中已加载且可下载的文件');
+    return;
+  }
+  batchSubmitting.value = true;
+  try {
+    await downloads.requestBatch(
+      files.map(file => ({ fileId: file.id, fileName: file.name, size: file.size })),
+      { kind: 'share', token: props.token },
+    );
+  } catch (error) {
+    MessagePlugin.error(getDownloadErrorMessage(error) ?? '批量下载创建失败，请稍后重试');
+  } finally {
+    batchSubmitting.value = false;
+  }
+}
+
+watch(() => shareBatch.value?.pausedReason, (reason) => {
+  if (reason === 'credential') emit('credential-expired');
+});
+
+onMounted(() => {
+  const active = shareBatch.value;
+  if (active?.pausedReason === 'credential') downloads.resumeBatch(active.id);
+});
+
 const currentFolderId = ref<string>(props.rootFolder.id);
 const currentContents = reactive<FolderContents>({
   subfolders: [...props.initialContents.subfolders],
@@ -257,6 +351,7 @@ watch(
     currentFolderId.value = props.rootFolder.id;
     currentContents.subfolders = [...props.initialContents.subfolders];
     currentContents.files = [...props.initialContents.files];
+    selectedFileIds.value = [];
     syncPaginationFrom(props.initialContents);
     breadcrumb.value = [...props.initialBreadcrumb];
     verifiedPath.value = [...props.initialBreadcrumb];
@@ -438,6 +533,7 @@ async function loadFolderContents(folderId: string) {
     currentFolderId.value = folderId;
     currentContents.subfolders = [...nextContents.subfolders];
     currentContents.files = [...nextContents.files];
+    selectedFileIds.value = [];
     syncPaginationFrom(nextContents);
     breadcrumb.value = [...nextBreadcrumb];
     verifiedPath.value = [...nextBreadcrumb];
@@ -540,6 +636,29 @@ function formatRelativeDate(dateStr: string): string {
 </script>
 
 <style scoped>
+.share-batchbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--workspace-border);
+  background: var(--workspace-selected);
+}
+
+.share-batch-count {
+  color: var(--workspace-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.share-row-check {
+  width: 16px;
+  height: 16px;
+  margin-inline-end: 8px;
+  accent-color: var(--workspace-accent);
+}
+
 .folder-share-browser {
   border: 1px solid var(--workspace-border);
   border-radius: 12px;

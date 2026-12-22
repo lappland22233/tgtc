@@ -1,9 +1,6 @@
 <template>
   <div>
-    <div class="page-header">
-      <h1>用户管理</h1>
-      <p>管理系统所有用户账号</p>
-    </div>
+    <WorkspacePageHeader title="用户管理" subtitle="管理系统所有用户账号" />
 
     <div class="card">
       <div class="users-toolbar">

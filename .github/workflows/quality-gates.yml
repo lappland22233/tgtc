@@ -210,6 +210,21 @@ jobs:
       - name: Run shared frontend quality gate
         run: npm run check:ci
 
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run real-browser layout regression
+        run: npm run test:e2e
+
+      - name: Upload Playwright failures
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frontend-playwright-results
+          path: frontend/test-results
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Upload frontend coverage report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

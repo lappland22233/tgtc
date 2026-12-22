@@ -119,7 +119,7 @@ onMounted(() => {
 .workspace-admin-layout > .route-view-container {
   min-width: 0;
   min-height: calc(100dvh - var(--workspace-header-height));
-  padding: clamp(16px, 2.5vw, 30px);
+  padding: clamp(18px, 2.8vw, 32px);
   background: var(--workspace-surface);
 }
 
@@ -132,7 +132,8 @@ onMounted(() => {
 @media (min-width: 1024px) {
   .workspace-admin-layout {
     display: grid;
-    grid-template-columns: clamp(152px, 16vw, 206px) minmax(0, 1fr);
+    grid-template-columns: clamp(176px, 16vw, 218px) minmax(0, 1fr);
+    min-height: calc(100dvh - var(--workspace-header-height));
   }
 
   .workspace-admin-layout > .route-view-container {

@@ -92,6 +92,10 @@ export interface CacheBuildSession {
   abort: (error: Error) => void;
   upstream?: Readable;
   output?: ReturnType<typeof createWriteStream>;
+  /** 当前活跃 follower 消费者数；归零后进入宽限期，仍无人消费才中止回源 */
+  consumerCount?: number;
+  /** 最后一个消费者离开后的延迟清理 timer */
+  teardownTimer?: NodeJS.Timeout;
 }
 
 /**
@@ -732,6 +736,7 @@ export class CacheSessionCoordinator {
       completed: false,
       events,
       completion: Promise.resolve(),
+      consumerCount: 0,
       abort: (error: Error) => {
         if (session?.error || session?.completed) return;
         session!.error = error;
@@ -953,6 +958,10 @@ export class CacheSessionCoordinator {
         this.diskManager.registerCache(session.fileId, session.expectedSize);
         this.fileAccessMap.set(session.fileId, Date.now());
         session.completed = true;
+        if (session.teardownTimer) {
+          clearTimeout(session.teardownTimer);
+          session.teardownTimer = undefined;
+        }
         session.events.emit('progress');
         session.events.emit('complete');
         this.logger.log(`实时缓存构建完成: ${session.fileId} (${session.expectedSize} bytes)`);
@@ -1758,8 +1767,12 @@ export class CacheSessionCoordinator {
 
   createFollowerStream(session: CacheBuildSession, start = 0, end = session.expectedSize - 1): Readable {
     const coordinator = this;
+    if (session.teardownTimer) {
+      clearTimeout(session.teardownTimer);
+      session.teardownTimer = undefined;
+    }
     const handleCache: FollowerHandleCache | undefined = coordinator.shouldReuseFollowerHandle() ? {} : undefined;
-    return coordinator.createFollowerReadable(session.fileId, {
+    const stream = coordinator.createFollowerReadable(session.fileId, {
       start,
       end,
       readLimit: () => session.bytesWritten,
@@ -1785,6 +1798,28 @@ export class CacheSessionCoordinator {
         signal,
       ),
     });
+
+    session.consumerCount = (session.consumerCount ?? 0) + 1;
+    stream.once('close', () => {
+      session.consumerCount = Math.max(0, (session.consumerCount ?? 0) - 1);
+      if (session.consumerCount !== 0 || session.completed || session.error) return;
+      if (coordinator.shuttingDown) return;
+      if (session.teardownTimer) clearTimeout(session.teardownTimer);
+      session.teardownTimer = setTimeout(() => {
+        session.teardownTimer = undefined;
+        if (
+          coordinator.buildSessions.get(session.fileId) === session
+          && (session.consumerCount ?? 0) === 0
+          && !session.completed
+          && !session.error
+        ) {
+          session.abort(new Error('无活跃消费者，缓存构建已中止'));
+          session.completion.catch(() => {});
+        }
+      }, coordinator.spoolConsumerGracePeriodMs);
+      session.teardownTimer.unref?.();
+    });
+    return stream;
   }
 
   /**

@@ -271,8 +271,8 @@ export function validateEnv(env: NodeJS.ProcessEnv = process.env): void {
   const cacheIdleMs = readNonNegativeTimeoutEnv(env, 'FILE_CACHE_BUILD_IDLE_TIMEOUT_MS', 150_000, errors);
   const cacheTotalMs = readNonNegativeTimeoutEnv(env, 'FILE_CACHE_BUILD_TOTAL_TIMEOUT_MS', 0, errors);
   const telegramStreamSeconds = readPositiveIntEnv(env, 'TELEGRAM_FILE_STREAM_TIMEOUT_SECONDS', 180, errors);
-  // 只接受正整数：main.ts 对 0/非法值一律回退默认 180s，接受 0 会与实现语义不一致
-  const httpIdleSeconds = readPositiveIntEnv(env, 'HTTP_IDLE_TIMEOUT_SECONDS', 180, errors);
+  // 只接受正整数：main.ts 对 0/非法值一律回退默认 240s，接受 0 会与实现语义不一致
+  const httpIdleSeconds = readPositiveIntEnv(env, 'HTTP_IDLE_TIMEOUT_SECONDS', 240, errors);
 
   // 层级关系只告警不阻断：既有部署可能已自定义其中某一项，直接拒绝启动会让升级失败；
   // 但必须高可见度提示，否则外层会先于内层断开，产生无法分类的 502/504。
@@ -295,6 +295,11 @@ export function validateEnv(env: NodeJS.ProcessEnv = process.env): void {
   if (httpIdleSeconds > 0 && cacheIdleMs > 0 && httpIdleSeconds * 1000 <= cacheIdleMs) {
     timeoutWarnings.push(
       `HTTP_IDLE_TIMEOUT_SECONDS*1000(${httpIdleSeconds * 1000}) 不大于缓存空闲超时(${cacheIdleMs})，Node 会先断开 socket，长传输表现为无原因中断`,
+    );
+  }
+  if (cacheFirstByteMs > 0 && httpIdleSeconds > 0 && cacheFirstByteMs >= httpIdleSeconds * 1000) {
+    timeoutWarnings.push(
+      `HTTP_IDLE_TIMEOUT_SECONDS*1000(${httpIdleSeconds * 1000}) 不大于首字节超时(${cacheFirstByteMs})，等待首字节时 Node 会先无结构头断开连接`,
     );
   }
   if (timeoutWarnings.length > 0) {

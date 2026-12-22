@@ -379,8 +379,19 @@ export class TelegramBotPublicController {
     const requestId = randomUUID();
     botContext.botGrantId = grant.id;
     botContext.botTelegramUserId = grant.telegramUserId;
+    let releaseStreamLease = () => {};
 
     try {
+      const streamLease = typeof this.fileCacheService.acquireStreamLease === 'function'
+        ? this.fileCacheService.acquireStreamLease({ ip, kind: 'direct' })
+        : { release: () => {} };
+      releaseStreamLease = () => streamLease.release();
+      if (res.destroyed) {
+        releaseStreamLease();
+        return;
+      }
+      if (typeof res.once === 'function') res.once('close', releaseStreamLease);
+
       // Google 存储或 Google 缓存命中直读端点：直接委托 StorageRouterService 获取 GDrive 流与分段（免本地硬盘缓存）
       const useGDriveDirect = (grant.storageBackend === 'gdrive' && grant.storageAccountId && grant.storageObjectRef)
         || (grant.gdriveCacheStatus === 'ready' && grant.gdriveCacheAccountId && grant.gdriveCacheObjectRef);
@@ -633,6 +644,8 @@ export class TelegramBotPublicController {
         },
       });
       this.streamResponder.handleError(res, error, '文件下载失败，请稍后重试', req, requestId);
+    } finally {
+      releaseStreamLease();
     }
   }
 

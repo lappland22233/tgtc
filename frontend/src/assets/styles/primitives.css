@@ -23,32 +23,39 @@
     top: 0;
   }
 
-  /* --- Page Header --- */
+  /* --- Page Header（与文件工作台统一标题尺度） --- */
   .page-header {
-    margin-bottom: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: clamp(16px, 2.5vw, 26px);
   }
 
   .page-header h1 {
     font-family: var(--font-display);
-    font-size: 18px;
-    font-weight: 600;
-    letter-spacing: -0.02em;
-    margin-bottom: 4px;
+    font-size: clamp(1.5rem, 3.2vw, 2.125rem);
+    font-weight: 690;
+    letter-spacing: -0.035em;
+    line-height: 1.2;
+    margin: 0;
+    color: var(--workspace-text);
     text-wrap: balance;
   }
 
   .page-header p {
-    color: var(--text-secondary);
+    max-width: 72ch;
+    color: var(--workspace-muted);
     font-size: 13px;
+    line-height: 1.55;
   }
 
-  /* --- Cards --- */
+  /* --- Cards（扁平工作台表面：边界由细线承担，避免多层浮卡） --- */
   .card {
-    background: var(--color-bg-surface);
-    border-radius: var(--radius-md);
-    padding: 12px;
-    border: 1px solid var(--border-default);
-    margin-bottom: 12px;
+    background: var(--workspace-surface);
+    border-radius: var(--radius-lg);
+    padding: clamp(12px, 2vw, 20px);
+    border: 1px solid var(--workspace-border);
+    margin-bottom: 16px;
     transition:
       border-color var(--duration-normal) var(--ease-out-expo),
       box-shadow var(--duration-normal) var(--ease-out-expo);
@@ -56,15 +63,16 @@
 
   .card:hover {
     border-color: var(--border-strong);
-    box-shadow: var(--shadow-sm);
+    box-shadow: none;
   }
 
   .card-title,
   .card > h3 {
     font-family: var(--font-display);
     font-size: 15px;
-    font-weight: 600;
-    color: var(--text-primary);
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    color: var(--workspace-text);
     margin-bottom: 16px;
     text-wrap: balance;
   }
@@ -80,13 +88,13 @@
 
   .stat-card,
   .metric-card {
-    background: var(--color-bg-surface);
-    border-radius: var(--radius-md);
-    padding: 14px 12px;
-    border: 1px solid var(--border-default);
+    background: var(--workspace-surface);
+    border-radius: var(--radius-lg);
+    padding: 16px 14px;
+    border: 1px solid var(--workspace-border);
     transition:
       border-color var(--duration-normal) var(--ease-out-expo),
-      box-shadow var(--duration-normal) var(--ease-out-expo);
+      background var(--duration-normal) var(--ease-out-expo);
     position: relative;
     overflow: hidden;
   }
@@ -94,7 +102,7 @@
   .stat-card:hover,
   .metric-card:hover {
     border-color: var(--border-strong);
-    box-shadow: var(--shadow-sm);
+    box-shadow: none;
   }
 
   .stat-card h3,

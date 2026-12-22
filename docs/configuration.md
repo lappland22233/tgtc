@@ -365,6 +365,29 @@ Redis 承载 8 个 Bull 队列：`metrics-aggregation`、`attack-detection`、`a
 1. 缩略图/衍生媒体链路仍走单账号回源（一次性小体量生成，不参与用户面向的下载/预览路径）；如需池化应抽 `TelegramSourceStreamResolver` 共用，而不是复制回退逻辑；
 2. 下载回源在「来源账号已不在池内/被禁用且无任何副本」时会退回默认账号尝试（该 `file_id` 属于其它账号，**预期失败**，日志会给出原因）；彻底 fail-closed 需按上一条抽出统一源解析器后实施。
 
+## 下载并发保护与批量下载（进程内动态配置）
+
+下载任务、缓存构建、分享与 Bot 直链共享以下 `SystemConfig` 热配置（管理端“系统配置”下载调度区可见，范围由 `common/constants/download-config.ts` 统一校验）：
+
+| 配置键 | 默认 | 作用 |
+|---|---:|---|
+| `FILE_DOWNLOAD_MAX_ACTIVE_STREAMS` | 128 | 全进程流式响应硬上限（缓存命中、follower、回源、direct、媒体均计入） |
+| `FILE_DOWNLOAD_MAX_ACTIVE_STREAMS_PER_USER` | 4 | 单个登录用户/API Key 同时活跃的下载响应上限 |
+| `FILE_DOWNLOAD_MAX_ACTIVE_STREAMS_PER_IP` | 8 | 匿名分享/Bot/媒体流每 IP 上限；公开媒体小文件豁免该桶但仍计入全局上限 |
+| `FILE_DOWNLOAD_MAX_ACTIVE_TASKS_PER_USER` | 4 | 单用户未交接的 queued/streamable 下载任务上限（pending 不计） |
+| `FILE_DOWNLOAD_MAX_BATCH_FILES` | 50 | 单次批量下载允许的文件数 |
+| `FILE_DOWNLOAD_UPSTREAM_QUEUE_POLICY` | `bounded_fit` | 大文件队首可跳过适配的小文件；`strict_fifo` 为运行回退值 |
+
+- 活跃流超限在响应头前返回结构化 `429`/`503 + Retry-After`；正文 GET 先取流租约再消费 `taskTicket`，容量拒绝不会烧掉票据。全局上限对应 `503`，用户/IP 上限对应 `429`，错误码 `DOWNLOAD_STREAM_CAPACITY_EXCEEDED`。
+- 批量下载先 `POST .../batch` 创建 pending 任务（不占磁盘预约/不进入上游队列），客户端再逐个 `activate`。每 owner 同时只允许一个仍有 pending 的批次；单文件任务创建、批量创建和每次 activate 都计入原下载入口速率限流，有效 `taskTicket` 的正文 GET 不重复计数，旧的无票据直链下载仍按原入口限流。
+- 缓存命中和 direct 任务签发无预约的一次性授权票据，不再残留整文件“假预约”；同一 owner + fileId + 内容版本的活动任务幂等复用。
+- 构建会话在最后一个 follower 离开后进入宽限期，仍无人消费才中止回源；无缓存模式热切换只影响后续请求，不中断在途构建。
+- 默认超时链：Telegram 流 120s < 缓存空闲 150s < 首字节 210s < Node `HTTP_IDLE_TIMEOUT_SECONDS=240` < Nginx `proxy_read_timeout=270`。持续有数据时不计固定总时长。
+
+### 四层流量保护口径
+
+HTTP/2、HTTP/3 复用客户端连接但不会减少源站活跃流，因此并发流由应用层租约控制，而不是 Nginx `limit_conn`。生产需配合：`LimitNOFILE` 显式调高、`UV_THREADPOOL_SIZE` 与并发读盘匹配、同卷部署配置 `FILE_DOWNLOAD_VOLUME_PEER_RESERVE_GB` 与 `FILE_DOWNLOAD_MAX_RESERVED_GB`，并监控 RSS/external、FD、下载队列、429/503 与代理临时卷。
+
 ## 可插拔存储后端（S3 / WebDAV / Google Drive 账号池）
 
 文件存储不再限于 Telegram：上传默认后端可在后台「存储后端」页热切换（SystemConfig：`STORAGE_DEFAULT_BACKEND`，取值 `telegram|s3|webdav|gdrive`，缺省 `telegram`）。后端类型在上传会话创建时冻结到文件记录，配置切换不影响在途任务；存量 Telegram 文件零迁移、行为不变。配置的后端无可用账号时自动安全回退 Telegram。

@@ -2,6 +2,15 @@
   <!-- 批量操作栏：仅在选中文件时出现 -->
   <div v-if="selectedCount > 0" class="fl-batchbar" role="group" aria-label="批量操作">
     <span class="fl-batchbar-count">已选 {{ selectedCount }} 项</span>
+    <t-button
+      theme="primary"
+      size="small"
+      :loading="downloading"
+      :disabled="busy || downloading"
+      @click="emit('batch-download')"
+    >
+      下载所选
+    </t-button>
     <!-- G11-09：MK 按钮与“复制下载链接”按钮并列显示，不再互斥（避免全选图片时复制入口被挤掉）。
           MK 仅对可直链的图片生成 Markdown；复制链接对全部选中项生成下载链接。 -->
     <t-button
@@ -91,6 +100,8 @@ defineProps<{
   imageCount: number;
   /** 批量操作进行中（禁用互斥按钮） */
   busy: boolean;
+  /** 批量下载正在提交（可用所选/仅删除 busy 区分） */
+  downloading?: boolean;
   /** 已选标签筛选（名称由宿主解析） */
   tagFilters: Array<{ id: string; name: string }>;
   /** Markdown 结果文本；空串表示不展示结果区 */
@@ -99,6 +110,7 @@ defineProps<{
 
 const emit = defineEmits<{
   'update:markdown': [value: string];
+  'batch-download': [];
   'convert-markdown': [];
   'copy-links': [];
   'batch-tag': [];
@@ -191,6 +203,11 @@ const emit = defineEmits<{
 
 .fl-batchbar :deep(.t-button--theme-primary) {
   border-color: var(--workspace-accent);
+}
+
+/* 仅描边/文本按钮使用强调色文字；实心主按钮必须保持 on-accent 对比度。 */
+.fl-batchbar :deep(.t-button--theme-primary.t-button--variant-outline),
+.fl-batchbar :deep(.t-button--theme-primary.t-button--variant-text) {
   color: var(--workspace-accent);
 }
 

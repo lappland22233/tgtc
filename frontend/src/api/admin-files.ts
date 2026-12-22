@@ -10,6 +10,7 @@ export interface AdminFileItem {
   isDeleted?: boolean;
   deletedByAdmin?: boolean;
   deleteRequestedAt?: string | null;
+  status?: string;
   uploader: { id: string; email: string } | null;
 }
 

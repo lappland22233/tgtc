@@ -44,6 +44,36 @@ cp "$TEMPLATE" "$TEMPLATE_CONF"
 # 模板中的占位符不影响指令校验
 check '仓库模板通过配置校验' '0' "$(verify_nginx_text "$(cat "$TEMPLATE_CONF")" >/dev/null 2>&1; echo $?)"
 
+check '仓库模板所有流式 location 通过校验' '0' \
+  "$(verify_all_streaming_blocks "$(cat "$TEMPLATE_CONF")" >/dev/null 2>&1; echo $?)"
+
+SHARE_NO_BUFFER="$TMP/share-no-buffer.conf"
+awk '
+  /^location \^~ \/api\/s\/ \{/ { in_share=1 }
+  in_share && /proxy_buffering off;/ { sub(/proxy_buffering off;/, ""); in_share=0 }
+  { print }
+' "$TEMPLATE_CONF" > "$SHARE_NO_BUFFER"
+check '分享 location 缺少 proxy_buffering off → 全量校验失败' '1' \
+  "$(verify_all_streaming_blocks "$(cat "$SHARE_NO_BUFFER")" >/dev/null 2>&1; echo $?)"
+
+NO_MEDIA_BLOCK="$TMP/no-media-block.conf"
+awk '
+  /^location \^~ \/media\/ \{/ { skip=1; next }
+  skip && /^}/ { skip=0; next }
+  !skip { print }
+' "$TEMPLATE_CONF" > "$NO_MEDIA_BLOCK"
+check '/media/ location 块缺失 → 全量校验失败' '1' \
+  "$(verify_all_streaming_blocks "$(cat "$NO_MEDIA_BLOCK")" >/dev/null 2>&1; echo $?)"
+
+NO_SHARE_TIMEOUT="$TMP/no-share-timeout.conf"
+awk '
+  /^location \^~ \/api\/s\/ \{/ { in_share=1 }
+  in_share && /proxy_read_timeout 270s;/ { sub(/proxy_read_timeout 270s;/, "proxy_read_timeout 60s;"); in_share=0 }
+  { print }
+' "$TEMPLATE_CONF" > "$NO_SHARE_TIMEOUT"
+check '分享 location 读超时过小 → 全量校验失败' '1' \
+  "$(verify_all_streaming_blocks "$(cat "$NO_SHARE_TIMEOUT")" >/dev/null 2>&1; echo $?)"
+
 NO_BUFFER="$TMP/no-buffer.conf"
 grep -v 'proxy_buffering off' "$TEMPLATE_CONF" > "$NO_BUFFER"
 check '缺少 proxy_buffering off → 判定失败' '1' "$(verify_nginx_text "$(cat "$NO_BUFFER")" >/dev/null 2>&1; echo $?)"
@@ -57,30 +87,30 @@ sed 's/proxy_cache off;/proxy_cache tgtc_zone;/' "$TEMPLATE_CONF" > "$CACHE_ON"
 check '启用 proxy_cache → 判定失败' '1' "$(verify_nginx_text "$(cat "$CACHE_ON")" >/dev/null 2>&1; echo $?)"
 
 SHORT_TIMEOUT="$TMP/short-timeout.conf"
-sed 's/proxy_read_timeout 210s;/proxy_read_timeout 60s;/' "$TEMPLATE_CONF" > "$SHORT_TIMEOUT"
+sed 's/proxy_read_timeout 270s;/proxy_read_timeout 60s;/' "$TEMPLATE_CONF" > "$SHORT_TIMEOUT"
 check 'proxy_read_timeout 过小 → 判定失败' '1' "$(verify_nginx_text "$(cat "$SHORT_TIMEOUT")" >/dev/null 2>&1; echo $?)"
 
-# 完整性回归：单位后缀不得被截断（210ms ≠ 210m），复合时长不得被静默截成前缀
+# 完整性回归：单位后缀不得被截断（270ms ≠ 270m），复合时长不得被静默截成前缀
 MS_TIMEOUT="$TMP/ms-timeout.conf"
-sed 's/proxy_read_timeout 210s;/proxy_read_timeout 210ms;/' "$TEMPLATE_CONF" > "$MS_TIMEOUT"
-check 'proxy_read_timeout 210ms → 判定失败（不误读为 210m）' '1' \
+sed 's/proxy_read_timeout 270s;/proxy_read_timeout 270ms;/' "$TEMPLATE_CONF" > "$MS_TIMEOUT"
+check 'proxy_read_timeout 270ms → 判定失败（不误读为 270m）' '1' \
   "$(verify_nginx_text "$(cat "$MS_TIMEOUT")" >/dev/null 2>&1; echo $?)"
 check 'proxy_read_timeout 非法值报告明确拒绝 ms' '1' \
   "$(verify_nginx_text "$(cat "$MS_TIMEOUT")" 2>/dev/null | grep -c '配置值非法' || true)"
 
 COMPOUND_TIMEOUT="$TMP/compound-timeout.conf"
-sed 's/proxy_read_timeout 210s;/proxy_read_timeout 3m30s;/' "$TEMPLATE_CONF" > "$COMPOUND_TIMEOUT"
+sed 's/proxy_read_timeout 270s;/proxy_read_timeout 3m30s;/' "$TEMPLATE_CONF" > "$COMPOUND_TIMEOUT"
 check 'proxy_read_timeout 3m30s → 判定失败（不截断为 3m）' '1' \
   "$(verify_nginx_text "$(cat "$COMPOUND_TIMEOUT")" >/dev/null 2>&1; echo $?)"
 
 THREE_MIN_TIMEOUT="$TMP/three-min-timeout.conf"
-sed 's/proxy_read_timeout 210s;/proxy_read_timeout 3m;/' "$TEMPLATE_CONF" > "$THREE_MIN_TIMEOUT"
+sed 's/proxy_read_timeout 270s;/proxy_read_timeout 3m;/' "$TEMPLATE_CONF" > "$THREE_MIN_TIMEOUT"
 check 'proxy_read_timeout 3m（180s）→ 判定失败' '1' \
   "$(verify_nginx_text "$(cat "$THREE_MIN_TIMEOUT")" >/dev/null 2>&1; echo $?)"
 
 FOUR_MIN_TIMEOUT="$TMP/four-min-timeout.conf"
-sed 's/proxy_read_timeout 210s;/proxy_read_timeout 4m;/' "$TEMPLATE_CONF" > "$FOUR_MIN_TIMEOUT"
-check 'proxy_read_timeout 4m（240s）→ 通过' '0' \
+sed 's/proxy_read_timeout 270s;/proxy_read_timeout 4m;/' "$TEMPLATE_CONF" > "$FOUR_MIN_TIMEOUT"
+check 'proxy_read_timeout 4m（240s）不大于 Node 240s → 判定失败' '1' \
   "$(verify_nginx_text "$(cat "$FOUR_MIN_TIMEOUT")" >/dev/null 2>&1; echo $?)"
 
 STRIP_RANGE="$TMP/strip-range.conf"

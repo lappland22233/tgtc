@@ -679,6 +679,41 @@ export class ShareService {
   // ---------- 公开辅助方法（供 Controller 使用，Phase 3 新增） ----------
 
   /** 按 token 查询分享链接（用于公开端点），不存在或已软删则抛 404 */
+  /**
+   * 校验分享可用与密码后返回 link；批量下载任务预检复用，不消费分享访问额度。
+   * deferQuota=true 用于已有 visitor 会话的正文续传，与 getShareDownloadStream 一致。
+   */
+  async getUsableShareLink(token: string, accessJwt?: string, deferQuota = false): Promise<ShareLink> {
+    const link = await this.shareLinkRepo.findOne({ where: { token, isDeleted: false } });
+    if (!link) throw new NotFoundException('分享不存在');
+    await this.assertShareUsable(link, deferQuota);
+    if (link.password) {
+      if (!accessJwt) throw new ForbiddenException('此分享需要密码');
+      const ok = await this.passwordService.verifyAccessJwt(accessJwt, link.id, link.password);
+      if (!ok) throw new ForbiddenException('访问凭证已失效，请重新输入密码');
+    }
+    return link;
+  }
+
+  async assertShareFileDownloadable(link: ShareLink, fileId: string): Promise<File> {
+    await this.folderBrowse.assertFileInShare(link, fileId);
+    const file = await this.fileRepo.findOne({ where: { id: fileId, isDeleted: false } });
+    if (!file) throw new NotFoundException('文件已被删除');
+    if (file.status && file.status !== 'ready') throw new ForbiddenException('文件尚未就绪，暂时无法下载');
+    const size = Number(file.size);
+    if (!Number.isSafeInteger(size) || size <= 0) throw new ForbiddenException('文件大小无效');
+    return file;
+  }
+
+  async getShareDownloadTaskTargets(token: string, fileIds: string[], accessJwt?: string) {
+    const link = await this.getUsableShareLink(token, accessJwt, false);
+    const files: File[] = [];
+    for (const fileId of fileIds) {
+      files.push(await this.assertShareFileDownloadable(link, fileId));
+    }
+    return { link, files };
+  }
+
   async getShareLinkByToken(token: string): Promise<ShareLink> {
     const link = await this.shareLinkRepo.findOne({ where: { token, isDeleted: false } });
     if (!link) throw new NotFoundException('分享不存在或已被取消');

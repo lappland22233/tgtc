@@ -19,6 +19,10 @@ vi.mock('../../api/admin-files', () => ({
   cleanupStalePaths: vi.fn(),
 }));
 
+vi.mock('../../stores/downloads', () => ({
+  useDownloadsStore: () => ({ requestBatch: vi.fn(), cancelBatch: vi.fn() }),
+}));
+
 vi.mock('../../stores/auth', () => ({
   api: { get: vi.fn(), post: vi.fn(), delete: vi.fn() },
 }));

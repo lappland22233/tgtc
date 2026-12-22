@@ -1,9 +1,9 @@
 <template>
   <div class="access-logs-page">
-    <div class="page-header">
-      <h1>访问统计</h1>
-      <p>网站请求量、带宽消耗、独立访客、流量峰值、来源分析、文件类型统计与 Bot 使用情况</p>
-    </div>
+    <WorkspacePageHeader
+      title="访问统计"
+      subtitle="网站请求量、带宽消耗、独立访客、流量峰值、来源分析、文件类型统计与 Bot 使用情况"
+    />
 
     <!-- Top-level Tabs -->
     <!-- destroy-on-hide=false（G14-05）：子面板（来源/带宽/文件类型）切换时保持挂载，
