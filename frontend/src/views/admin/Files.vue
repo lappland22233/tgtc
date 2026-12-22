@@ -71,7 +71,7 @@
           <span class="uploader-email">{{ row.uploader?.email || '未知' }}</span>
         </template>
         <template #filename="{ row }">
-          <div class="filename-cell">
+          <div class="filename-cell" @contextmenu.prevent="openAdminMenu($event, row)">
             <ThumbnailImg :file-id="row.id" :mime-type="row.mimeType" :size="36" :file-name="row.originalName" />
             <div>
               <div :class="{ 'deleted-name': row.isDeleted }">{{ row.originalName }}</div>
@@ -125,6 +125,7 @@
           class="mobile-file-admin-card"
           :class="{ 'mobile-card-selected': mobileSelectMode && isSelected(file.id) }"
           @click="mobileSelectMode && toggleRowSelect(file.id)"
+          @contextmenu.prevent="openAdminMenu($event, file)"
         >
           <div class="mobile-card-main">
             <t-checkbox
@@ -172,6 +173,16 @@
         </t-loading>
       </div>
     </div>
+
+    <SelectionContextMenu
+      v-model:visible="adminMenu.visible"
+      :x="adminMenu.x"
+      :y="adminMenu.y"
+      :count="adminMenu.count"
+      :actions="adminMenu.actions"
+      aria-label="后台文件批量操作菜单"
+      @action="onAdminMenuAction"
+    />
 
     <!-- 文件体检确认弹窗 -->
     <t-dialog
@@ -311,6 +322,7 @@ import { getErrorMessage, getDownloadErrorMessage } from '../../utils/error';
 import { useDownloadsStore } from '../../stores/downloads';
 import { useMobile } from '../../composables/useMobile';
 import ThumbnailImg from '../../components/ThumbnailImg.vue';
+import SelectionContextMenu, { type SelectionMenuAction } from '../../components/file/SelectionContextMenu.vue';
 
 const files = ref<AdminFileItem[]>([]);
 const uploaders = ref<{ id: string; email: string }[]>([]);
@@ -320,6 +332,13 @@ const filterUploader = ref('');
 const selectedRows = ref<string[]>([]);
 const batchDownloading = ref(false);
 const downloads = useDownloadsStore();
+const adminMenu = reactive({
+  visible: false,
+  x: 0,
+  y: 0,
+  count: 0,
+  actions: [] as SelectionMenuAction[],
+});
 const sortBy = ref<string>('');
 const sortOrder = ref<string>('');
 
@@ -523,6 +542,28 @@ function forceDeleteFile(row: AdminFileItem) {
     },
     onClose: () => confirmDialog.destroy(),
   });
+}
+
+function openAdminMenu(event: MouseEvent, file: AdminFileItem) {
+  if (file.isDeleted) return;
+  if (!(selectedRows.value.includes(file.id) && selectedRows.value.length > 1)) {
+    selectedRows.value = [file.id];
+  }
+  adminMenu.count = selectedRows.value.length;
+  adminMenu.x = event.clientX;
+  adminMenu.y = event.clientY;
+  adminMenu.actions = selectedRows.value.length > 1
+    ? [
+        { id: 'batch-download', label: '下载所选' },
+        { id: 'batch-delete', label: '批量删除', danger: true },
+      ]
+    : [{ id: 'batch-download', label: '下载' }];
+  adminMenu.visible = true;
+}
+
+async function onAdminMenuAction(action: string) {
+  if (action === 'batch-download') await downloadSelected();
+  if (action === 'batch-delete') batchDelete();
 }
 
 async function downloadSelected() {

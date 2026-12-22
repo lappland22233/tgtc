@@ -214,3 +214,106 @@ describe('ShareController 批量任务访客 Cookie 滑动续期', () => {
     );
   });
 });
+
+describe('ShareController.createShareDownloadTasks', () => {
+  const readyFile = {
+    id: '11111111-1111-4111-8111-111111111111',
+    originalName: 'ok.bin',
+    size: 12,
+    uploadVersion: 1,
+  };
+
+  function makeController() {
+    const shareService = {
+      getShareDownloadTaskTargets: jest.fn(),
+    };
+    const rateLimitService = {
+      checkAndIncrement: jest.fn().mockResolvedValue({ allowed: true, waitMinutes: 1 }),
+    };
+    const configCacheService = {
+      get: jest.fn(async (_key: string, fallback: string) => fallback),
+    };
+    const downloadTasks = {
+      createDeferredBatch: jest.fn((inputs: Array<{ fileId: string }>) => ({
+        batchId: 'share-batch-1',
+        views: inputs.map((input, index) => ({
+          taskId: `share-task-${index + 1}`,
+          status: 'pending',
+          fileId: input.fileId,
+        })),
+      })),
+    };
+    const controller = new ShareController(
+      shareService as any,
+      {} as any,
+      rateLimitService as any,
+      configCacheService as any,
+      {} as any,
+      {} as any,
+      downloadTasks as any,
+    );
+    return { controller, shareService, downloadTasks };
+  }
+
+  const req = { cookies: {}, headers: {}, ip: '203.0.113.7' } as any;
+  const res = { cookie: jest.fn() } as any;
+
+  it('部分文件失败时仍为其余文件创建 pending 批次', async () => {
+    const { controller, shareService, downloadTasks } = makeController();
+    shareService.getShareDownloadTaskTargets.mockResolvedValue({
+      link: { id: 'link-1' },
+      files: [readyFile],
+      items: [
+        { fileId: readyFile.id, file: readyFile, status: 'pending' },
+        {
+          fileId: '22222222-2222-4222-8222-222222222222',
+          status: 'error',
+          errorCode: 'DOWNLOAD_FILE_UNAVAILABLE',
+          message: '文件不属于此分享',
+        },
+      ],
+    });
+
+    const result = await controller.createShareDownloadTasks(
+      'share-token',
+      { fileIds: [readyFile.id, '22222222-2222-4222-8222-222222222222'] },
+      req,
+      res,
+    );
+
+    expect(result.batchId).toBe('share-batch-1');
+    expect(result.items).toEqual([
+      expect.objectContaining({ fileId: readyFile.id, taskId: 'share-task-1', status: 'pending' }),
+      expect.objectContaining({
+        fileId: '22222222-2222-4222-8222-222222222222',
+        status: 'error',
+      }),
+    ]);
+    expect(downloadTasks.createDeferredBatch.mock.calls[0][0]).toHaveLength(1);
+  });
+
+  it('全部文件不可下载时不创建批次', async () => {
+    const { controller, shareService, downloadTasks } = makeController();
+    shareService.getShareDownloadTaskTargets.mockResolvedValue({
+      link: { id: 'link-1' },
+      files: [],
+      items: [{
+        fileId: readyFile.id,
+        status: 'error',
+        errorCode: 'DOWNLOAD_FILE_UNAVAILABLE',
+        message: '文件已被删除',
+      }],
+    });
+
+    await expect(controller.createShareDownloadTasks(
+      'share-token',
+      { fileIds: [readyFile.id] },
+      req,
+      res,
+    )).resolves.toEqual({
+      batchId: null,
+      items: [expect.objectContaining({ fileId: readyFile.id, status: 'error' })],
+    });
+    expect(downloadTasks.createDeferredBatch).not.toHaveBeenCalled();
+  });
+});

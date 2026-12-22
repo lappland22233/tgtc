@@ -140,7 +140,7 @@ Redis 承载 8 个 Bull 队列：`metrics-aggregation`、`attack-detection`、`a
 | `TELEGRAM_FILE_STREAMING_ENABLED` | `false` | 是否使用二次开发实时流端点；未显式设置时**只要配置了 `TELEGRAM_FILE_STREAM_BASE` 即视为启用**，显式设为 `false` 才能强制关闭 |
 | `TELEGRAM_FILE_STREAM_BASE` | `TELEGRAM_API_BASE` | 实时流服务地址 |
 | `TELEGRAM_FILE_STREAM_TIMEOUT_SECONDS` | `180` | 后端请求实时流端点的读超时（秒）；须**小于**首字节超时，并大于 Bot API `--file-stream-first-byte-timeout` |
-| `HTTP_IDLE_TIMEOUT_SECONDS` | `180` | Node HTTP 空闲超时（秒）；须**大于**缓存空闲超时、**小于**外层 Nginx `proxy_read_timeout` |
+| `HTTP_IDLE_TIMEOUT_SECONDS` | `240` | Node HTTP 空闲超时（秒）；须**大于**缓存空闲超时、**小于**外层 Nginx `proxy_read_timeout` |
 | `FILE_CACHE_BUILD_FIRST_BYTE_TIMEOUT_MS` | `210000` | 缓存构建**首字节**超时（毫秒）；冷启动允许 TDLib 更久才出首块，`0` 表示禁用 |
 | `FILE_CACHE_BUILD_IDLE_TIMEOUT_MS` | `150000` | 缓存构建**无进展**超时（毫秒），每收到数据即刷新 |
 | `FILE_CACHE_BUILD_TOTAL_TIMEOUT_MS` | `0` | 单次缓存构建**总时限**（毫秒）；`0` = 禁用（默认），固定总时限会误杀长传输 |

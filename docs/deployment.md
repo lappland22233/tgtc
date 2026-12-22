@@ -258,11 +258,11 @@ HTTP 服务器参数：活动连接空闲超时默认 `240` 秒（`HTTP_IDLE_TIM
 
 - 浏览器到 CDN、CDN 到 Nginx：按各段能力优先 HTTP/3（QUIC/UDP 443），其次 HTTP/2（TLS/TCP 443），失败自动回退 HTTP/1.1。CDN 若支持回源 H3 可开启；不支持则明确固定 H2，不能宣称整链 H3。
 - Nginx 到本机 Node：保持 `127.0.0.1` HTTP/1.1，Nest/Express 不监听 TLS/QUIC；前端使用同源相对 `/api`，无需协议分支。
-- 配置参考：`scripts/release/nginx-download.conf.template`。启用 QUIC 前先核对 `nginx -V` 的 HTTP/3 模块与 TLS 库，并按现网 Nginx 版本选择 `http2 on`/`listen ... http3` 写法；初始关闭 0-RTT，避免写请求与下载重放。`Alt-Svc` 只用于客户端直连源站验证，CDN 场景由 CDN 管理客户端侧通告。
+- 配置参考：`scripts/release/nginx-download.conf.template`。启用 QUIC 前先核对 `nginx -V` 的 HTTP/3 模块与 TLS 库，并按现网 Nginx 版本选择 `http2 on`/`listen ... http3` 写法；同一 IP:443 多站点时只让首个 server 保留 `reuseport`。初始关闭 0-RTT，避免写请求与下载重放。`Alt-Svc` 只用于客户端直连源站验证，CDN 场景由 CDN 管理客户端侧通告。
 - CDN 对下载关闭缓存/缓冲/压缩改写，透传 `206/416`、`Range`/`If-Range`、`Retry-After`、`X-Tgtc-Error-Code`，响应开始后不对失败流自动重试；源站仅允许 CDN 网段回源并正确还原客户端 IP。
 - 可信代理：Nginx 只信任 CDN 回源网段发来的真实 IP 头；后端 `TRUST_PROXY_HOPS` 必须等于实际可信层数（CDN + Nginx 通常为 2），避免分享/登录态/限流全部落入 CDN 单一 IP 桶或被伪造 XFF。
 - HTTP/2/3 仅降低客户端到边缘的连接数，源站流数、FD、内存不变；应用层三层活跃流硬上限仍是并发控制权威。回滚顺序：CDN 回源降 H2 → 停止源站 `Alt-Svc` → 关闭 UDP QUIC；TCP 上的 H2/H1.1 始终保留，Node 无需降级。
-- 部署后执行 `scripts/release/check-download-proxy.sh` 的 Range/If-Range/206/416 探针对 H1.1、H2 分别复测；具备 curl H3 能力时追加 `--http3-only` 探针，无法建立 QUIC 必须标记未验证/失败，不得当作通过。
+- 部署后执行 `scripts/release/check-download-proxy.sh`：默认协议与 `curl --http2` 分别复测 Range/If-Range/206/416；`curl` 具备 HTTP/3 能力时追加 `--http3-only` 探针，无法建立 QUIC 记失败。`curl` 无 H3 能力时记未验证；设置 `TGTC_REQUIRE_HTTP3=1` 时视为失败。
 
 
 
