@@ -615,6 +615,46 @@ describe('downloads store', () => {
     }
   });
 
+  it('后续拆批创建失败时保留未开始文件并提示原因', async () => {
+    vi.useFakeTimers();
+    try {
+      publicConfigState.downloadMaxBatchFiles = 1;
+      createDownloadBatch
+        .mockResolvedValueOnce({
+          batchId: 'batch-a',
+          items: [{ fileId: 'f1', taskId: 'task-1', status: 'pending' }],
+        })
+        .mockRejectedValueOnce({
+          response: { status: 429, data: { message: '下载过于频繁，请稍后再试' } },
+        });
+      activateDownloadTask.mockImplementation(async (taskId: string) => ({
+        taskId,
+        status: 'streamable',
+        expectedSize: 10,
+        downloadUrl: `/api/files/${taskId}/download?taskTicket=t`,
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      }));
+      const store = useDownloadsStore();
+      await store.requestBatch([
+        { fileId: 'f1', fileName: 'a.bin' },
+        { fileId: 'f2', fileName: 'b.bin' },
+      ]);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(1_200);
+      expect(createDownloadBatch).toHaveBeenCalledTimes(2);
+      const failed = store.batches.find(batch => batch.items.some(item => item.fileId === 'f2'));
+      expect(failed?.finished).toBe(true);
+      expect(failed?.items[0]).toEqual(expect.objectContaining({
+        fileId: 'f2',
+        status: 'error',
+      }));
+      expect(messageWarning).toHaveBeenCalled();
+      store.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('取消批次只取消尚未交给浏览器的任务', async () => {
     vi.useFakeTimers();
     try {

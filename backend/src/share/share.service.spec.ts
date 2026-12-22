@@ -593,6 +593,18 @@ describe('ShareService（L6/N2）', () => {
         }),
       ]);
     });
+
+    it('数据库或运行时异常不得伪装成单项业务错误', async () => {
+      shareLinkRepo.findOne.mockResolvedValue(makeLink({
+        targetType: ShareTargetType.FOLDER,
+        targetId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      }));
+      folderBrowse.assertFileInShare.mockResolvedValue(undefined);
+      fileRepo.findOne.mockRejectedValue(new Error('connect ECONNREFUSED 127.0.0.1:5432'));
+
+      await expect(service.getShareDownloadTaskTargets('tok123456789', [fileId]))
+        .rejects.toThrow('connect ECONNREFUSED 127.0.0.1:5432');
+    });
   });
 
   describe('listMyShares / getShareById', () => {

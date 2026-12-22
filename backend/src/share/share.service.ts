@@ -3,6 +3,7 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  HttpException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Not, Repository, TreeRepository } from 'typeorm';
@@ -721,11 +722,12 @@ export class ShareService {
         files.push(file);
         items.push({ fileId: file.id, file, status: 'pending' });
       } catch (error) {
+        if (!(error instanceof HttpException) || error.getStatus() >= 500) throw error;
         items.push({
           fileId,
           status: 'error',
           errorCode: (error as { errorCode?: string }).errorCode ?? 'DOWNLOAD_FILE_UNAVAILABLE',
-          message: (error as Error).message || '文件不可下载',
+          message: shareDownloadItemMessage(error),
         });
       }
     }
@@ -937,4 +939,15 @@ export class ShareService {
   async getFolderBreadcrumbForShare(link: ShareLink, folderId: string) {
     return this.folderBrowse.getFolderBreadcrumbForShare(link, folderId);
   }
+}
+
+function shareDownloadItemMessage(error: HttpException): string {
+  const response = error.getResponse();
+  if (typeof response === 'string' && response.trim()) return response;
+  if (response && typeof response === 'object' && 'message' in response) {
+    const message = (response as { message?: string | string[] }).message;
+    if (Array.isArray(message) && message.length > 0) return message.join('；');
+    if (typeof message === 'string' && message.trim()) return message;
+  }
+  return error.message || '文件不可下载';
 }

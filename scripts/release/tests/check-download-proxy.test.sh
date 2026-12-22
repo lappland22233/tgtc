@@ -164,10 +164,14 @@ if [[ "${1:-}" == '--version' ]]; then
   exit 0
 fi
 want_size=0
+want_version=0
+http2=0
 mode=range
 range=''
 for arg in "$@"; do
   [[ "$arg" == *size_download* ]] && want_size=1
+  [[ "$arg" == *http_version* ]] && want_version=1
+  [[ "$arg" == '--http2' ]] && http2=1
   [[ "$arg" == 'If-Range: '* ]] && mode=ifrange
   [[ "$arg" == 'Range: '* ]] && range=${arg#Range: }
 done
@@ -181,6 +185,13 @@ elif [[ "$range" == 'bytes=100-100' ]]; then
   printf 'HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */100\r\n\r\n'
 else
   printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\nAccept-Ranges: bytes\r\nETag: "abc"\r\n\r\n'
+fi
+if [[ "$want_version" == 1 ]]; then
+  if [[ "$http2" == 1 ]]; then
+    printf '\n__TGTC_HTTP_VERSION__:2\n'
+  else
+    printf '\n__TGTC_HTTP_VERSION__:1.1\n'
+  fi
 fi
 SH
 cat > "$TMP/bin/curl-bad" <<'SH'
@@ -207,10 +218,14 @@ if [[ "${1:-}" == '--version' ]]; then
   exit 0
 fi
 want_size=0
+want_version=0
+http2=0
 mode=range
 range=''
 for arg in "$@"; do
   [[ "$arg" == *size_download* ]] && want_size=1
+  [[ "$arg" == *http_version* ]] && want_version=1
+  [[ "$arg" == '--http2' ]] && http2=1
   [[ "$arg" == 'If-Range: '* ]] && mode=ifrange
   [[ "$arg" == 'Range: '* ]] && range=${arg#Range: }
 done
@@ -224,6 +239,13 @@ elif [[ "$range" == 'bytes=100-100' ]]; then
   printf 'HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */100\r\n\r\n'
 else
   printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\nAccept-Ranges: bytes\r\nETag: "abc"\r\n\r\n'
+fi
+if [[ "$want_version" == 1 ]]; then
+  if [[ "$http2" == 1 ]]; then
+    printf '\n__TGTC_HTTP_VERSION__:2\n'
+  else
+    printf '\n__TGTC_HTTP_VERSION__:1.1\n'
+  fi
 fi
 SH
 cat > "$TMP/bin/curl-h3-fail" <<'SH'
@@ -238,10 +260,14 @@ for arg in "$@"; do
   fi
 done
 want_size=0
+want_version=0
+http2=0
 mode=range
 range=''
 for arg in "$@"; do
   [[ "$arg" == *size_download* ]] && want_size=1
+  [[ "$arg" == *http_version* ]] && want_version=1
+  [[ "$arg" == '--http2' ]] && http2=1
   [[ "$arg" == 'If-Range: '* ]] && mode=ifrange
   [[ "$arg" == 'Range: '* ]] && range=${arg#Range: }
 done
@@ -256,8 +282,46 @@ elif [[ "$range" == 'bytes=100-100' ]]; then
 else
   printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\nAccept-Ranges: bytes\r\nETag: "abc"\r\n\r\n'
 fi
+if [[ "$want_version" == 1 ]]; then
+  if [[ "$http2" == 1 ]]; then
+    printf '\n__TGTC_HTTP_VERSION__:2\n'
+  else
+    printf '\n__TGTC_HTTP_VERSION__:1.1\n'
+  fi
+fi
 SH
-chmod +x "$TMP/bin/curl-ok" "$TMP/bin/curl-bad" "$TMP/bin/curl-no-h3" "$TMP/bin/curl-h3-fail"
+cat > "$TMP/bin/curl-h2-fallback" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1:-}" == '--version' ]]; then
+  printf 'curl 8.0.0 (x86_64) libcurl/8.0.0 HTTP3\n'
+  exit 0
+fi
+want_size=0
+want_version=0
+mode=range
+range=''
+for arg in "$@"; do
+  [[ "$arg" == *size_download* ]] && want_size=1
+  [[ "$arg" == *http_version* ]] && want_version=1
+  [[ "$arg" == 'If-Range: '* ]] && mode=ifrange
+  [[ "$arg" == 'Range: '* ]] && range=${arg#Range: }
+done
+if [[ "$want_size" == 1 ]]; then
+  printf '1'
+  exit 0
+fi
+if [[ "$mode" == ifrange ]]; then
+  printf 'HTTP/1.1 200 OK\r\nETag: "abc"\r\nContent-Length: 100\r\n\r\n'
+elif [[ "$range" == 'bytes=100-100' ]]; then
+  printf 'HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */100\r\n\r\n'
+else
+  printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\nAccept-Ranges: bytes\r\nETag: "abc"\r\n\r\n'
+fi
+if [[ "$want_version" == 1 ]]; then
+  printf '\n__TGTC_HTTP_VERSION__:1.1\n'
+fi
+SH
+chmod +x "$TMP/bin/curl-ok" "$TMP/bin/curl-bad" "$TMP/bin/curl-no-h3" "$TMP/bin/curl-h3-fail" "$TMP/bin/curl-h2-fallback"
 
 run_script() {
   local curl_bin=$1 conf=$2 code=0
@@ -288,6 +352,7 @@ REQUIRE_H3_CODE=$(set +e
 )
 check '端到端：TGTC_REQUIRE_HTTP3=1 且 curl 无 H3 → 失败' '1' "$REQUIRE_H3_CODE"
 check '端到端：curl 支持 H3 但 QUIC 无响应 → 失败' '1' "$(run_script "$TMP/bin/curl-h3-fail" "$TEMPLATE_CONF")"
+check '端到端：HTTP/2 探针回落到 HTTP/1.1 → 失败' '1' "$(run_script "$TMP/bin/curl-h2-fallback" "$TEMPLATE_CONF")"
 
 if [[ "$failed" == 1 ]]; then
   printf 'FAILED: 下载端点自检测试存在失败用例（通过 %d / 共 %d）。\n' "$passed" "$total" >&2

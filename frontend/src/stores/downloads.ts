@@ -442,10 +442,40 @@ export const useDownloadsStore = defineStore('downloads', () => {
     for (const chunk of chunks) {
       await waitUntilBatchPendingCleared(current, generation);
       if (generation !== batchGeneration || current.cancelled) return;
-      const next = await createSingleBatch(chunk, context, generation);
-      if (!next) return;
-      current = next;
+      try {
+        const next = await createSingleBatch(chunk, context, generation);
+        if (!next) return;
+        current = next;
+      } catch (error) {
+        recordFailedChunk(chunk, context, error);
+        return;
+      }
     }
+  }
+
+  function recordFailedChunk(
+    chunk: Array<{ fileId: string; fileName: string; size?: number }>,
+    context: DownloadTaskContext,
+    error: unknown,
+  ): void {
+    const message = getDownloadErrorMessage(error) ?? '后续批次创建失败，剩余文件未开始';
+    const batch: DownloadBatch = {
+      id: `local:${++batchSequence}`,
+      contextKey: downloadContextKey(context),
+      context,
+      items: chunk.map(item => ({
+        fileId: item.fileId,
+        fileName: item.fileName,
+        size: item.size,
+        status: 'error',
+        message,
+      })),
+      createdAt: Date.now(),
+      finished: true,
+      message,
+    };
+    batches.value = [...batches.value, batch];
+    MessagePlugin.warning(message);
   }
 
   /** 请求批量下载：创建 pending 批次后由客户端按顺序激活，绝不并发创建全部资源预约。 */

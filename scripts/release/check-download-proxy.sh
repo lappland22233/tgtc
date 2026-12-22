@@ -534,12 +534,18 @@ check_http_contract() {
 
 probe_http_protocol() {
   local flag=$1 label=$2
-  local headers
-  headers=$("$CURL_BIN" -sS "$flag" --max-time "$PROBE_MAX_TIME" --max-filesize "$PROBE_MAX_FILESIZE" \
-    -o /dev/null -D - -H 'Range: bytes=0-0' "$TGTC_TEST_DOWNLOAD_URL" || true)
-  local problems
+  local raw headers http_version problems
+  raw=$("$CURL_BIN" -sS "$flag" --max-time "$PROBE_MAX_TIME" --max-filesize "$PROBE_MAX_FILESIZE" \
+    -o /dev/null -D - -w $'\n__TGTC_HTTP_VERSION__:%{http_version}\n' \
+    -H 'Range: bytes=0-0' "$TGTC_TEST_DOWNLOAD_URL" || true)
+  http_version=$(printf '%s' "$raw" | sed -n 's/^__TGTC_HTTP_VERSION__://p' | tail -n 1 | tr -d '\r')
+  headers=$(printf '%s' "$raw" | sed '/^__TGTC_HTTP_VERSION__:/d')
   if [[ -z "$headers" ]]; then
     mark_failed "${label} Range 探针无响应"
+    return 0
+  fi
+  if [[ "$flag" == '--http2' && "$http_version" != '2' ]]; then
+    mark_failed "${label} 探针实际协议为 ${http_version:-unknown}，未使用 HTTP/2"
     return 0
   fi
   if problems=$(verify_probe_headers "$headers"); then

@@ -51,6 +51,8 @@ const emit = defineEmits<{
 
 const menuRef = ref<HTMLElement | null>(null);
 const pos = reactive({ x: 0, y: 0 });
+/** 长按松手后浏览器会补一次 click；这段时间内忽略外部点击，避免菜单刚打开就被关掉。 */
+let ignoreOutsideClickUntil = 0;
 
 function emitAction(id: string) {
   emit('action', id);
@@ -69,21 +71,31 @@ function close() {
   if (props.visible) emit('update:visible', false);
 }
 
+function onDocClick() {
+  if (!props.visible) return;
+  if (Date.now() < ignoreOutsideClickUntil) return;
+  close();
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') close();
+}
+
 watch(() => props.visible, (visible) => {
   if (!visible) return;
+  ignoreOutsideClickUntil = Date.now() + 400;
   pos.x = props.x;
   pos.y = props.y;
   void nextTick(() => adjustPosition());
-});
+}, { immediate: true });
 
 onMounted(() => {
-  document.addEventListener('click', close);
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') close();
-  });
+  document.addEventListener('click', onDocClick);
+  document.addEventListener('keydown', onKeydown);
 });
 onUnmounted(() => {
-  document.removeEventListener('click', close);
+  document.removeEventListener('click', onDocClick);
+  document.removeEventListener('keydown', onKeydown);
 });
 </script>
 
