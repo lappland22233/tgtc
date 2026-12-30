@@ -23,12 +23,13 @@ describe('public-config store（网站标题单一来源）', () => {
   });
 
   it('读取成功：标题与浏览器标签同步更新', async () => {
-    vi.mocked(api.get).mockResolvedValue({ data: { data: { siteTitle: '  自定义站点  ' } } });
+    vi.mocked(api.get).mockResolvedValue({ data: { data: { siteTitle: '  自定义站点  ', downloadMaxBatchFiles: 80 } } });
     const store = usePublicConfigStore();
 
     await expect(store.fetchSiteTitle()).resolves.toBe(true);
 
     expect(store.siteTitle).toBe('自定义站点');
+    expect(store.downloadMaxBatchFiles).toBe(80);
     expect(store.loaded).toBe(true);
     expect(document.title).toBe('自定义站点');
   });

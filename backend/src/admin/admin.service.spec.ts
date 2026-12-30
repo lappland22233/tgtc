@@ -358,6 +358,11 @@ describe('AdminService 下载调度配置（与运行时共用同一套规范化
     expect(cfg.taskRetentionSeconds).toBe(900);
     expect(cfg.upstreamQueuePolicy).toBe('bounded_fit');
     expect(cfg.autoCapacityEnabled).toBe(true);
+    expect(cfg.maxBatchFiles).toBe(50);
+    expect(cfg.maxActiveStreams).toBe(128);
+    expect(cfg.maxActiveStreamsPerUser).toBe(4);
+    expect(cfg.maxActiveStreamsPerIp).toBe(8);
+    expect(cfg.maxActiveTasksPerUser).toBe(4);
   });
 
   it('越界配置按统一区间裁剪后展示（直通窗口 <= 4MiB、权重预算 <= 128）', async () => {
@@ -378,6 +383,8 @@ describe('AdminService 下载调度配置（与运行时共用同一套规范化
       .rejects.toThrow('直通缓冲窗口（MB）应在 1-4 之间');
     await expect(config.updateDownloadConfig(user, { maxConcurrentUpstreams: 129 }))
       .rejects.toThrow('上游权重预算应在 1-128 之间');
+    await expect(config.updateDownloadConfig(user, { maxBatchFiles: 201 }))
+      .rejects.toThrow('单次批量下载文件数应在 1-200 之间');
     await expect(config.updateDownloadConfig(user, { upstreamQueuePolicy: 'fast' as any }))
       .rejects.toThrow('上游队列策略');
     expect(configCacheService.set).not.toHaveBeenCalled();

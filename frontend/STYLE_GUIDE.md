@@ -113,7 +113,8 @@ src/assets/styles/
 ## 7. 管理后台共用组件与模块化拆分
 
 - 共用管理原语（`src/components/admin/`）：
-  - `AdminMetricCard.vue`、`AdminFilterBar.vue`、`AdminChartCard.vue`、`AdminMobileCard.vue`、`FormFieldHint.vue`
+  - 页面实际使用：`AdminMetricCard.vue`、`AdminSectionOutline.vue`、`FormFieldHint.vue`
+  - 预留未接入：`AdminFilterBar.vue`、`AdminChartCard.vue`、`AdminMobileCard.vue`、`AdminResponsiveTable.vue`、`AdminSection.vue`
 - 复杂页面按功能域拆分子组件：
   - 系统配置：`src/components/admin/config/*`（`ConfigSiteSection`、`ConfigAuthSmtpSection`、`ConfigUploadSection`、`ConfigCacheDownloadSection`、`ConfigBotSection`、`ConfigIpBanSection`）
   - Telegram 账号：`src/components/admin/telegram/*` 与 `src/utils/telegram-format.ts`
@@ -160,14 +161,16 @@ src/assets/styles/
 
 ## 11. 下载交互规范
 
-> 适用于所有下载入口（文件列表、预览弹窗、分享页）。后端为「两阶段下载」：
+> 适用于所有下载入口（文件列表、预览弹窗、分享页、后台文件管理）。后端为「两阶段下载」：
 > 先创建任务（`POST /api/files/:id/download-tasks`），资源就绪后再由浏览器原生下载器接管传输。
+> 多选批量下载走 `POST /api/files/download-tasks/batch` 创建 `pending` 任务，再按顺序 `activate`。
 > `downloadUrl` 就绪时**已自带一次性 `?taskTicket=`**，前端直接用返回值即可，**不要**自行拼接。
 
 ### 11.1 状态文案表
 
 | 状态 | 文案 | 说明 |
 |------|------|------|
+| 待激活 `pending` | `待激活` | 批量下载已创建但尚未占用资源；客户端按顺序激活 |
 | 排队中 `queued` | `排队中 · <原因>` | 原因取自服务端 message（等待磁盘空间 / 下载连接繁忙 / 服务器负载较高），不得只写「处理中」 |
 | 已就绪 `streamable`（`mode: 'cache'`） | `已就绪 · 正在交给浏览器下载` | 资源已预留，正在把下载地址交给浏览器原生下载器 |
 | 直通下载 `streamable` + `mode: 'direct'` | `直通下载 · 不占本地缓存，已开始下载` | 结构性不可行的有界直通；**不得**把它当作「永远在排队」 |

@@ -91,7 +91,12 @@ vi.mock('tdesign-vue-next', () => {
   const Option = { name: 'TOption', inheritAttrs: false, template: '<div class="t-option-stub"><slot /></div>' };
   const Tag = { name: 'TTag', inheritAttrs: false, template: '<span class="t-tag-stub"><slot /></span>' };
   const Loading = { name: 'TLoading', inheritAttrs: false, template: '<div class="t-loading-stub" />' };
-  const Table = { name: 'TTable', inheritAttrs: false, template: '<div class="t-table-stub" />' };
+  const Table = {
+    name: 'TTable',
+    inheritAttrs: false,
+    props: ['data'],
+    template: '<div class="t-table-stub"><div v-for="row in data" :key="row.id"><slot name="filename" :row="row" /></div></div>',
+  };
   const Pagination = { name: 'TPagination', inheritAttrs: false, props: ['current', 'total', 'pageSize'], emits: ['change'], template: '<div class="t-pagination-stub" />' };
   const Checkbox = {
     name: 'TCheckbox',
@@ -486,5 +491,38 @@ describe('Files.vue 存量旧路径清理', () => {
     await flushMicrotasks();
 
     expect(adminFilesApi.cleanupStalePaths).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Files.vue 多选右键菜单', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal('IntersectionObserver', IntersectionObserverStub);
+    vi.mocked(adminFilesApi.fetchAllAdminFiles).mockResolvedValue({
+      files: [
+        { id: 'f1', originalName: 'a.bin', size: 1, mimeType: 'application/octet-stream', isDeleted: false, accessType: 'private', createdAt: '2026-01-01T00:00:00.000Z', uploader: { id: 'u1', email: 'a@example.test' } },
+        { id: 'f2', originalName: 'b.bin', size: 1, mimeType: 'application/octet-stream', isDeleted: false, accessType: 'private', createdAt: '2026-01-01T00:00:00.000Z', uploader: { id: 'u1', email: 'a@example.test' } },
+      ],
+      total: 2,
+    });
+    vi.mocked(adminFilesApi.fetchActiveFileVerifyTask).mockResolvedValue(null);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('选中多项后右键已选文件显示下载所选和批量删除', async () => {
+    const wrapper = mount(Files, { attachTo: document.body });
+    await flushMicrotasks();
+    const filenameCells = wrapper.findAll('.filename-cell');
+    expect(filenameCells.length).toBeGreaterThan(1);
+    (wrapper.vm as unknown as { selectedRows: string[] }).selectedRows = ['f1', 'f2'];
+    await flushMicrotasks();
+    await filenameCells[0]!.trigger('contextmenu', { clientX: 24, clientY: 24 });
+    await flushMicrotasks();
+    expect(document.body.textContent).toContain('下载所选');
+    expect(document.body.textContent).toContain('批量删除');
+    wrapper.unmount();
   });
 });

@@ -1,11 +1,7 @@
 <template>
   <div class="bot-operations">
-    <header class="page-header ops-hero">
-      <div class="ops-hero-copy">
-        <h1>Bot 收件管理</h1>
-        <p>Telegram 收件任务、直链签发与用户处置的统一运维台</p>
-      </div>
-      <div v-if="tab === 'overview'" class="ops-hero-tools">
+    <WorkspacePageHeader title="Bot 收件管理" subtitle="Telegram 收件任务、直链签发与用户处置的统一运维台">
+      <template v-if="tab === 'overview'" #actions>
         <label class="ops-range">统计范围
           <select v-model="range" @change="loadOverview">
             <option value="24h">近 24 小时</option>
@@ -13,9 +9,9 @@
             <option value="30d">近 30 天</option>
           </select>
         </label>
-        <button class="ops-btn" type="button" :disabled="overviewLoading" @click="loadOverview">刷新统计</button>
-      </div>
-    </header>
+        <t-button theme="default" variant="outline" :disabled="overviewLoading" @click="loadOverview">刷新统计</t-button>
+      </template>
+    </WorkspacePageHeader>
 
     <nav class="ops-tabs" aria-label="Bot 管理分区">
       <router-link v-for="item in tabs" :key="item.key" :to="{ path: '/admin/bot-operations', query: { tab: item.key } }"
@@ -26,66 +22,15 @@
       <div class="ops-dashboard" :aria-busy="overviewLoading">
         <p v-if="overviewError" role="alert" class="ops-error">{{ overviewError }}</p>
 
-        <section class="ops-kpis" aria-label="Bot 收件关键指标">
-          <article class="ops-kpi">
-            <span class="ops-kpi-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M4 13l2.5-7h11L20 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" />
-                <path d="M4 13h5l1.5 2h3L15 13h5" />
-              </svg>
-            </span>
-            <div class="ops-kpi-body">
-              <span class="ops-kpi-label">收件任务</span>
-              <strong class="ops-kpi-value">{{ overviewStats?.tasks ?? '—' }}</strong>
-              <span class="ops-kpi-sub">{{ rangeLabel }} · 数据量 {{ overviewStats?.bytes ?? '—' }}</span>
-            </div>
-          </article>
-
-          <article class="ops-kpi ops-kpi--warning">
-            <span class="ops-kpi-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="8" />
-                <path d="M12 8v4l3 2" />
-              </svg>
-            </span>
-            <div class="ops-kpi-body">
-              <span class="ops-kpi-label">当前积压</span>
-              <strong class="ops-kpi-value">{{ overviewStats?.pending ?? '—' }}</strong>
-              <span class="ops-kpi-sub">处理中 {{ overviewStats?.running ?? '—' }} · 实时快照</span>
-            </div>
-          </article>
-
-          <article class="ops-kpi ops-kpi--success">
-            <span class="ops-kpi-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="8" />
-                <path d="M8.5 12.2l2.3 2.3 4.7-4.9" />
-              </svg>
-            </span>
-            <div class="ops-kpi-body">
-              <span class="ops-kpi-label">完成率</span>
-              <strong class="ops-kpi-value">{{ overviewStats?.successRate ?? '—' }}</strong>
-              <span class="ops-kpi-sub">完成 {{ overviewStats?.completed ?? '—' }} · 失败 {{ overviewStats?.failed ?? '—' }} · 取消 {{ overviewStats?.cancelled ?? '—' }}</span>
-            </div>
-          </article>
-
-          <article class="ops-kpi">
-            <span class="ops-kpi-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M10 14a4 4 0 0 1 0-5.7l2.3-2.3a4 4 0 0 1 5.7 5.7L16.8 13" />
-                <path d="M14 10a4 4 0 0 1 0 5.7l-2.3 2.3a4 4 0 0 1-5.7-5.7L7.2 11" />
-              </svg>
-            </span>
-            <div class="ops-kpi-body">
-              <span class="ops-kpi-label">有效直链</span>
-              <strong class="ops-kpi-value">{{ overviewStats?.activeNow ?? '—' }}</strong>
-              <span class="ops-kpi-sub">范围内签发 {{ overviewStats?.issued ?? '—' }} · 下载 {{ overviewStats?.downloads ?? '—' }} 次</span>
-            </div>
-          </article>
+        <section class="metrics-grid" aria-label="Bot 收件关键指标">
+          <AdminMetricCard label="收件任务" :value="overviewStats?.tasks ?? '—'" :sub="`${rangeLabel} · 数据量 ${overviewStats?.bytes ?? '—'}`" />
+          <AdminMetricCard label="当前积压" :value="overviewStats?.pending ?? '—'" :sub="`处理中 ${overviewStats?.running ?? '—'} · 实时快照`" tone="warn" />
+          <AdminMetricCard label="完成率" :value="overviewStats?.successRate ?? '—'" :sub="`完成 ${overviewStats?.completed ?? '—'} · 失败 ${overviewStats?.failed ?? '—'} · 取消 ${overviewStats?.cancelled ?? '—'}`" tone="ok" />
+          <AdminMetricCard label="有效直链" :value="overviewStats?.activeNow ?? '—'" :sub="`范围内签发 ${overviewStats?.issued ?? '—'} · 下载 ${overviewStats?.downloads ?? '—'} 次`" />
         </section>
 
         <div class="ops-charts">
-          <section class="ops-card ops-chart ops-chart--wide">
+          <section class="card ops-chart ops-chart--wide">
             <header class="ops-chart-head">
               <h2>收件趋势</h2>
               <span class="ops-chart-hint">{{ trendHint }}</span>
@@ -96,7 +41,7 @@
             <p v-if="hasTrend" class="ops-chart-summary">{{ trendSummary }}</p>
           </section>
 
-          <section class="ops-card ops-chart">
+          <section class="card ops-chart">
             <header class="ops-chart-head">
               <h2>任务状态</h2>
               <span class="ops-chart-hint">总计 {{ overviewStats?.tasks ?? '—' }}</span>
@@ -107,7 +52,7 @@
             <p v-if="hasStatus" class="ops-chart-summary">{{ statusSummary }}</p>
           </section>
 
-          <section class="ops-card ops-chart">
+          <section class="card ops-chart">
             <header class="ops-chart-head">
               <h2>直链状态</h2>
               <span class="ops-chart-hint">范围内签发 {{ overviewStats?.issued ?? '—' }}</span>
@@ -118,7 +63,7 @@
             <p v-if="hasGrants" class="ops-chart-summary">{{ grantsSummary }}</p>
           </section>
 
-          <section class="ops-card ops-chart ops-chart--wide">
+          <section class="card ops-chart ops-chart--wide">
             <header class="ops-chart-head">
               <h2>收件 Bot 排行</h2>
               <span class="ops-chart-hint">Top 6 · 按范围内收件量排序</span>
@@ -170,6 +115,8 @@ import * as echarts from '@/utils/echarts';
 import { CHART_COLORS, CHART_COLORS_DARK, ensureCyberTheme, legendBase } from '@/utils/echarts-theme';
 import BotOperationsUser from './BotOperationsUser.vue';
 import BotUserGroups from './BotUserGroups.vue';
+import WorkspacePageHeader from '@/components/workspace/WorkspacePageHeader.vue';
+import AdminMetricCard from '@/components/admin/AdminMetricCard.vue';
 
 type Palette = Record<keyof typeof CHART_COLORS, string>;
 
@@ -634,27 +581,6 @@ onBeforeUnmount(() => {
 }
 
 /* ---------- 页头与工具区 ---------- */
-.bot-operations .ops-hero {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-  margin-bottom: 0;
-}
-
-.bot-operations .ops-hero-copy {
-  min-width: 0;
-}
-
-.bot-operations .ops-hero-tools {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  flex-wrap: wrap;
-  width: 100%;
-}
-
 .bot-operations .ops-range {
   flex: 1 1 160px;
   width: auto;
@@ -978,76 +904,6 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.bot-operations .ops-kpis {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
-  gap: 12px;
-}
-
-.bot-operations .ops-kpi {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 16px;
-  min-width: 0;
-  background: var(--color-bg-surface);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
-}
-
-.bot-operations .ops-kpi-icon {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 40px;
-  height: 40px;
-  border-radius: var(--radius-md);
-  background: var(--color-accent-soft);
-  color: var(--text-accent);
-}
-
-.bot-operations .ops-kpi-icon svg {
-  width: 22px;
-  height: 22px;
-}
-
-.bot-operations .ops-kpi--warning .ops-kpi-icon {
-  background: var(--color-warning-soft);
-  color: var(--color-warning);
-}
-
-.bot-operations .ops-kpi--success .ops-kpi-icon {
-  background: var(--color-success-soft);
-  color: var(--color-success);
-}
-
-.bot-operations .ops-kpi-body {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-
-.bot-operations .ops-kpi-label {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.bot-operations .ops-kpi-value {
-  font-family: var(--font-mono);
-  font-size: 20px;
-  font-weight: 600;
-  line-height: 1.2;
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
-}
-
-.bot-operations .ops-kpi-sub {
-  font-size: 12px;
-  color: var(--text-tertiary);
-  overflow-wrap: anywhere;
-}
-
 /* ---------- 概览：图表 ---------- */
 .bot-operations .ops-charts {
   display: grid;
@@ -1055,7 +911,7 @@ onBeforeUnmount(() => {
   gap: 16px;
 }
 
-.bot-operations .ops-card {
+.bot-operations .card {
   display: grid;
   gap: 8px;
   align-content: start;
@@ -1103,10 +959,6 @@ onBeforeUnmount(() => {
 }
 
 @media (min-width: 769px) {
-  .bot-operations .ops-hero-tools {
-    width: auto;
-  }
-
   .bot-operations .ops-range {
     flex: none;
     width: 160px;
@@ -1138,10 +990,6 @@ onBeforeUnmount(() => {
 
   .bot-operations .ops-chart-canvas--trend {
     height: 260px;
-  }
-
-  .bot-operations .ops-kpi-value {
-    font-size: 24px;
   }
 }
 </style>

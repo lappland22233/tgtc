@@ -275,6 +275,87 @@ describe('FolderShareBrowser 目录分页', () => {
     expect(wrapper.find('.load-more-row button').exists()).toBe(true);
     vi.unstubAllGlobals();
   });
+
+  it('长按 550ms 后打开分享菜单', async () => {
+    vi.useFakeTimers();
+    const wrapper = mount(FolderShareBrowser, {
+      props: {
+        token: 'token',
+        rootFolder: root,
+        initialContents: contents([file('a')]),
+        initialBreadcrumb: breadcrumb,
+      },
+      attachTo: document.body,
+      global: {
+        stubs: {
+          't-loading': { template: '<span />' },
+          't-button': { emits: ['click'], template: '<button @click="$emit(\'click\')"><slot /></button>' },
+        },
+      },
+    });
+    await wrapper.get('.file-row').trigger('touchstart', { touches: [{ clientX: 16, clientY: 24 }] });
+    await vi.advanceTimersByTimeAsync(550);
+    await wrapper.vm.$nextTick();
+    expect(document.body.querySelector('.selection-ctx-menu')).not.toBeNull();
+    wrapper.unmount();
+    vi.useRealTimers();
+  });
+
+  it('长按后 touchcancel 或卸载不会再打开菜单', async () => {
+    vi.useFakeTimers();
+    const wrapper = mount(FolderShareBrowser, {
+      props: {
+        token: 'token',
+        rootFolder: root,
+        initialContents: contents([file('a')]),
+        initialBreadcrumb: breadcrumb,
+      },
+      attachTo: document.body,
+      global: {
+        stubs: {
+          't-loading': { template: '<span />' },
+          't-button': { emits: ['click'], template: '<button @click="$emit(\'click\')"><slot /></button>' },
+        },
+      },
+    });
+    const row = wrapper.get('.file-row');
+    await row.trigger('touchstart', { touches: [{ clientX: 16, clientY: 24 }] });
+    await row.trigger('touchcancel');
+    await vi.advanceTimersByTimeAsync(550);
+    expect(document.body.textContent).not.toContain('分享文件操作菜单');
+    expect(document.body.querySelector('.selection-ctx-menu')).toBeNull();
+
+    await row.trigger('touchstart', { touches: [{ clientX: 16, clientY: 24 }] });
+    wrapper.unmount();
+    await vi.advanceTimersByTimeAsync(550);
+    expect(document.body.querySelector('.selection-ctx-menu')).toBeNull();
+    vi.useRealTimers();
+  });
+
+  it('多选后右键已选文件会给出下载所选入口', async () => {
+    const wrapper = mount(FolderShareBrowser, {
+      props: {
+        token: 'token',
+        rootFolder: root,
+        initialContents: contents([file('a'), file('b')]),
+        initialBreadcrumb: breadcrumb,
+      },
+      attachTo: document.body,
+      global: {
+        stubs: {
+          't-loading': { template: '<span />' },
+          't-button': { emits: ['click'], template: '<button @click="$emit(\'click\')"><slot /></button>' },
+        },
+      },
+    });
+    const checks = wrapper.findAll('.share-row-check');
+    await checks[0]!.setValue(true);
+    await checks[1]!.setValue(true);
+    await wrapper.findAll('.file-row')[0]!.trigger('contextmenu', { clientX: 20, clientY: 20 });
+    await wrapper.vm.$nextTick();
+    expect(document.body.textContent).toContain('下载所选');
+    wrapper.unmount();
+  });
 });
 
 // Keep the helper close to the tests so response construction remains explicit.

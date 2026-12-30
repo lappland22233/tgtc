@@ -62,6 +62,9 @@
         </template>
       </div>
       <p v-if="batch.message" class="download-queue__batch-message">{{ batch.message }}</p>
+      <p v-if="failedBatchNames(batch).length > 0" class="download-queue__batch-message">
+        未开始：{{ failedBatchNames(batch).join('、') }}
+      </p>
     </div>
   </div>
 </template>
@@ -94,9 +97,14 @@ function batchProgress(batch: DownloadBatch): Array<{ label: string; count: numb
   ];
 }
 
+function failedBatchNames(batch: DownloadBatch): string[] {
+  return batch.items.filter(item => item.status === 'error').map(item => item.fileName);
+}
+
 /** 头部提示：排队时说明原因，就绪/直通时说明正在交给浏览器下载 */
 const headerHint = computed(() => {
   if (activeBatches.value.some(batch => batch.pausedReason === 'rate')) return '下载频率受限，稍后自动继续';
+  if (activeBatches.value.some(batch => batch.pausedReason === 'capacity')) return '下载连接繁忙，稍后自动继续';
   if (activeBatches.value.some(batch => batch.pausedReason === 'credential')) return '分享凭据失效，等待重新验证';
   if (activeBatches.value.length > 0) return '逐个准备文件，请允许浏览器多文件下载';
   if (store.queuedJobs.length > 0) {

@@ -35,7 +35,7 @@
     "vue-router": "5.5.1"
   },
   "devDependencies": {
-    "@playwright/test": "1.56.1",
+    "@playwright/test": "1.66.1",
     "@tailwindcss/vite": "4.3.5",
     "@types/node": "26.6.6",
     "@vitejs/plugin-vue": "6.0.11",

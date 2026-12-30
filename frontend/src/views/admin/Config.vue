@@ -189,6 +189,11 @@ const downloadConfig = ref({
   // user 账号并发上限与瞬时失败冷却（需与后端 DOWNLOAD_CONFIG_DEFAULTS 一致）
   userStreamMaxConcurrency: 4,
   userFailureCooldownSeconds: 10,
+  maxBatchFiles: 50,
+  maxActiveStreams: 128,
+  maxActiveStreamsPerUser: 4,
+  maxActiveStreamsPerIp: 8,
+  maxActiveTasksPerUser: 4,
 });
 
 const downloadRuntime = ref<DownloadRuntime | null>(null);

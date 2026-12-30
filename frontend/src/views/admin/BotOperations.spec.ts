@@ -87,7 +87,18 @@ function button(label: string) {
 function input(label: string) {
   const field = wrapper.findAll('label').find(element => element.text().startsWith(label));
   if (!field) throw new Error('Missing field ' + label);
-  return field.get('input,select,textarea');
+  const native = field.find('input,select,textarea');
+  if (native.exists()) return native;
+  const select = field.findComponent({ name: 'TSelect' });
+  if (select.exists()) {
+    return {
+      setValue: async (value: string) => {
+        await select.setValue(value);
+        await select.vm.$emit('change', value);
+      },
+    } as unknown as ReturnType<typeof field.get>;
+  }
+  throw new Error('Missing control for ' + label);
 }
 
 beforeEach(() => {

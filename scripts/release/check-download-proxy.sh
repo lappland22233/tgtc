@@ -24,6 +24,7 @@
 #   TGTC_DISK_PATHS         冒号分隔的目录列表（缓存卷 / workdir / 代理临时卷）
 #   TGTC_MIN_FREE_GB        每个磁盘路径的最低空闲阈值（默认 5）
 #   TGTC_SKIP_HTTP=1        跳过 HTTP 探针（离线环境）
+#   TGTC_REQUIRE_HTTP3=1    curl 不具备 HTTP/3 时将 H3 探针记为失败，而不是未验证
 #   TGTC_SOURCE_ONLY=1      仅加载函数（供回归测试使用，不执行 main）
 #
 # 退出码：0 全部通过；1 存在校验失败；3 前置条件缺失（缺 curl 等）
@@ -346,6 +347,57 @@ verify_probe_headers() {
   [[ -z "$problems" ]]
 }
 
+# 从 Range 206 响应头解析资源总长度。
+parse_probe_total_size() {
+  local headers=$1
+  printf '%s\n' "$headers" | grep -Eio '^content-range:[[:space:]]*bytes[[:space:]]+[0-9]+-[0-9]+/[0-9]+' \
+    | tail -n1 | grep -Eo '[0-9]+$' || true
+}
+
+# 校验越界 Range 必须返回 416，且带 Content-Range: bytes */total。
+verify_probe_416() {
+  local headers=$1 expected_total=${2:-}
+  local problems=''
+  local status
+  status=$(printf '%s\n' "$headers" | grep -Eo '^HTTP/[0-9.]+[[:space:]]+[0-9]{3}' | tail -n1 | grep -Eo '[0-9]{3}$' || true)
+  if [[ "$status" != '416' ]]; then
+    problems+="越界 Range 返回 ${status:-未知} 而非 416"$'\n'
+  fi
+  if ! printf '%s\n' "$headers" | grep -Eqi '^content-range:[[:space:]]*bytes[[:space:]]+\*/[0-9]+'; then
+    problems+='416 响应缺少 Content-Range: bytes */total'$'\n'
+  elif [[ -n "$expected_total" ]]; then
+    local actual_total
+    actual_total=$(printf '%s\n' "$headers" | grep -Eio '^content-range:[[:space:]]*bytes[[:space:]]+\*/[0-9]+' | tail -n1 | grep -Eo '[0-9]+$' || true)
+    if [[ "$actual_total" != "$expected_total" ]]; then
+      problems+="416 Content-Range 总长度 ${actual_total:-未知} 与 206 探针 ${expected_total} 不一致"$'\n'
+    fi
+  fi
+  printf '%s' "$problems"
+  [[ -z "$problems" ]]
+}
+
+# 若配置启用了 QUIC/HTTP3，必须同时具备 QUIC listen、http3 on 与 ssl_early_data off。
+verify_quic_text() {
+  local text=$1
+  local directives problems=''
+  directives=$(printf '%s\n' "$text" | sed 's/#.*//')
+  if ! printf '%s\n' "$directives" | grep -Eqi 'listen[[:space:]]+[^;]*quic|http3[[:space:]]+on'; then
+    return 0
+  fi
+  printf '%s\n' "$directives" | grep -Eqi 'listen[[:space:]]+[^;]*quic' \
+    || problems+='启用 HTTP/3 时缺少 listen ... quic'$'\n'
+  printf '%s\n' "$directives" | grep -Eqi 'http3[[:space:]]+on' \
+    || problems+='启用 QUIC 监听时缺少 http3 on'$'\n'
+  printf '%s\n' "$directives" | grep -Eqi 'ssl_early_data[[:space:]]+off' \
+    || problems+='启用 HTTP/3 时必须设置 ssl_early_data off'$'\n'
+  printf '%s' "$problems"
+  [[ -z "$problems" ]]
+}
+
+curl_supports_http3() {
+  "$CURL_BIN" --version 2>/dev/null | grep -Eqi 'HTTP3|HTTP/3'
+}
+
 # 校验 If-Range 不匹配时必须忽略 Range 并返回完整 200（不得返回 206）。
 verify_probe_if_range_mismatch() {
   local headers=$1
@@ -394,6 +446,10 @@ check_nginx_config() {
   if ! extra_problems=$(verify_all_streaming_blocks "$text"); then
     problems+="${extra_problems}"$'\n'
   fi
+  local quic_problems=''
+  if ! quic_problems=$(verify_quic_text "$text"); then
+    problems+="${quic_problems}"$'\n'
+  fi
   if [[ -z "$problems" ]]; then
     ok "Nginx 流式下载端点配置校验通过（来源：$source）"
   else
@@ -419,9 +475,10 @@ check_http_contract() {
   fi
 
   # 1) 单区间 Range：必须 206 + Content-Range + Accept-Ranges + 强 ETag
-  local headers body_size
+  local headers body_size range_headers
   headers=$("$CURL_BIN" -sS --max-time "$PROBE_MAX_TIME" --max-filesize "$PROBE_MAX_FILESIZE" \
     -o /dev/null -D - -H 'Range: bytes=0-0' "$TGTC_TEST_DOWNLOAD_URL" || true)
+  range_headers=$headers
   if [[ -z "$headers" ]]; then
     mark_failed "Range 探针无响应：$TGTC_TEST_DOWNLOAD_URL"
     return 0
@@ -453,6 +510,76 @@ check_http_contract() {
   else
     mark_failed "If-Range 语义不符合 RFC 7233：${mismatch}"
   fi
+
+  # 4) 越界 Range 必须 416，且 Content-Range 带完整长度。总长度复用第 1 步的 206 响应头。
+  local total_size
+  total_size=$(parse_probe_total_size "$range_headers")
+  if [[ -z "$total_size" ]]; then
+    mark_failed '无法从 206 Content-Range 解析文件大小，跳过 416 探针前的长度读取失败'
+  else
+    headers=$("$CURL_BIN" -sS --max-time "$PROBE_MAX_TIME" --max-filesize "$PROBE_MAX_FILESIZE" \
+      -o /dev/null -D - -H "Range: bytes=${total_size}-${total_size}" "$TGTC_TEST_DOWNLOAD_URL" || true)
+    local range_416
+    if range_416=$(verify_probe_416 "$headers" "$total_size"); then
+      ok "越界 Range 返回 416 且 Content-Range 为 bytes */${total_size}"
+    else
+      mark_failed '416 契约未满足：'
+      printf '%s' "$range_416" | sed '/^$/d' | sed 's/^/       - /' >&2
+    fi
+  fi
+
+  probe_http_protocol '--http2' 'HTTP/2'
+  probe_http3_contract
+}
+
+probe_http_protocol() {
+  local flag=$1 label=$2
+  local raw headers http_version problems
+  raw=$("$CURL_BIN" -sS "$flag" --max-time "$PROBE_MAX_TIME" --max-filesize "$PROBE_MAX_FILESIZE" \
+    -o /dev/null -D - -w $'\n__TGTC_HTTP_VERSION__:%{http_version}\n' \
+    -H 'Range: bytes=0-0' "$TGTC_TEST_DOWNLOAD_URL" || true)
+  http_version=$(printf '%s' "$raw" | sed -n 's/^__TGTC_HTTP_VERSION__://p' | tail -n 1 | tr -d '\r')
+  headers=$(printf '%s' "$raw" | sed '/^__TGTC_HTTP_VERSION__:/d')
+  if [[ -z "$headers" ]]; then
+    mark_failed "${label} Range 探针无响应"
+    return 0
+  fi
+  if [[ "$flag" == '--http2' && "$http_version" != '2' ]]; then
+    mark_failed "${label} 探针实际协议为 ${http_version:-unknown}，未使用 HTTP/2"
+    return 0
+  fi
+  if problems=$(verify_probe_headers "$headers"); then
+    ok "${label} Range 探针通过：206 + Content-Range + Accept-Ranges + ETag"
+  else
+    mark_failed "${label} Range 探针未满足断点续传契约："
+    printf '%s' "$problems" | sed '/^$/d' | sed 's/^/       - /' >&2
+  fi
+}
+
+probe_http3_contract() {
+  if curl_supports_http3; then
+    local headers
+    headers=$("$CURL_BIN" -sS --http3-only --max-time "$PROBE_MAX_TIME" --max-filesize "$PROBE_MAX_FILESIZE" \
+      -o /dev/null -D - -H 'Range: bytes=0-0' "$TGTC_TEST_DOWNLOAD_URL" || true)
+    if [[ -z "$headers" ]]; then
+      mark_failed 'HTTP/3 探针无法建立 QUIC 连接'
+      return 0
+    fi
+    local problems
+    if problems=$(verify_probe_headers "$headers"); then
+      ok 'HTTP/3 Range 探针通过：206 + Content-Range + Accept-Ranges + ETag'
+    else
+      mark_failed 'HTTP/3 Range 探针未满足断点续传契约：'
+      printf '%s' "$problems" | sed '/^$/d' | sed 's/^/       - /' >&2
+    fi
+    return 0
+  fi
+  if [[ "${TGTC_REQUIRE_HTTP3:-}" == '1' ]]; then
+    mark_failed 'curl 不具备 HTTP/3 能力，TGTC_REQUIRE_HTTP3=1 时不得当作通过'
+    return 0
+  fi
+  warn 'curl 不具备 HTTP/3 能力：HTTP/3 探针记为未验证'
+  SKIPPED=$((SKIPPED + 1))
 }
 
 check_disk_headroom() {

@@ -456,6 +456,11 @@ export class AdminConfigService {
     preferUserAccount: boolean;
     userStreamMaxConcurrency: number;
     userFailureCooldownSeconds: number;
+    maxBatchFiles: number;
+    maxActiveStreams: number;
+    maxActiveStreamsPerUser: number;
+    maxActiveStreamsPerIp: number;
+    maxActiveTasksPerUser: number;
   }> {
     const keys = DOWNLOAD_CONFIG_KEYS;
     const values = await Promise.all([
@@ -472,6 +477,11 @@ export class AdminConfigService {
       this.getConfigByKey(keys.PREFER_USER_ACCOUNT),
       this.getConfigByKey(keys.USER_STREAM_MAX_CONCURRENCY),
       this.getConfigByKey(keys.USER_FAILURE_COOLDOWN_SECONDS),
+      this.getConfigByKey(keys.MAX_BATCH_FILES),
+      this.getConfigByKey(keys.MAX_ACTIVE_STREAMS),
+      this.getConfigByKey(keys.MAX_ACTIVE_STREAMS_PER_USER),
+      this.getConfigByKey(keys.MAX_ACTIVE_STREAMS_PER_IP),
+      this.getConfigByKey(keys.MAX_ACTIVE_TASKS_PER_USER),
     ]);
     const num = (raw: string | null | undefined, key: string) => normalizeDownloadConfigNumber(key, raw);
     return {
@@ -494,6 +504,11 @@ export class AdminConfigService {
       ),
       userStreamMaxConcurrency: num(values[11], keys.USER_STREAM_MAX_CONCURRENCY),
       userFailureCooldownSeconds: num(values[12], keys.USER_FAILURE_COOLDOWN_SECONDS),
+      maxBatchFiles: num(values[13], keys.MAX_BATCH_FILES),
+      maxActiveStreams: num(values[14], keys.MAX_ACTIVE_STREAMS),
+      maxActiveStreamsPerUser: num(values[15], keys.MAX_ACTIVE_STREAMS_PER_USER),
+      maxActiveStreamsPerIp: num(values[16], keys.MAX_ACTIVE_STREAMS_PER_IP),
+      maxActiveTasksPerUser: num(values[17], keys.MAX_ACTIVE_TASKS_PER_USER),
     };
   }
 
@@ -511,6 +526,11 @@ export class AdminConfigService {
     preferUserAccount?: boolean;
     userStreamMaxConcurrency?: number;
     userFailureCooldownSeconds?: number;
+    maxBatchFiles?: number;
+    maxActiveStreams?: number;
+    maxActiveStreamsPerUser?: number;
+    maxActiveStreamsPerIp?: number;
+    maxActiveTasksPerUser?: number;
   }): Promise<void> {
     const keys = DOWNLOAD_CONFIG_KEYS;
     const ranges = DOWNLOAD_CONFIG_RANGES;
@@ -603,6 +623,26 @@ export class AdminConfigService {
         String(config.userFailureCooldownSeconds),
         'user 账号瞬时失败（network / other）的冷却时长 (秒)',
       );
+    }
+    if (config.maxBatchFiles !== undefined) {
+      assertInRange(keys.MAX_BATCH_FILES, config.maxBatchFiles, '单次批量下载文件数');
+      await this.setConfigValue(keys.MAX_BATCH_FILES, String(config.maxBatchFiles), '单次批量下载允许的文件数');
+    }
+    if (config.maxActiveStreams !== undefined) {
+      assertInRange(keys.MAX_ACTIVE_STREAMS, config.maxActiveStreams, '全局活跃下载流上限');
+      await this.setConfigValue(keys.MAX_ACTIVE_STREAMS, String(config.maxActiveStreams), '全进程流式下载响应硬上限');
+    }
+    if (config.maxActiveStreamsPerUser !== undefined) {
+      assertInRange(keys.MAX_ACTIVE_STREAMS_PER_USER, config.maxActiveStreamsPerUser, '单用户活跃下载流上限');
+      await this.setConfigValue(keys.MAX_ACTIVE_STREAMS_PER_USER, String(config.maxActiveStreamsPerUser), '单个登录用户同时活跃的下载响应上限');
+    }
+    if (config.maxActiveStreamsPerIp !== undefined) {
+      assertInRange(keys.MAX_ACTIVE_STREAMS_PER_IP, config.maxActiveStreamsPerIp, '单 IP 活跃下载流上限');
+      await this.setConfigValue(keys.MAX_ACTIVE_STREAMS_PER_IP, String(config.maxActiveStreamsPerIp), '单个匿名 IP 同时活跃的下载响应上限');
+    }
+    if (config.maxActiveTasksPerUser !== undefined) {
+      assertInRange(keys.MAX_ACTIVE_TASKS_PER_USER, config.maxActiveTasksPerUser, '单用户未交接下载任务上限');
+      await this.setConfigValue(keys.MAX_ACTIVE_TASKS_PER_USER, String(config.maxActiveTasksPerUser), '单用户未交接的 queued/streamable 下载任务上限');
     }
 
     this.auditService.log({

@@ -109,4 +109,44 @@ export class DownloadConfigDto {
   @Min(1)
   @Max(600)
   userFailureCooldownSeconds?: number;
+
+  /** 单次批量下载允许的文件数（1-200） */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(200)
+  maxBatchFiles?: number;
+
+  /** 全进程同时活跃的流式下载响应上限（8-4096） */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(8)
+  @Max(4096)
+  maxActiveStreams?: number;
+
+  /** 单个登录用户同时活跃的下载响应上限（1-64） */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(64)
+  maxActiveStreamsPerUser?: number;
+
+  /** 单个匿名 IP 同时活跃的下载响应上限（1-128） */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(128)
+  maxActiveStreamsPerIp?: number;
+
+  /** 单个用户未交接的 queued/streamable 任务上限（1-64） */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(64)
+  maxActiveTasksPerUser?: number;
 }

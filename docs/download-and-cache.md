@@ -24,6 +24,7 @@
 - **不抢占**：已获得预约的任务不会被新任务或配置热更新撤销；回收只作用于已发布且未被读取的旧缓存，绝不删除进行中的临时文件；
 - **结构性不可行时降级直通（并非"无条件可下载"）**：完整暂存不可行（单文件超过缓存上限，或卷内空间结构性不足）时自动降级为受限缓冲直通（`FILE_DOWNLOAD_DIRECT_WINDOW_MB`，不写本地副本），保持 `206`/`416` 与首字节语义。但准入仍在：等待队列满返回 `429 DOWNLOAD_QUEUE_FULL`；非任务化的直接下载在 `FILE_DOWNLOAD_DIRECT_WAIT_SECONDS` 内拿不到资源返回 `503 DOWNLOAD_SERVER_BUSY` + `Retry-After`。因此不保证「任何时刻都能立即开始下载」；
 - **排队可见**：`POST /api/files/:id/download-tasks` 返回是否可立即下载或排队原因（磁盘 / 上游 / 负载）、近似队列位置与建议重试间隔；前端据此展示全局下载队列指示器并支持取消（详见 `API.md`）。
+- **批量下载**：`POST /api/files/download-tasks/batch` 与分享域对应接口先创建 `pending` 任务，不占磁盘预约；客户端再逐个 `POST .../activate`。单批上限由 `FILE_DOWNLOAD_MAX_BATCH_FILES` 控制，公开配置接口会返回 `downloadMaxBatchFiles` 供前端拆批。
 
 运维注意：本调度管理的是后端缓存卷（`tmp/Cache`）。自建 Telegram Bot API/TDLib 的 `--dir` 工作目录是**独立磁盘域**，两者位于同一物理卷时仍可能互相抢占，建议分卷部署并分别配置最低余量（`FILE_CACHE_MIN_FREE_DISK_GB` 与 `--workdir-min-free-bytes`）。
 
@@ -72,7 +73,7 @@
 
 ```text
 首字节链：Bot API 首字节 120s < Nest HTTP 180s < 缓存首字节 210s
-空闲链：  Bot API 空闲 120s   < 缓存空闲 150s   < Node 空闲 180s < Nginx read 210s
+空闲链：  Bot API 空闲 120s   < 缓存空闲 150s   < Node 空闲 240s < Nginx read 270s
 ```
 
 两条链互相独立：**首字节链**管「等第一个数据块」的阶段（冷文件需要 TDLib 先回源），
@@ -87,8 +88,8 @@
 | 缓存构建空闲 | `FILE_CACHE_BUILD_IDLE_TIMEOUT_MS` | `150000`（毫秒） | 传输中无数据则中止会话；**每收到数据即刷新** |
 | 缓存构建首字节 | `FILE_CACHE_BUILD_FIRST_BYTE_TIMEOUT_MS` | `210000`（毫秒） | 冷启动允许 TDLib 更久才吐出首块 |
 | 缓存构建总时限 | `FILE_CACHE_BUILD_TOTAL_TIMEOUT_MS` | `0`（禁用） | 需绝对上限的场景再显式开启，必须大于首字节超时 |
-| Node HTTP 空闲 | `HTTP_IDLE_TIMEOUT_SECONDS` | `180`（秒） | 数据传输中不超时，仅空闲时生效 |
-| 最外层：Nginx read | `proxy_read_timeout` | `210s` | 见 `nginx-download.conf.template`；**不得设置固定总时长** |
+| Node HTTP 空闲 | `HTTP_IDLE_TIMEOUT_SECONDS` | `240`（秒） | 数据传输中不超时，仅空闲时生效 |
+| 最外层：Nginx read | `proxy_read_timeout` | `270s` | 见 `nginx-download.conf.template`；**不得设置固定总时长** |
 
 两条必须理解的原则：
 

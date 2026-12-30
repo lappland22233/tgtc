@@ -160,8 +160,20 @@ curl -H "X-API-Key: tgtc_xxxx" -OJ \
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `POST` | `/api/files/:id/download-tasks` | 创建下载任务，返回可否立即下载或排队原因 |
+| `POST` | `/api/files/download-tasks/batch` | 批量创建 `pending` 任务；不预占磁盘/上游。单批上限见公开配置 `downloadMaxBatchFiles`（默认 50）。不可下载的文件记为该项 `error`，其余文件继续 |
+| `POST` | `/api/download-tasks/:taskId/activate` | 显式激活 `pending` 任务（幂等；仅真实激活计入口限流） |
 | `GET` | `/api/download-tasks/:taskId` | 查询任务状态（服务端每次重新评估队列情况） |
 | `DELETE` | `/api/download-tasks/:taskId` | 取消排队中的任务（幂等） |
+| `POST` | `/api/s/:token/download-tasks/batch` | 分享域批量创建 `pending` 任务；分享鉴权失败整单拒绝，单个文件失败记为该项 `error` |
+| `POST` | `/api/s/:token/download-tasks/:taskId/activate` | 分享任务显式激活 |
+
+批量请求体：
+
+```json
+{ "fileIds": ["<uuid>", "<uuid>"] }
+```
+
+批量响应里每个成功项带 `taskId` 且 `status` 为 `pending`。客户端应按顺序逐个 `activate`，待 `streamable` 后再用返回的 `downloadUrl` 触发浏览器原生下载。同一 owner 同时只允许一个仍有 `pending` 项的批次。
 
 请求体（可选）：
 
@@ -211,7 +223,7 @@ curl -H "X-API-Key: tgtc_xxxx" -OJ \
 
 字段说明：
 
-- `status`：`queued`（排队中）/ `streamable`（可开始下载）/ `cancelled` / `expired`；
+- `status`：`pending`（批量延迟激活）/ `queued`（排队中）/ `streamable`（可开始下载）/ `cancelled` / `expired`；
 - `mode`：`cache`（走正式缓存 / 临时暂存）或 `direct`（结构性不可行时有界直通，不占本地缓存）；
 - `queueReason`：`disk`（磁盘空间）/ `upstream`（回源连接）/ `server_load`（综合负载或缓存容量饱和）；
 - `retryAfterMs`：建议的查询间隔（客户端应按此退避，页面隐藏时可进一步降频）；

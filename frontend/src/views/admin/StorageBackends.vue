@@ -1458,24 +1458,6 @@ onMounted(loadOverview);
   gap: 12px;
 }
 
-.stat-card {
-  background: var(--color-bg-surface);
-  border-radius: var(--radius-md);
-  padding: 14px 16px;
-  border: 1px solid var(--border-default);
-}
-
-.stat-card h3 {
-  margin: 0 0 6px;
-  font-size: 13px;
-  color: var(--text-secondary);
-  font-weight: 500;
-}
-
-.stat-card .value {
-  font-size: 24px;
-  font-weight: 700;
-}
 
 .stat-card .error-value {
   font-size: 16px;
